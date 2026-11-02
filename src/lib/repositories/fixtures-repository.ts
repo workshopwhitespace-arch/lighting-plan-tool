@@ -1,4 +1,5 @@
 import {
+  CLEANUP_DELETED_MODELS,
   extractWattagesFromText,
   formatWattages,
   loadFixtureLibrary as loadLocalLibrary,
@@ -8,7 +9,13 @@ import {
   STARTER_FIXTURE_IDS,
   type FixtureLibraryEntry,
 } from "@/lib/fixtures/library";
+import { getFixtureImage, saveFixtureImage } from "@/lib/fixtures/fixture-images";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
+import {
+  uploadFixtureImageToCloud,
+  getSignedFixtureImageUrl,
+  downloadDrawingFromCloud,
+} from "@/lib/supabase/storage";
 
 export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntry[] | null> {
   if (!isCloudConfigured()) {
@@ -39,7 +46,8 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
     return null;
   }
 
-  return data.map((item) => {
+  const entries: FixtureLibraryEntry[] = [];
+  for (const item of data) {
     const extended = item as typeof item & {
       series?: string | null;
       wattages?: unknown;
@@ -66,7 +74,30 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
       wattages = normalizeWattages(item.wattage ?? 10);
     }
 
-    return {
+    let imageUrl =
+      item.image_url && !item.image_url.startsWith("blob:")
+        ? item.image_url
+        : undefined;
+
+    if (imageUrl && !imageUrl.startsWith("http") && !imageUrl.startsWith("data:")) {
+      try {
+        const signed = await getSignedFixtureImageUrl(imageUrl);
+        if (signed) {
+          downloadDrawingFromCloud(imageUrl)
+            .then(async (blob) => {
+              if (blob) {
+                await saveFixtureImage(item.id, blob, blob.type, item.model);
+              }
+            })
+            .catch(() => {});
+          imageUrl = signed;
+        }
+      } catch {
+        // Fallback to storing path
+      }
+    }
+
+    entries.push({
       id: item.id,
       series: normalizeSeries(extended.series ?? item.family),
       family: item.family || normalizeSeries(extended.series ?? item.family),
@@ -74,12 +105,14 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
       description: item.description || "",
       wattages: wattages.length > 0 ? wattages : [10],
       symbol: item.symbol,
-      imageUrl: item.image_url || undefined,
+      imageUrl,
       isArchived: item.is_archived,
       createdAt: item.created_at,
       updatedAt: item.updated_at,
-    };
-  });
+    });
+  }
+
+  return entries;
 }
 
 export async function syncFixtureToCloud(
@@ -102,6 +135,24 @@ export async function syncFixtureToCloud(
     return false;
   }
 
+  // Upload image to Supabase Storage if an IndexedDB blob is available and image_url is not already a persistent storage path
+  let finalImageUrl: string | null =
+    fixture.imageUrl && !fixture.imageUrl.startsWith("blob:")
+      ? fixture.imageUrl
+      : null;
+
+  try {
+    const localBlob = await getFixtureImage(fixture.id);
+    if (localBlob) {
+      const uploadRes = await uploadFixtureImageToCloud(fixture.id, localBlob);
+      if (uploadRes?.storagePath) {
+        finalImageUrl = uploadRes.storagePath;
+      }
+    }
+  } catch (err) {
+    console.warn(`Could not upload fixture image for ${fixture.id} to cloud:`, err);
+  }
+
   const wattages = normalizeWattages(fixture.wattages);
   const primaryWattage = wattages[0] ?? 0;
   const description =
@@ -119,7 +170,7 @@ export async function syncFixtureToCloud(
       cct: JSON.stringify({ wattages, series: fixture.series }),
       color: "#F59E0B",
       symbol: fixture.symbol,
-      image_url: fixture.imageUrl || null,
+      image_url: finalImageUrl,
       automation_eligible: false,
       is_archived: fixture.isArchived,
       created_at: fixture.createdAt,
@@ -208,7 +259,11 @@ export async function getFixtureLibrary(): Promise<{
     try {
       const customCloud = await fetchCustomFixturesFromCloud();
       if (customCloud !== null) {
-        const cloudFiltered = customCloud.filter((f) => !STARTER_FIXTURE_IDS.has(f.id));
+        const cloudFiltered = customCloud.filter(
+          (f) =>
+            !STARTER_FIXTURE_IDS.has(f.id) &&
+            !CLEANUP_DELETED_MODELS.has(f.model.trim().toLowerCase()),
+        );
         saveLocalLibrary(cloudFiltered);
         return { entries: cloudFiltered, source: "cloud" };
       }

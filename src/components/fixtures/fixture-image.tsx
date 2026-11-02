@@ -25,7 +25,10 @@ export function FixtureImage({
   className,
   iconClassName,
 }: FixtureImageProps) {
-  if (src) {
+  const [errorSrc, setErrorSrc] = React.useState<string | null>(null);
+  const hasError = src ? errorSrc === src : false;
+
+  if (src && !hasError) {
     return (
       // Product images are user uploads / remote URLs and may be blob: URLs
       // from IndexedDB, so the Next.js image optimiser cannot handle them.
@@ -34,6 +37,7 @@ export function FixtureImage({
         src={src}
         alt={alt}
         loading="lazy"
+        onError={() => setErrorSrc(src)}
         className={cn("object-contain", className)}
       />
     );

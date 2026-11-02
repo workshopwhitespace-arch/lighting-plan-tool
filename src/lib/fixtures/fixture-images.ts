@@ -24,6 +24,7 @@ export interface FixtureImageRecord {
   blob: Blob;
   mime: string;
   updatedAt: string;
+  model?: string;
 }
 
 export type FixtureImageValidation =
@@ -106,12 +107,14 @@ export async function saveFixtureImage(
   fixtureId: string,
   blob: Blob,
   mime?: string,
+  modelName?: string,
 ): Promise<void> {
   const record: FixtureImageRecord = {
     fixtureId,
     blob,
     mime: mime || blob.type || "image/png",
     updatedAt: new Date().toISOString(),
+    ...(modelName ? { model: modelName.trim() } : {}),
   };
 
   if (!hasIndexedDB()) {
@@ -128,19 +131,42 @@ export async function saveFixtureImage(
   });
 }
 
-/** Reads a fixture product image, or null when none is stored. */
-export async function getFixtureImage(fixtureId: string): Promise<Blob | null> {
+/** Reads a fixture product image by id or model name, or null when none is stored. */
+export async function getFixtureImage(idOrModel: string): Promise<Blob | null> {
+  const query = idOrModel.trim();
+  if (!query) return null;
+
   if (!hasIndexedDB()) {
-    return memoryStore.get(fixtureId)?.blob ?? null;
+    const direct = memoryStore.get(query);
+    if (direct?.blob) return direct.blob;
+    for (const record of memoryStore.values()) {
+      if (record.model && record.model.toLowerCase() === query.toLowerCase()) {
+        return record.blob;
+      }
+    }
+    return null;
   }
 
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readonly");
-    const request = tx.objectStore(STORE_NAME).get(fixtureId);
+    const store = tx.objectStore(STORE_NAME);
+    const request = store.get(query);
     request.onsuccess = () => {
       const result = request.result as FixtureImageRecord | undefined;
-      resolve(result?.blob ?? null);
+      if (result?.blob) {
+        resolve(result.blob);
+        return;
+      }
+      const allReq = store.getAll();
+      allReq.onsuccess = () => {
+        const records = (allReq.result as FixtureImageRecord[]) || [];
+        const match = records.find(
+          (r) => r.model && r.model.toLowerCase() === query.toLowerCase(),
+        );
+        resolve(match?.blob ?? null);
+      };
+      allReq.onerror = () => resolve(null);
     };
     request.onerror = () => reject(request.error);
   });

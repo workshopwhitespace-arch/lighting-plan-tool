@@ -56,7 +56,12 @@ async function loadImages(): Promise<void> {
       const next = new Map<string, string>();
       if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
         for (const record of records) {
-          next.set(record.fixtureId, URL.createObjectURL(record.blob));
+          const url = URL.createObjectURL(record.blob);
+          next.set(record.fixtureId, url);
+          if (record.model) {
+            next.set(record.model, url);
+            next.set(record.model.toLowerCase(), url);
+          }
         }
       }
       revokeAll();
@@ -115,11 +120,20 @@ export function useFixtureImages(): UseFixtureImagesResult {
 
 /** Resolves the best image URL for a library entry (remote first, then local). */
 export function resolveFixtureImageUrl(
-  entry: { id: string; imageUrl?: string },
+  entry: { id: string; imageUrl?: string; model?: string },
   images: ReadonlyMap<string, string>,
 ): string | null {
-  if (entry.imageUrl) {
+  if (entry.imageUrl && !entry.imageUrl.startsWith("blob:")) {
     return entry.imageUrl;
   }
-  return images.get(entry.id) ?? null;
+  const byId = images.get(entry.id);
+  if (byId) return byId;
+
+  if (entry.model) {
+    const byModel =
+      images.get(entry.model) ?? images.get(entry.model.trim().toLowerCase());
+    if (byModel) return byModel;
+  }
+
+  return null;
 }

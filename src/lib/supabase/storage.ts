@@ -200,3 +200,80 @@ export async function uploadExportToCloud(
     sizeBytes: blob.size,
   };
 }
+
+/**
+ * Uploads a fixture product image to the private Supabase storage bucket under:
+ * `{userId}/fixtures/{cleanFixtureId}.png`
+ */
+export async function uploadFixtureImageToCloud(
+  fixtureId: string,
+  blob: Blob,
+  filename?: string,
+): Promise<UploadResult | null> {
+  if (!isCloudConfigured()) {
+    return null;
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    return null;
+  }
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    throw new Error("You must be signed in to upload fixture images to Supabase Cloud.");
+  }
+
+  const cleanFixtureId = sanitizeStorageName(fixtureId);
+  const ext = blob.type === "image/webp" ? "webp" : "png";
+  const safeFilename = filename ? sanitizeStorageName(filename) : `${cleanFixtureId}.${ext}`;
+  const path = `${user.id}/fixtures/${safeFilename}`;
+
+  const { error } = await supabase.storage
+    .from(DRAWINGS_BUCKET)
+    .upload(path, blob, {
+      cacheControl: "86400",
+      upsert: true,
+      contentType: blob.type || "image/png",
+    });
+
+  if (error) {
+    throw new Error(`Cloud fixture image upload failed: ${error.message}`);
+  }
+
+  return {
+    storagePath: path,
+    bucket: DRAWINGS_BUCKET,
+    sizeBytes: blob.size,
+  };
+}
+
+/**
+ * Resolves a signed URL for a private fixture image stored in Supabase Storage.
+ */
+export async function getSignedFixtureImageUrl(
+  storagePath: string,
+  expiresInSeconds = 86400 * 7,
+): Promise<string | null> {
+  if (!isCloudConfigured() || !storagePath) {
+    return null;
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    return null;
+  }
+
+  const { data, error } = await supabase.storage
+    .from(DRAWINGS_BUCKET)
+    .createSignedUrl(storagePath, expiresInSeconds);
+
+  if (error || !data?.signedUrl) {
+    return null;
+  }
+
+  return data.signedUrl;
+}

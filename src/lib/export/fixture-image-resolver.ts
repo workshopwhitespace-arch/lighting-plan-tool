@@ -1,6 +1,7 @@
 import { getFixtureImage } from "@/lib/fixtures/fixture-images";
 import type { FixtureLibraryEntry } from "@/lib/fixtures/library";
 import type { VariantQuantityGroup } from "@/lib/fixtures/calculations";
+import { getSignedFixtureImageUrl } from "@/lib/supabase/storage";
 
 export interface ResolvedFixtureThumbnail {
   dataUrl: string;
@@ -164,27 +165,49 @@ export async function resolveVariantImageDataUrl(
       }
     }
 
+    if (variant.model) {
+      try {
+        const blob = await getFixtureImage(variant.model);
+        if (blob && blob.size > 0) {
+          return await blobToDataUrl(blob);
+        }
+      } catch {
+        // IndexedDB unavailable or record not found
+      }
+    }
+
     // 2. Check library catalog entry imageUrl or variant imageUrl
     const entry = variant.variantId && libraryMap ? libraryMap.get(variant.variantId) : undefined;
     const rawUrl = entry?.imageUrl || variant.imageUrl;
 
-    if (rawUrl) {
+    if (rawUrl && !rawUrl.startsWith("blob:")) {
       if (rawUrl.startsWith("data:")) {
         return rawUrl;
       }
-      // If it's a blob URL or remote URL, try converting to Data URL if fetch is available
-      if (typeof fetch === "function" && (rawUrl.startsWith("blob:") || rawUrl.startsWith("http"))) {
+      let urlToFetch = rawUrl;
+      if (!rawUrl.startsWith("http")) {
+        // Resolve private Supabase Storage path
         try {
-          const resp = await fetch(rawUrl);
+          const signed = await getSignedFixtureImageUrl(rawUrl);
+          if (signed) {
+            urlToFetch = signed;
+          }
+        } catch {
+          // Fallback to rawUrl
+        }
+      }
+      if (typeof fetch === "function" && urlToFetch.startsWith("http")) {
+        try {
+          const resp = await fetch(urlToFetch);
           if (resp.ok) {
             const blob = await resp.blob();
             return await blobToDataUrl(blob);
           }
         } catch {
-          // Fetch failed, return raw URL as fallback
+          // Fetch failed, return urlToFetch as fallback
         }
       }
-      return rawUrl;
+      return urlToFetch;
     }
 
     return null;

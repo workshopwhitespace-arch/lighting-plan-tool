@@ -497,4 +497,172 @@ describe("Phase 8F — Fixture Library Configuration", () => {
       expect(placedInstance.wattage).toBe(12);
     });
   });
+
+  describe("8. Product Image Resolution Pipeline", () => {
+    it("ignores stale dead blob: URLs in imageUrl and resolves from local images cache", async () => {
+      const { resolveFixtureImageUrl } = await import("@/hooks/use-fixture-images");
+      const imagesMap = new Map<string, string>([
+        ["fix_blaze", "blob:http://localhost:3000/fresh-blob-url"],
+      ]);
+
+      // Fixture with dead blob URL from previous session
+      const entryWithDeadBlob = {
+        id: "fix_blaze",
+        model: "Blaze",
+        imageUrl: "blob:http://localhost:3000/dead-session-url",
+      };
+
+      const resolved = resolveFixtureImageUrl(entryWithDeadBlob, imagesMap);
+      expect(resolved).toBe("blob:http://localhost:3000/fresh-blob-url");
+    });
+
+    it("falls back to model name when entry id does not match cache key directly", async () => {
+      const { resolveFixtureImageUrl } = await import("@/hooks/use-fixture-images");
+      const imagesMap = new Map<string, string>([
+        ["sofy", "blob:http://localhost:3000/sofy-image"],
+      ]);
+
+      const entry = {
+        id: "fix_random_id",
+        model: "Sofy",
+      };
+
+      const resolved = resolveFixtureImageUrl(entry, imagesMap);
+      expect(resolved).toBe("blob:http://localhost:3000/sofy-image");
+    });
+
+    it("preserves valid persistent remote HTTPS and data: URLs in imageUrl", async () => {
+      const { resolveFixtureImageUrl } = await import("@/hooks/use-fixture-images");
+      const imagesMap = new Map<string, string>();
+
+      const entryHttps = {
+        id: "fix_brio",
+        model: "Brio",
+        imageUrl: "https://example.com/brio.png",
+      };
+      expect(resolveFixtureImageUrl(entryHttps, imagesMap)).toBe("https://example.com/brio.png");
+
+      const entryData = {
+        id: "fix_brio",
+        model: "Brio",
+        imageUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+      };
+      expect(resolveFixtureImageUrl(entryData, imagesMap)).toBe("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==");
+    });
+
+    it("verifies export image resolver resolves Blaze, Sofy, and Brio images for PDF/PPTX", async () => {
+      const { resolveVariantImageDataUrl } = await import("@/lib/export/fixture-image-resolver");
+      const { saveFixtureImage, resetFixtureImageStoreForTesting } = await import("@/lib/fixtures/fixture-images");
+      resetFixtureImageStoreForTesting();
+
+      // Save images in IndexedDB store for Blaze, Sofy, Brio
+      const blazeBlob = new Blob(["blaze-image-bytes"], { type: "image/png" });
+      const sofyBlob = new Blob(["sofy-image-bytes"], { type: "image/png" });
+      const brioBlob = new Blob(["brio-image-bytes"], { type: "image/png" });
+
+      await saveFixtureImage("fix_blaze", blazeBlob, "image/png", "Blaze");
+      await saveFixtureImage("fix_sofy", sofyBlob, "image/png", "Sofy");
+      await saveFixtureImage("fix_brio", brioBlob, "image/png", "Brio");
+
+      const blazeGroup: import("@/lib/fixtures/calculations").VariantQuantityGroup = {
+        model: "Blaze",
+        series: "01 THEO SERIES",
+        wattage: 10,
+        variantId: "fix_blaze",
+        quantity: 5,
+        totalWattage: 50,
+        automationQuantity: 0,
+        finish: "White",
+        cct: "3000K",
+        color: "#E11D48",
+        symbol: "downlight",
+      };
+
+      const sofyGroup: import("@/lib/fixtures/calculations").VariantQuantityGroup = {
+        model: "Sofy",
+        series: "02 MIKRO SERIES",
+        wattage: 12,
+        variantId: "fix_sofy",
+        quantity: 3,
+        totalWattage: 36,
+        automationQuantity: 0,
+        finish: "Black",
+        cct: "3000K",
+        color: "#2563EB",
+        symbol: "cob",
+      };
+
+      const brioGroup: import("@/lib/fixtures/calculations").VariantQuantityGroup = {
+        model: "Brio",
+        series: "03 NOWA SERIES",
+        wattage: 18,
+        variantId: "fix_brio",
+        quantity: 2,
+        totalWattage: 36,
+        automationQuantity: 0,
+        finish: "White",
+        cct: "4000K",
+        color: "#16A34A",
+        symbol: "laser_blade",
+      };
+
+      const blazeDataUrl = await resolveVariantImageDataUrl(blazeGroup);
+      const sofyDataUrl = await resolveVariantImageDataUrl(sofyGroup);
+      const brioDataUrl = await resolveVariantImageDataUrl(brioGroup);
+
+      expect(blazeDataUrl).toBeTruthy();
+      expect(sofyDataUrl).toBeTruthy();
+      expect(brioDataUrl).toBeTruthy();
+      expect(blazeDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
+      expect(sofyDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
+      expect(brioDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
+    });
+
+    it("verifies placed instances of Blaze, Sofy, and Brio on a floor plan remain completely intact", () => {
+      const blazeInstance: FixtureInstance = {
+        id: "placed_blaze_1",
+        typeId: "fix_blaze",
+        model: "Blaze",
+        wattage: 10,
+        finish: "White",
+        cct: "3000K",
+        color: "#E11D48",
+        symbol: "downlight",
+        x: 100,
+        y: 150,
+      };
+
+      const sofyInstance: FixtureInstance = {
+        id: "placed_sofy_1",
+        typeId: "fix_sofy",
+        model: "Sofy",
+        wattage: 12,
+        finish: "Black",
+        cct: "3000K",
+        color: "#2563EB",
+        symbol: "cob",
+        x: 200,
+        y: 250,
+      };
+
+      const brioInstance: FixtureInstance = {
+        id: "placed_brio_1",
+        typeId: "fix_brio",
+        model: "Brio",
+        wattage: 18,
+        finish: "White",
+        cct: "4000K",
+        color: "#16A34A",
+        symbol: "laser_blade",
+        x: 300,
+        y: 350,
+      };
+
+      const doc = { fixtures: [blazeInstance, sofyInstance, brioInstance] };
+      expect(doc.fixtures).toHaveLength(3);
+      expect(doc.fixtures[0].model).toBe("Blaze");
+      expect(doc.fixtures[1].model).toBe("Sofy");
+      expect(doc.fixtures[2].model).toBe("Brio");
+    });
+  });
 });

@@ -299,7 +299,7 @@ export function FixturesView() {
 
       if (imageFile) {
         try {
-          await saveFixtureImage(created.id, imageFile, imageFile.type);
+          await saveFixtureImage(created.id, imageFile, imageFile.type, form.model.trim());
           await refreshImages();
         } catch (error) {
           setImageError(
@@ -360,7 +360,7 @@ export function FixturesView() {
 
       try {
         if (imageFile) {
-          await saveFixtureImage(editFixture.id, imageFile, imageFile.type);
+          await saveFixtureImage(editFixture.id, imageFile, imageFile.type, form.model.trim());
           await refreshImages();
         } else if (imageRemoved) {
           await deleteFixtureImage(editFixture.id);
@@ -396,7 +396,7 @@ export function FixturesView() {
     try {
       const blob = await getFixtureImage(entry.id);
       if (blob) {
-        await saveFixtureImage(duplicated.id, blob, blob.type);
+        await saveFixtureImage(duplicated.id, blob, blob.type, duplicated.model);
         await refreshImages();
       }
     } catch (error) {

@@ -107,4 +107,21 @@ describe("fixture product image persistence", () => {
   it("returns null for an unknown fixture", async () => {
     expect(await getFixtureImage("missing")).toBeNull();
   });
+
+  it("saves with model name and retrieves by model name case-insensitively", async () => {
+    const blob = new Blob(["blaze-png"], { type: "image/png" });
+    await saveFixtureImage("fix-blaze-1", blob, "image/png", "Blaze");
+
+    // Read by fixtureId
+    const byId = await getFixtureImage("fix-blaze-1");
+    expect(byId).not.toBeNull();
+
+    // Read by model name
+    const byModel = await getFixtureImage("Blaze");
+    expect(byModel).not.toBeNull();
+
+    // Read by lowercase model name
+    const byLower = await getFixtureImage("blaze");
+    expect(byLower).not.toBeNull();
+  });
 });

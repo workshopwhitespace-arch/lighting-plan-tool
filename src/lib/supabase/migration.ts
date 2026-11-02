@@ -1,12 +1,19 @@
 import { loadProjects, type Project, type Floor } from "@/lib/projects";
 import {
+  CLEANUP_DELETED_MODELS,
   loadFixtureLibrary,
   DEFAULT_LIBRARY_FIXTURES,
   type FixtureLibraryEntry,
 } from "@/lib/fixtures/library";
 import { listAllDrawings, clearAllDrawings } from "@/lib/editor/idb";
+import { getFixtureImage } from "@/lib/fixtures/fixture-images";
 import { getBrowserSupabase, isCloudConfigured } from "./client";
-import { DRAWINGS_BUCKET, sanitizeStorageName, MAX_DRAWING_BYTES } from "./storage";
+import {
+  DRAWINGS_BUCKET,
+  sanitizeStorageName,
+  MAX_DRAWING_BYTES,
+  uploadFixtureImageToCloud,
+} from "./storage";
 
 export interface LocalDataInventory {
   projects: Project[];
@@ -72,7 +79,11 @@ export async function inspectLocalData(): Promise<LocalDataInventory> {
   const allLibrary = loadFixtureLibrary();
 
   const defaultIds = new Set(DEFAULT_LIBRARY_FIXTURES.map((f) => f.id));
-  const customVariants = allLibrary.filter((item) => !defaultIds.has(item.id));
+  const customVariants = allLibrary.filter(
+    (item) =>
+      !defaultIds.has(item.id) &&
+      !CLEANUP_DELETED_MODELS.has(item.model.trim().toLowerCase()),
+  );
 
   let floorCount = 0;
   let fixtureCount = 0;
@@ -205,6 +216,20 @@ export async function migrateLocalDataToSupabase(
 
     updateProgress("fixtures", `Fixture: ${item.model}`);
     try {
+      let cloudImageUrl: string | null =
+        item.imageUrl && !item.imageUrl.startsWith("blob:") ? item.imageUrl : null;
+      try {
+        const localImageBlob = await getFixtureImage(item.id);
+        if (localImageBlob) {
+          const uploadRes = await uploadFixtureImageToCloud(item.id, localImageBlob);
+          if (uploadRes?.storagePath) {
+            cloudImageUrl = uploadRes.storagePath;
+          }
+        }
+      } catch (imgErr) {
+        console.warn(`Could not upload image for fixture ${item.model}:`, imgErr);
+      }
+
       const { error } = await supabase.from("fixtures").upsert(
         {
           id: item.id,
@@ -214,10 +239,10 @@ export async function migrateLocalDataToSupabase(
           description: item.description || "",
           wattage: item.wattages[0] ?? 0,
           finish: "",
-          cct: "",
+          cct: JSON.stringify({ wattages: item.wattages, series: item.series }),
           color: "#F59E0B",
           symbol: item.symbol,
-          image_url: item.imageUrl || null,
+          image_url: cloudImageUrl,
           automation_eligible: false,
           is_archived: Boolean(item.isArchived),
           created_at: item.createdAt || new Date().toISOString(),
