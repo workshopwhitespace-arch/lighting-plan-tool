@@ -57,6 +57,46 @@ describe("computeQuantities", () => {
     expect(computeQuantities(broken)).toEqual({ count: 2, wattage: 0 });
   });
 
+  it("uses the selected wattage variant for connected load", () => {
+    const multiVariant = {
+      ...downlight,
+      id: "multi-variant",
+      model: "DL-Multi",
+      wattages: [7, 12, 18],
+    };
+    const doc: EditorDoc = {
+      fixtures: [
+        createFixtureFromCatalog(multiVariant, { x: 0, y: 0 }, "a", undefined, {
+          wattage: 7,
+        }),
+        createFixtureFromCatalog(multiVariant, { x: 1, y: 0 }, "b", undefined, {
+          wattage: 12,
+        }),
+        createFixtureFromCatalog(multiVariant, { x: 2, y: 0 }, "c", undefined, {
+          wattage: 18,
+        }),
+      ],
+    };
+    expect(computeQuantities(doc)).toEqual({ count: 3, wattage: 37 });
+  });
+
+  it("falls back to the first variant when a wattage is not offered", () => {
+    const multiVariant = {
+      ...downlight,
+      id: "multi-variant-fallback",
+      model: "DL-Multi",
+      wattages: [7, 12],
+    };
+    const fixture = createFixtureFromCatalog(
+      multiVariant,
+      { x: 0, y: 0 },
+      "a",
+      undefined,
+      { wattage: 99 },
+    );
+    expect(fixture.wattage).toBe(7);
+  });
+
   it("never changes when fixtures are only moved", () => {
     const doc = docWith(["a", "b", "c", "d"]);
     const before = computeQuantities(doc);

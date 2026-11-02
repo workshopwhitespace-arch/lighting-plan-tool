@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { persistFloorDrawing, loadFloorDrawing, removeFloorDrawing } from "@/lib/editor/drawing-loader";
+import { renderPdfPage } from "@/lib/editor/pdf-import";
 import { updateProject } from "@/hooks/use-projects";
 import {
   DEFAULT_WORLD,
@@ -12,15 +13,32 @@ import {
   type Viewport,
 } from "@/lib/editor/geometry";
 import {
+  computeAutomaticFixtureColor,
+  findPaletteColorByHex,
+  getModelKey,
+  resolveFloorModelColors,
+} from "@/lib/editor/palette";
+import {
+  addArea,
+  deleteArea,
+  syncAreaColorsWithFixtures,
+  updateArea,
+} from "@/lib/editor/area-ops";
+import {
   addFixture,
+  alignFixtures,
   createFixtureFromCatalog,
   createFixtureId,
   deleteFixtures,
+  distributeFixtures,
   duplicateFixtures,
   nudgeFixtures,
   pruneSelection,
   updateFixture,
   updateFixtures,
+  type AlignmentType,
+  type CreateFixtureOptions,
+  type DistributionType,
 } from "@/lib/editor/fixture-ops";
 import {
   canRedo,
@@ -33,18 +51,22 @@ import {
 } from "@/lib/editor/history";
 import { computeQuantities, type Quantities } from "@/lib/editor/quantities";
 import type {
+  AreaShape,
+  CropBox,
+  DrawingDisplayMode,
   EditorDoc,
   EditorTool,
   FixtureId,
   FixtureInstance,
+  ModelColorMap,
 } from "@/lib/editor/types";
 import type { FixtureCatalogEntry } from "@/lib/fixtures/catalog";
-import type { Floor, FloorBackground, Project } from "@/lib/projects";
+import { generateId, type Floor, type FloorBackground, type Project } from "@/lib/projects";
 
 /** How long an edit must sit idle before it is written to local storage. */
 const AUTOSAVE_DELAY_MS = 600;
 
-export type SaveStatus = "saved" | "unsaved" | "saving";
+export type SaveStatus = "saved" | "unsaved" | "saving" | "pending_sync";
 
 export interface UseEditorOptions {
   project: Project;
@@ -54,7 +76,15 @@ export interface UseEditorOptions {
   initialFixtures: FixtureInstance[];
   /** Background metadata from the store (image/PDF bytes are NOT persisted). */
   initialBackground?: FloorBackground;
+  /** Custom area marking shapes (Phase 8E) */
+  initialAreas?: AreaShape[];
+  /** Floor-level model color assignments */
+  initialModelColors?: ModelColorMap;
+  /** Deleted fixture IDs preserved as tombstones */
+  initialDeletedFixtureIds?: string[];
 }
+
+export type { AlignmentType, DistributionType };
 
 export interface UseEditorResult {
   /* Document */
@@ -70,14 +100,26 @@ export interface UseEditorResult {
   /* Tools */
   tool: EditorTool;
   activeTypeId: string | null;
+  /** Wattage variant selected for the next placement. */
+  activeWattage: number | null;
   setTool: (tool: EditorTool) => void;
   setActiveTypeId: (typeId: string | null) => void;
+  setActiveWattage: (wattage: number | null) => void;
+  /** Body finish / CCT applied to newly placed fixtures. */
+  placementFinish: string;
+  placementCct: string;
+  setPlacementFinish: (finish: string) => void;
+  setPlacementCct: (cct: string) => void;
   setSelection: (ids: readonly FixtureId[]) => void;
   toggleSelection: (id: FixtureId, additive: boolean) => void;
   clearSelection: () => void;
 
   /* Document actions */
-  placeFixture: (entry: FixtureCatalogEntry, at: { x: number; y: number }) => FixtureId;
+  placeFixture: (
+    entry: FixtureCatalogEntry,
+    at: { x: number; y: number },
+    options?: CreateFixtureOptions,
+  ) => FixtureId;
   beginInteraction: () => void;
   previewInteraction: (next: EditorDoc) => void;
   commitInteraction: () => void;
@@ -85,14 +127,32 @@ export interface UseEditorResult {
   deleteSelection: () => void;
   duplicateSelection: () => void;
   nudgeSelection: (direction: "up" | "down" | "left" | "right", step?: number) => void;
+  alignSelection: (alignment: AlignmentType) => void;
+  distributeSelection: (distribution: DistributionType) => void;
   updateFixtureProps: (
     id: FixtureId,
     patch: Partial<Omit<FixtureInstance, "id">>,
     coalesceKey?: string,
   ) => void;
   updateSelectionProps: (patch: Partial<Omit<FixtureInstance, "id">>) => void;
+  resetFixtureColorToAuto: (id: FixtureId) => void;
   undo: () => void;
   redo: () => void;
+
+  /* Area Marking (Phase 8E) */
+  selectedAreaId: string | null;
+  setSelectedAreaId: (id: string | null) => void;
+  addArea: (area: AreaShape) => void;
+  updateArea: (id: string, patch: Partial<AreaShape>) => void;
+  deleteArea: (id: string) => void;
+
+  /* Drawing Display Mode & Crop (Phase 8E) */
+  drawingDisplayMode: DrawingDisplayMode;
+  grayscaleIntensity: number;
+  setDrawingDisplayMode: (mode: DrawingDisplayMode, intensity?: number) => void;
+  crop: CropBox | null;
+  applyCrop: (crop: CropBox) => void;
+  resetCrop: () => void;
 
   /* Viewport */
   viewport: Viewport;
@@ -111,23 +171,76 @@ export interface UseEditorResult {
   backgroundRestorable: boolean;
   importError: string | null;
   importImage: (file: File) => Promise<void>;
-  importPdf: (file: File) => Promise<void>;
+  importPdf: (file: File, pageNumber?: number) => Promise<void>;
+  importMultiplePdfPages: (
+    file: File,
+    pages: number[],
+    onProgress?: (current: number, total: number, pageNumber: number) => void,
+  ) => Promise<void>;
   clearBackground: () => void;
+
+  /* Snapping & Guides */
+  snapEnabled: boolean;
+  setSnapEnabled: (enabled: boolean | ((current: boolean) => boolean)) => void;
+  toggleSnap: () => void;
 
   /* Persistence */
   saveStatus: SaveStatus;
+  flushAutosave: () => void;
+}
+
+/** Reads the natural pixel size of an image object URL. */
+function readImageSize(url: string): Promise<Size> {
+  return new Promise<Size>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () =>
+      resolve({ width: image.naturalWidth, height: image.naturalHeight });
+    image.onerror = () => reject(new Error("Could not read the image file."));
+    image.src = url;
+  });
+}
+
+/**
+ * True when two background descriptors describe the same stored bytes.
+ * Used to avoid rewriting (and re-syncing) a project on every editor open.
+ */
+function sameBackgroundMeta(a: FloorBackground, b: FloorBackground): boolean {
+  return (
+    a.kind === b.kind &&
+    a.mime === b.mime &&
+    a.sizeBytes === b.sizeBytes &&
+    a.width === b.width &&
+    a.height === b.height
+  );
 }
 
 function persistFloor(
   floor: Floor,
   fixtures: FixtureInstance[],
+  areas: AreaShape[],
   background: FloorBackground | null,
+  modelColors?: ModelColorMap,
+  deletedFixtureIds?: string[],
 ): Floor {
-  const next: Floor = { ...floor, fixtures };
+  const mergedDeleted = Array.from(
+    new Set([...(floor.deletedFixtureIds ?? []), ...(deletedFixtureIds ?? [])]),
+  );
+  const activeFixtures = fixtures.filter((f) => !mergedDeleted.includes(f.id));
+  const next: Floor = {
+    ...floor,
+    fixtures: activeFixtures,
+    areas,
+    ...(mergedDeleted.length > 0 ? { deletedFixtureIds: mergedDeleted } : {}),
+  };
   if (background) {
     next.background = background;
   } else {
     delete next.background;
+  }
+  if (modelColors && Object.keys(modelColors).length > 0) {
+    next.modelColors = modelColors;
+  } else {
+    delete next.modelColors;
   }
   return next;
 }
@@ -141,15 +254,39 @@ function persistFloor(
  * from the document alone — moving a fixture can never change them.
  */
 export function useEditor(options: UseEditorOptions): UseEditorResult {
-  const { project, floorId, floorName, initialFixtures, initialBackground } = options;
+  const {
+    project,
+    floorId,
+    floorName,
+    initialFixtures,
+    initialBackground,
+    initialAreas,
+    initialModelColors,
+    initialDeletedFixtureIds,
+  } = options;
 
-  const [history, setHistory] = React.useState<HistoryState<EditorDoc>>(() =>
-    createHistory<EditorDoc>({ fixtures: initialFixtures }),
-  );
+  const [history, setHistory] = React.useState<HistoryState<EditorDoc>>(() => {
+    const floorDeleted = project?.floors?.find((f) => f.id === floorId)?.deletedFixtureIds ?? [];
+    const mergedDeleted = new Set([...(initialDeletedFixtureIds ?? []), ...floorDeleted]);
+    const cleanFixtures = initialFixtures.filter((f) => !mergedDeleted.has(f.id));
+    return createHistory<EditorDoc>({
+      fixtures: cleanFixtures,
+      areas: initialAreas ?? [],
+      modelColors: resolveFloorModelColors({
+        fixtures: cleanFixtures,
+        modelColors: initialModelColors,
+      }),
+      deletedFixtureIds: Array.from(mergedDeleted),
+    });
+  });
   const [liveDoc, setLiveDoc] = React.useState<EditorDoc | null>(null);
   const [selection, setSelectionState] = React.useState<FixtureId[]>([]);
+  const [selectedAreaId, setSelectedAreaId] = React.useState<string | null>(null);
   const [tool, setTool] = React.useState<EditorTool>("select");
-  const [activeTypeId, setActiveTypeId] = React.useState<string | null>(null);
+  const [activeTypeId, setActiveTypeIdState] = React.useState<string | null>(null);
+  const [activeWattage, setActiveWattageState] = React.useState<number | null>(null);
+  const [placementFinish, setPlacementFinish] = React.useState("White");
+  const [placementCct, setPlacementCct] = React.useState("3000K");
 
   const [containerSize, setContainerSizeState] = React.useState<Size>({
     width: 1200,
@@ -170,11 +307,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const backgroundUrlRef = React.useRef<string | null>(null);
 
   const [saveStatus, setSaveStatus] = React.useState<SaveStatus>("saved");
+  const [snapEnabled, setSnapEnabled] = React.useState(true);
+
+  const toggleSnap = React.useCallback(() => {
+    setSnapEnabled((current) => !current);
+  }, []);
 
   /* ── Derived ─────────────────────────────────────────────────────────── */
 
   const doc = liveDoc ?? history.present;
-  const quantities = React.useMemo(() => computeQuantities(doc), [doc]);
+  const quantities = React.useMemo(() => computeQuantities(history.present), [history.present]);
   const selectedFixtures = React.useMemo(() => {
     if (selection.length === 0) {
       return [];
@@ -195,6 +337,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   const setSelection = React.useCallback((ids: readonly FixtureId[]) => {
     setSelectionState([...ids]);
+    if (ids.length > 0) {
+      setSelectedAreaId(null);
+    }
   }, []);
 
   const toggleSelection = React.useCallback((id: FixtureId, additive: boolean) => {
@@ -206,10 +351,22 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         ? current.filter((entry) => entry !== id)
         : [...current, id];
     });
+    setSelectedAreaId(null);
   }, []);
 
   const clearSelection = React.useCallback(() => {
     setSelectionState((current) => (current.length === 0 ? current : []));
+  }, []);
+
+  const setActiveTypeId = React.useCallback((typeId: string | null) => {
+    setActiveTypeIdState(typeId);
+    // A wattage variant belongs to a specific model; reset it when the model
+    // changes so the palette can choose the new model's first variant.
+    setActiveWattageState(null);
+  }, []);
+
+  const setActiveWattage = React.useCallback((wattage: number | null) => {
+    setActiveWattageState(wattage);
   }, []);
 
   /* ── Document actions ────────────────────────────────────────────────── */
@@ -219,13 +376,21 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     liveDocRef.current = liveDoc;
   });
 
+  const latestDocRef = React.useRef<EditorDoc>(history.present);
+  React.useEffect(() => {
+    latestDocRef.current = liveDoc ?? history.present;
+  }, [liveDoc, history.present]);
+
+  const flushSaveRef = React.useRef<(explicitDoc?: EditorDoc) => void>(() => {});
+
   const currentDoc = React.useCallback(
-    (): EditorDoc => liveDocRef.current ?? history.present,
-    [history.present],
+    (): EditorDoc => liveDocRef.current ?? latestDocRef.current,
+    [],
   );
 
   const commit = React.useCallback(
     (next: EditorDoc, opts?: { coalesceKey?: string }) => {
+      latestDocRef.current = next;
       setLiveDoc(null);
       liveDocRef.current = null;
       setHistory((current) => commitHistory(current, next, opts));
@@ -234,14 +399,64 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   );
 
   const placeFixture = React.useCallback(
-    (entry: FixtureCatalogEntry, at: { x: number; y: number }): FixtureId => {
-      const fixture = createFixtureFromCatalog(entry, at, createFixtureId());
-      const next = addFixture(currentDoc(), fixture);
+    (
+      entry: FixtureCatalogEntry,
+      at: { x: number; y: number },
+      options?: CreateFixtureOptions,
+    ): FixtureId => {
+      const current = currentDoc();
+      const modelKey = entry.id || entry.model;
+      const assigned = computeAutomaticFixtureColor({
+        targetPoint: at,
+        existingFixtures: current.fixtures,
+        modelKey,
+        entry,
+        modelColors: current.modelColors,
+      });
+
+      if (assigned.isAllAssigned) {
+        console.warn(
+          "All 20 palette colors are currently in use on this floor. Reusing palette color:",
+          assigned.hex,
+        );
+      }
+
+      const maxCreationIndex = current.fixtures.reduce(
+        (max, f) => Math.max(max, f.creationIndex ?? 0),
+        0,
+      );
+      const creationIndex = maxCreationIndex + 1;
+
+      const fixture = createFixtureFromCatalog(
+        entry,
+        at,
+        createFixtureId(),
+        {
+          hex: assigned.hex,
+          paletteIndex: assigned.paletteIndex,
+          colorMode: assigned.colorMode,
+          creationIndex,
+        },
+        {
+          wattage: options?.wattage ?? activeWattage,
+          finish: options?.finish ?? placementFinish,
+          cct: options?.cct ?? placementCct,
+        },
+      );
+
+      const next = addFixture(
+        {
+          ...current,
+          modelColors: assigned.modelColors ?? current.modelColors,
+        },
+        fixture,
+      );
       commit(next.doc);
       setSelectionState([next.id]);
+      setSelectedAreaId(null);
       return next.id;
     },
-    [commit, currentDoc],
+    [activeWattage, commit, currentDoc, placementCct, placementFinish],
   );
 
   const beginInteraction = React.useCallback(() => {
@@ -260,6 +475,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     liveDocRef.current = null;
     setLiveDoc(null);
     if (current !== null) {
+      latestDocRef.current = current;
       setHistory((h) => commitHistory(h, current));
     }
   }, []);
@@ -271,11 +487,20 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   const deleteSelection = React.useCallback(() => {
     if (selection.length === 0) {
+      if (selectedAreaId) {
+        const next = deleteArea(currentDoc(), selectedAreaId);
+        commit(next);
+        setSelectedAreaId(null);
+        flushSaveRef.current(next);
+      }
       return;
     }
-    commit(deleteFixtures(currentDoc(), selection));
+    const next = deleteFixtures(currentDoc(), selection);
+    commit(next);
     setSelectionState([]);
-  }, [commit, currentDoc, selection]);
+    // Immediately persist deletion without waiting for autosave debounce delay
+    flushSaveRef.current(next);
+  }, [commit, currentDoc, selection, selectedAreaId]);
 
   const duplicateSelection = React.useCallback(() => {
     if (selection.length === 0) {
@@ -298,9 +523,46 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     [commit, currentDoc, selection],
   );
 
+  const alignSelection = React.useCallback(
+    (alignment: AlignmentType) => {
+      if (selection.length < 2) {
+        return;
+      }
+      const before = currentDoc();
+      const next = alignFixtures(before, selection, alignment);
+      if (next !== before) {
+        commit(next);
+      }
+    },
+    [commit, currentDoc, selection],
+  );
+
+  const distributeSelection = React.useCallback(
+    (distribution: DistributionType) => {
+      if (selection.length < 3) {
+        return;
+      }
+      const before = currentDoc();
+      const next = distributeFixtures(before, selection, distribution);
+      if (next !== before) {
+        commit(next);
+      }
+    },
+    [commit, currentDoc, selection],
+  );
+
   const updateFixtureProps = React.useCallback(
     (id: FixtureId, patch: Partial<Omit<FixtureInstance, "id">>, coalesceKey?: string) => {
-      commit(updateFixture(currentDoc(), id, patch), {
+      const patchWithMode: Partial<Omit<FixtureInstance, "id">> = { ...patch };
+      if (patch.color) {
+        patchWithMode.colorMode = "manual";
+        const paletteCol = findPaletteColorByHex(patch.color);
+        if (paletteCol) {
+          patchWithMode.paletteIndex = paletteCol.index;
+        }
+      }
+      const updated = updateFixture(currentDoc(), id, patchWithMode);
+      commit(syncAreaColorsWithFixtures(updated), {
         coalesceKey: coalesceKey ?? `props:${id}`,
       });
       setSelectionState((current) => (current.includes(id) ? current : [...current, id]));
@@ -313,12 +575,116 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       if (selection.length === 0) {
         return;
       }
-      commit(updateFixtures(currentDoc(), selection, patch), {
+      const patchWithMode: Partial<Omit<FixtureInstance, "id">> = { ...patch };
+      if (patch.color) {
+        patchWithMode.colorMode = "manual";
+        const paletteCol = findPaletteColorByHex(patch.color);
+        if (paletteCol) {
+          patchWithMode.paletteIndex = paletteCol.index;
+        }
+      }
+      const updated = updateFixtures(currentDoc(), selection, patchWithMode);
+      commit(syncAreaColorsWithFixtures(updated), {
         coalesceKey: `props:multi:${selection.join(",")}`,
       });
     },
     [commit, currentDoc, selection],
   );
+
+  const resetFixtureColorToAuto = React.useCallback(
+    (id: FixtureId) => {
+      const current = currentDoc();
+      const target = current.fixtures.find((f) => f.id === id);
+      if (!target) return;
+      const modelKey = getModelKey(target);
+      const assigned = computeAutomaticFixtureColor({
+        targetPoint: { x: target.x, y: target.y },
+        existingFixtures: current.fixtures.filter((f) => f.id !== id),
+        modelKey,
+        entry: target,
+        modelColors: current.modelColors,
+      });
+      const updated = updateFixture(current, id, {
+        color: assigned.hex,
+        colorMode: "auto",
+        paletteIndex: assigned.paletteIndex,
+      });
+      const nextDoc = {
+        ...updated,
+        modelColors: assigned.modelColors ?? current.modelColors,
+      };
+      commit(syncAreaColorsWithFixtures(nextDoc));
+    },
+    [commit, currentDoc],
+  );
+
+  /* ── Area Marking actions ────────────────────────────────────────────── */
+
+  const addAreaAction = React.useCallback(
+    (area: AreaShape) => {
+      commit(addArea(currentDoc(), area));
+      setSelectedAreaId(area.id);
+      setSelectionState([]);
+    },
+    [commit, currentDoc],
+  );
+
+  const updateAreaAction = React.useCallback(
+    (id: string, patch: Partial<AreaShape>) => {
+      commit(updateArea(currentDoc(), id, patch));
+    },
+    [commit, currentDoc],
+  );
+
+  const deleteAreaAction = React.useCallback(
+    (id: string) => {
+      commit(deleteArea(currentDoc(), id));
+      setSelectedAreaId((current) => (current === id ? null : current));
+    },
+    [commit, currentDoc],
+  );
+
+  /* ── Drawing Display Mode & Crop ─────────────────────────────────────── */
+
+  const drawingDisplayMode: DrawingDisplayMode = backgroundMeta?.displayMode ?? "color";
+  const grayscaleIntensity: number =
+    backgroundMeta?.grayscaleIntensity ?? (drawingDisplayMode === "bw" ? 100 : 0);
+
+  const setDrawingDisplayMode = React.useCallback(
+    (mode: DrawingDisplayMode, intensity?: number) => {
+      setBackgroundMeta((current) => {
+        if (!current) return null;
+        return {
+          ...current,
+          displayMode: mode,
+          grayscaleIntensity: intensity ?? (mode === "bw" ? 100 : 0),
+        };
+      });
+    },
+    [],
+  );
+
+  const crop: CropBox | null = backgroundMeta?.crop ?? null;
+
+  const applyCrop = React.useCallback((nextCrop: CropBox) => {
+    setBackgroundMeta((current) => {
+      if (!current) return null;
+      return {
+        ...current,
+        crop: nextCrop,
+      };
+    });
+  }, []);
+
+  const resetCrop = React.useCallback(() => {
+    setBackgroundMeta((current) => {
+      if (!current) return null;
+      return {
+        ...current,
+        crop: null,
+      };
+    });
+  }, []);
 
   const undo = React.useCallback(() => {
     liveDocRef.current = null;
@@ -415,13 +781,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     async (file: File): Promise<void> => {
       const url = URL.createObjectURL(file);
       try {
-        const size = await new Promise<Size>((resolve, reject) => {
-          const image = new Image();
-          image.onload = () =>
-            resolve({ width: image.naturalWidth, height: image.naturalHeight });
-          image.onerror = () => reject(new Error("Could not read the image file."));
-          image.src = url;
-        });
+        const size = await readImageSize(url);
 
         // Persist locally in IndexedDB & to Supabase Cloud if authenticated
         const { cloudResult } = await persistFloorDrawing(floorId, file, file.name);
@@ -451,45 +811,73 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   );
 
   const importPdf = React.useCallback(
-    async (file: File): Promise<void> => {
+    async (file: File, pageNumber = 1): Promise<void> => {
       try {
-        const pdfjs = await import("pdfjs-dist");
-        pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+        const result = await renderPdfPage(file, pageNumber);
+        const url = URL.createObjectURL(result.blob);
+        const world: Size = { width: result.width, height: result.height };
 
-        const data = await file.arrayBuffer();
-        const task = pdfjs.getDocument({ data });
-        const pdf = await task.promise;
-        try {
-          const pageCount = pdf.numPages;
-          const page = await pdf.getPage(1);
-          const baseViewport = page.getViewport({ scale: 1 });
-          // ~2x render for legibility, capped so huge sheets stay manageable.
-          const scale = Math.min(2, 1800 / Math.max(baseViewport.width, 1));
-          const renderViewport = page.getViewport({ scale });
+        // Persist the original PDF file locally and in cloud storage
+        const { cloudResult } = await persistFloorDrawing(floorId, file, file.name);
 
-          const canvas = document.createElement("canvas");
-          canvas.width = Math.max(1, Math.floor(renderViewport.width));
-          canvas.height = Math.max(1, Math.floor(renderViewport.height));
-          const context = canvas.getContext("2d");
-          if (!context) {
-            throw new Error("Canvas is unavailable in this browser.");
-          }
-          await page.render({
-            canvas,
-            canvasContext: context,
-            viewport: renderViewport,
-          }).promise;
+        applyBackground(
+          url,
+          {
+            kind: "pdf",
+            name: file.name,
+            mime: "application/pdf",
+            sizeBytes: file.size,
+            width: world.width,
+            height: world.height,
+            pageCount: result.pageCount,
+            page: result.page,
+            importedAt: new Date().toISOString(),
+            ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
+          },
+          world,
+        );
+      } catch (error) {
+        setImportError(
+          error instanceof Error ? error.message : "Failed to import the PDF.",
+        );
+      }
+    },
+    [applyBackground, floorId],
+  );
 
-          const blob = await new Promise<Blob | null>((resolve) =>
-            canvas.toBlob(resolve, "image/png"),
-          );
-          if (!blob) {
-            throw new Error("Could not encode the rendered PDF page.");
-          }
-          const url = URL.createObjectURL(blob);
-          const world: Size = { width: canvas.width, height: canvas.height };
+  const importMultiplePdfPages = React.useCallback(
+    async (
+      file: File,
+      pages: number[],
+      onProgress?: (current: number, total: number, pageNumber: number) => void,
+    ): Promise<void> => {
+      try {
+        const sortedPages = [...pages].sort((a, b) => a - b);
+        if (sortedPages.length === 0) return;
 
-          // Persist the original PDF file locally and in cloud storage
+        const currentFloorHasContent =
+          Boolean(backgroundMeta) ||
+          doc.fixtures.length > 0 ||
+          (doc.areas ?? []).length > 0;
+
+        let pagesForNewFloors = sortedPages;
+        let firstPageForCurrent: number | null = null;
+
+        if (!currentFloorHasContent) {
+          firstPageForCurrent = sortedPages[0];
+          pagesForNewFloors = sortedPages.slice(1);
+        }
+
+        const totalPagesToImport = sortedPages.length;
+        let processedCount = 0;
+
+        // 1. If current floor is empty, apply the first selected page to it
+        if (firstPageForCurrent !== null) {
+          onProgress?.(++processedCount, totalPagesToImport, firstPageForCurrent);
+          const result = await renderPdfPage(file, firstPageForCurrent);
+          const url = URL.createObjectURL(result.blob);
+          const world: Size = { width: result.width, height: result.height };
+
           const { cloudResult } = await persistFloorDrawing(floorId, file, file.name);
 
           applyBackground(
@@ -501,23 +889,68 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               sizeBytes: file.size,
               width: world.width,
               height: world.height,
-              pageCount,
-              page: 1,
+              pageCount: result.pageCount,
+              page: result.page,
               importedAt: new Date().toISOString(),
               ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
             },
             world,
           );
-        } finally {
-          await task.destroy();
+        }
+
+        // 2. For remaining selected pages (or all pages if current floor had content),
+        // create separate new floor entries preserving original PDF page order
+        if (pagesForNewFloors.length > 0) {
+          const newFloors: Floor[] = [];
+
+          for (const pageNum of pagesForNewFloors) {
+            onProgress?.(++processedCount, totalPagesToImport, pageNum);
+
+            const newFloorId = generateId("floor");
+            const floorTitle = `Page ${pageNum}`;
+
+            // Render the PDF page
+            const result = await renderPdfPage(file, pageNum);
+
+            // Persist the drawing for this floor
+            const { cloudResult } = await persistFloorDrawing(newFloorId, file, file.name);
+
+            const newFloor: Floor = {
+              id: newFloorId,
+              name: floorTitle,
+              fixtures: [],
+              areas: [],
+              background: {
+                kind: "pdf",
+                name: file.name,
+                mime: "application/pdf",
+                sizeBytes: file.size,
+                width: result.width,
+                height: result.height,
+                pageCount: result.pageCount,
+                page: result.page,
+                importedAt: new Date().toISOString(),
+                ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
+              },
+            };
+
+            newFloors.push(newFloor);
+          }
+
+          // Add the new floors to the project in the shared store
+          updateProject(project.id, (current) => ({
+            ...current,
+            floors: [...(current.floors ?? []), ...newFloors],
+          }));
         }
       } catch (error) {
         setImportError(
-          error instanceof Error ? error.message : "Failed to import the PDF.",
+          error instanceof Error ? error.message : "Failed to import selected PDF pages.",
         );
+        throw error;
       }
     },
-    [applyBackground, floorId],
+    [applyBackground, backgroundMeta, doc.areas, doc.fixtures.length, floorId, project.id],
   );
 
   const clearBackground = React.useCallback(() => {
@@ -541,48 +974,49 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             return;
           }
           const blob = result.blob;
-          if (blob.type === "application/pdf" || initialBackground.kind === "pdf") {
+          // Trust the cached bytes over the project metadata: cloud sync can
+          // leave the floor pointing at an older drawing than the blob stored
+          // in IndexedDB. Rendering the wrong branch here would silently drop
+          // the drawing on reload.
+          const isPdf =
+            blob.type === "application/pdf" ||
+            (blob.type === "" && initialBackground.kind === "pdf");
+          if (isPdf) {
             try {
-              const pdfjs = await import("pdfjs-dist");
-              pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
-              const arrayBuffer = await blob.arrayBuffer();
-              const task = pdfjs.getDocument({ data: arrayBuffer });
-              const pdf = await task.promise;
-              const page = await pdf.getPage(1);
-              const baseViewport = page.getViewport({ scale: 1 });
-              const scale = Math.min(2, 1800 / Math.max(baseViewport.width, 1));
-              const renderViewport = page.getViewport({ scale });
-              const canvas = document.createElement("canvas");
-              canvas.width = Math.max(1, Math.floor(renderViewport.width));
-              canvas.height = Math.max(1, Math.floor(renderViewport.height));
-              const context = canvas.getContext("2d");
-              if (context) {
-                await page.render({
-                  canvas,
-                  canvasContext: context,
-                  viewport: renderViewport,
-                }).promise;
-                const renderedBlob = await new Promise<Blob | null>((res) =>
-                  canvas.toBlob(res, "image/png"),
-                );
-                if (renderedBlob && !cancelled) {
-                  const url = URL.createObjectURL(renderedBlob);
-                  applyBackground(url, initialBackground, {
-                    width: canvas.width,
-                    height: canvas.height,
-                  });
-                }
+              const pageToLoad = initialBackground.page || 1;
+              const rendered = await renderPdfPage(blob, pageToLoad);
+              if (!cancelled) {
+                const url = URL.createObjectURL(rendered.blob);
+                applyBackground(url, initialBackground, {
+                  width: rendered.width,
+                  height: rendered.height,
+                });
               }
             } catch (err) {
               console.warn("Failed to render PDF drawing on restore:", err);
             }
           } else {
             const url = URL.createObjectURL(blob);
+            const size = await readImageSize(url).catch(() => ({
+              width: initialBackground.width || DEFAULT_WORLD.width,
+              height: initialBackground.height || DEFAULT_WORLD.height,
+            }));
             if (!cancelled) {
-              applyBackground(url, initialBackground, {
-                width: initialBackground.width || DEFAULT_WORLD.width,
-                height: initialBackground.height || DEFAULT_WORLD.height,
-              });
+              const corrected: FloorBackground = {
+                ...initialBackground,
+                kind: "image",
+                mime: blob.type || initialBackground.mime,
+                sizeBytes: blob.size,
+                width: size.width,
+                height: size.height,
+              };
+              applyBackground(
+                url,
+                sameBackgroundMeta(initialBackground, corrected)
+                  ? initialBackground
+                  : corrected,
+                size,
+              );
             }
           }
         })
@@ -605,12 +1039,95 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     };
   }, []);
 
-  /* ── Persistence (debounced into the shared project store) ───────────── */
+  /* ── Persistence (debounced into the shared project store with immediate unmount flush) ─ */
 
-  const lastSavedRef = React.useRef<{ fixtures: FixtureInstance[]; meta: FloorBackground | null }>({
+  const lastSavedRef = React.useRef<{
+    fixtures: FixtureInstance[];
+    areas: AreaShape[];
+    meta: FloorBackground | null;
+    modelColors?: ModelColorMap;
+  }>({
     fixtures: initialFixtures,
+    areas: initialAreas ?? [],
     meta: initialBackground ?? null,
+    modelColors: initialModelColors,
   });
+
+  const latestStateRef = React.useRef<{
+    fixtures: FixtureInstance[];
+    areas: AreaShape[];
+    meta: FloorBackground | null;
+    modelColors?: ModelColorMap;
+  }>({
+    fixtures: initialFixtures,
+    areas: initialAreas ?? [],
+    meta: initialBackground ?? null,
+    modelColors: initialModelColors,
+  });
+
+  React.useEffect(() => {
+    latestStateRef.current = {
+      fixtures: doc.fixtures,
+      areas: doc.areas ?? [],
+      meta: backgroundMeta,
+      modelColors: doc.modelColors,
+    };
+  }, [doc.fixtures, doc.areas, doc.modelColors, backgroundMeta]);
+
+  const flushSave = React.useCallback(
+    (explicitDoc?: EditorDoc): void => {
+      if (liveDocRef.current !== null && !explicitDoc) {
+        return;
+      }
+      const docToPersist = explicitDoc ?? latestDocRef.current;
+      const fixtures = docToPersist.fixtures;
+      const areas = docToPersist.areas ?? [];
+      const meta = backgroundMeta;
+      const modelColors = docToPersist.modelColors;
+      const deletedFixtureIds = docToPersist.deletedFixtureIds;
+
+      const saved = lastSavedRef.current;
+      if (
+        !explicitDoc &&
+        fixtures === saved.fixtures &&
+        areas === saved.areas &&
+        meta === saved.meta &&
+        modelColors === saved.modelColors
+      ) {
+        return;
+      }
+
+      updateProject(project.id, (current) => {
+        const floors = current.floors ?? [];
+        const index = floors.findIndex((floor) => floor.id === floorId);
+        const nextFloor =
+          index >= 0
+            ? persistFloor(floors[index], fixtures, areas, meta, modelColors, deletedFixtureIds)
+            : persistFloor(
+                { id: floorId, name: floorName, fixtures: [], areas: [] },
+                fixtures,
+                areas,
+                meta,
+                modelColors,
+                deletedFixtureIds,
+              );
+        const nextFloors = [...floors];
+        nextFloors[index >= 0 ? index : nextFloors.length] = nextFloor;
+        return {
+          ...current,
+          updatedAt: new Date().toISOString(),
+          floors: nextFloors,
+        };
+      });
+      lastSavedRef.current = { fixtures, areas, meta, modelColors };
+      setSaveStatus("saved");
+    },
+    [project.id, floorId, floorName, backgroundMeta],
+  );
+
+  React.useEffect(() => {
+    flushSaveRef.current = flushSave;
+  }, [flushSave]);
 
   React.useEffect(() => {
     // Never persist a mid-drag preview; the commit triggers this again.
@@ -618,34 +1135,40 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       return;
     }
     const saved = lastSavedRef.current;
-    if (doc.fixtures === saved.fixtures && backgroundMeta === saved.meta) {
+    const areas = doc.areas ?? [];
+    if (
+      doc.fixtures === saved.fixtures &&
+      areas === saved.areas &&
+      backgroundMeta === saved.meta &&
+      doc.modelColors === saved.modelColors
+    ) {
       return;
     }
-    const fixtures = doc.fixtures;
-    const meta = backgroundMeta;
-    // Async timers so status transitions never run inside the effect body.
+
     const markUnsaved = window.setTimeout(() => setSaveStatus("unsaved"), 0);
-    const save = window.setTimeout(() => {
+    const saveTimer = window.setTimeout(() => {
       setSaveStatus("saving");
-      updateProject(project.id, (current) => {
-        const floors = current.floors ?? [];
-        const index = floors.findIndex((floor) => floor.id === floorId);
-        const nextFloor =
-          index >= 0
-            ? persistFloor(floors[index], fixtures, meta)
-            : persistFloor({ id: floorId, name: floorName, fixtures: [] }, fixtures, meta);
-        const nextFloors = [...floors];
-        nextFloors[index >= 0 ? index : nextFloors.length] = nextFloor;
-        return { ...current, floors: nextFloors };
-      });
-      lastSavedRef.current = { fixtures, meta };
-      setSaveStatus("saved");
+      flushSave();
     }, AUTOSAVE_DELAY_MS);
+
     return () => {
       window.clearTimeout(markUnsaved);
-      window.clearTimeout(save);
+      window.clearTimeout(saveTimer);
     };
-  }, [doc, liveDoc, backgroundMeta, project.id, floorId, floorName]);
+  }, [doc, liveDoc, backgroundMeta, flushSave]);
+
+  // Flush any pending unsaved changes immediately on unmount or beforeunload
+  React.useEffect(() => {
+    const handleBeforeUnload = () => {
+      flushSave();
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      flushSave();
+    };
+  }, [flushSave]);
 
   return {
     doc,
@@ -658,8 +1181,14 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
     tool,
     activeTypeId,
+    activeWattage,
+    placementFinish,
+    placementCct,
     setTool,
     setActiveTypeId,
+    setActiveWattage,
+    setPlacementFinish,
+    setPlacementCct,
     setSelection,
     toggleSelection,
     clearSelection,
@@ -672,10 +1201,26 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     deleteSelection,
     duplicateSelection,
     nudgeSelection,
+    alignSelection,
+    distributeSelection,
     updateFixtureProps,
     updateSelectionProps,
+    resetFixtureColorToAuto,
     undo,
     redo,
+
+    selectedAreaId,
+    setSelectedAreaId,
+    addArea: addAreaAction,
+    updateArea: updateAreaAction,
+    deleteArea: deleteAreaAction,
+
+    drawingDisplayMode,
+    grayscaleIntensity,
+    setDrawingDisplayMode,
+    crop,
+    applyCrop,
+    resetCrop,
 
     viewport,
     containerSize,
@@ -693,8 +1238,14 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     importError,
     importImage,
     importPdf,
+    importMultiplePdfPages,
     clearBackground,
 
+    snapEnabled,
+    setSnapEnabled,
+    toggleSnap,
+
     saveStatus,
+    flushAutosave: flushSave,
   };
 }

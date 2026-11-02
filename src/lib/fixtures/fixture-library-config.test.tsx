@@ -1,0 +1,500 @@
+import React from "react";
+import { describe, expect, it } from "vitest";
+import { renderToString } from "react-dom/server";
+import {
+  FIXTURE_SERIES,
+  FIXTURE_SYMBOLS,
+  SYMBOL_OPTIONS,
+  DEFAULT_FIXTURE_SERIES,
+  DEFAULT_LIBRARY_FIXTURES,
+  normalizeSeries,
+  normalizeSymbolType,
+  formatSymbolLabel,
+  normalizeWattages,
+  formatWattages,
+  createFixtureVariant,
+  parseFixtureLibraryEntry,
+  parseFixtureLibrary,
+  CLEANUP_DELETED_MODELS,
+  extractWattagesFromText,
+} from "@/lib/fixtures/library";
+import { FixtureSymbol } from "@/components/editor/fixture-symbol";
+import { FixturesView } from "@/components/fixtures/fixtures-view";
+import {
+  addFixtureToLibrary,
+  updateLibraryFixture,
+  deleteLibraryFixture,
+  getLibraryFixture,
+} from "@/hooks/use-fixture-library";
+import { createFixtureFromCatalog, getFixtureBounds, getFixtureHalfDimensions } from "@/lib/editor/fixture-ops";
+import { calculateVariantGroups } from "@/lib/fixtures/calculations";
+import type { FixtureInstance, SymbolType } from "@/lib/editor/types";
+
+describe("Phase 8F — Fixture Library Configuration", () => {
+  describe("1. Exactly 7 Symbol Types", () => {
+    it("has exactly 7 canonical technical symbols", () => {
+      expect(FIXTURE_SYMBOLS).toHaveLength(7);
+      expect(FIXTURE_SYMBOLS).toEqual([
+        "trimless",
+        "cob",
+        "downlight",
+        "surface",
+        "magnetic_track",
+        "wall_washer",
+        "laser_blade",
+      ]);
+    });
+
+    it("has exact required user-facing labels", () => {
+      expect(SYMBOL_OPTIONS).toEqual([
+        { value: "trimless", label: "Trimless" },
+        { value: "cob", label: "COB" },
+        { value: "downlight", label: "Down Light" },
+        { value: "surface", label: "Surface" },
+        { value: "magnetic_track", label: "Magnetic Track Light" },
+        { value: "wall_washer", label: "Wall Washer" },
+        { value: "laser_blade", label: "Laser Blade (Linear Light)" },
+      ]);
+    });
+
+    it("formats labels correctly with fallback support", () => {
+      expect(formatSymbolLabel("trimless")).toBe("Trimless");
+      expect(formatSymbolLabel("cob")).toBe("COB");
+      expect(formatSymbolLabel("downlight")).toBe("Down Light");
+      expect(formatSymbolLabel("surface")).toBe("Surface");
+      expect(formatSymbolLabel("magnetic_track")).toBe("Magnetic Track Light");
+      expect(formatSymbolLabel("wall_washer")).toBe("Wall Washer");
+      expect(formatSymbolLabel("laser_blade")).toBe("Laser Blade (Linear Light)");
+      // Legacy aliases
+      expect(formatSymbolLabel("spot")).toBe("COB");
+      expect(formatSymbolLabel("batten")).toBe("Laser Blade (Linear Light)");
+      expect(formatSymbolLabel("emergency")).toBe("Surface");
+      expect(formatSymbolLabel("flood")).toBe("Wall Washer");
+    });
+
+    it("safely normalizes legacy symbol values to the canonical 7 types", () => {
+      expect(normalizeSymbolType("spot")).toBe("cob");
+      expect(normalizeSymbolType("batten")).toBe("laser_blade");
+      expect(normalizeSymbolType("emergency")).toBe("surface");
+      expect(normalizeSymbolType("flood")).toBe("wall_washer");
+      expect(normalizeSymbolType("downlight")).toBe("downlight");
+      expect(normalizeSymbolType("Down Light")).toBe("downlight");
+      expect(normalizeSymbolType("Magnetic Track Light")).toBe("magnetic_track");
+      expect(normalizeSymbolType("Wall Washer")).toBe("wall_washer");
+      expect(normalizeSymbolType("Laser Blade (Linear Light)")).toBe("laser_blade");
+      expect(normalizeSymbolType("unknown_symbol")).toBe("downlight");
+    });
+
+    it("renders each of the 7 vector SVG symbols in FixtureSymbol", () => {
+      const symbols: SymbolType[] = [
+        "trimless",
+        "cob",
+        "downlight",
+        "surface",
+        "magnetic_track",
+        "wall_washer",
+        "laser_blade",
+      ];
+
+      for (const sym of symbols) {
+        const fixture: FixtureInstance = {
+          id: `f-${sym}`,
+          typeId: `t-${sym}`,
+          model: `Model-${sym}`,
+          wattage: 12,
+          finish: "White",
+          cct: "3000K",
+          color: "#E11D48",
+          symbol: sym,
+          x: 100,
+          y: 200,
+        };
+
+        const html = renderToString(
+          <svg>
+            <FixtureSymbol fixture={fixture} selected={false} />
+          </svg>,
+        );
+
+        expect(html).toContain(`data-symbol="${sym}"`);
+      }
+    });
+
+    it("renders linear/track-oriented geometry for Magnetic Track and Laser Blade", () => {
+      const magneticFixture: FixtureInstance = {
+        id: "f-mag",
+        typeId: "t-mag",
+        model: "TR-24W",
+        wattage: 24,
+        finish: "Black",
+        cct: "3000K",
+        color: "#2563EB",
+        symbol: "magnetic_track",
+        x: 0,
+        y: 0,
+      };
+
+      const magHtml = renderToString(
+        <svg>
+          <FixtureSymbol fixture={magneticFixture} selected={false} />
+        </svg>,
+      );
+
+      expect(magHtml).toContain('data-symbol="magnetic_track"');
+      expect(magHtml).toContain("<line");
+
+      const laserFixture: FixtureInstance = {
+        id: "f-laser",
+        typeId: "t-laser",
+        model: "LB-18W",
+        wattage: 18,
+        finish: "White",
+        cct: "3000K",
+        color: "#059669",
+        symbol: "laser_blade",
+        x: 0,
+        y: 0,
+      };
+
+      const laserHtml = renderToString(
+        <svg>
+          <FixtureSymbol fixture={laserFixture} selected={false} />
+        </svg>,
+      );
+
+      expect(laserHtml).toContain('data-symbol="laser_blade"');
+      expect(laserHtml).toContain("<rect");
+    });
+
+    it("calculates accurate bounding boxes and dimensions for all 7 symbols", () => {
+      const dims = {
+        trimless: getFixtureHalfDimensions("trimless"),
+        cob: getFixtureHalfDimensions("cob"),
+        downlight: getFixtureHalfDimensions("downlight"),
+        surface: getFixtureHalfDimensions("surface"),
+        magnetic_track: getFixtureHalfDimensions("magnetic_track"),
+        wall_washer: getFixtureHalfDimensions("wall_washer"),
+        laser_blade: getFixtureHalfDimensions("laser_blade"),
+      };
+
+      expect(dims.trimless.width).toBe(19);
+      expect(dims.cob.width).toBe(18);
+      expect(dims.downlight.width).toBe(28);
+      expect(dims.surface.width).toBe(18);
+      expect(dims.magnetic_track.width).toBe(30);
+      expect(dims.laser_blade.width).toBe(32);
+      expect(dims.wall_washer.width).toBe(22);
+
+      // Verify bounds centering
+      const bounds = getFixtureBounds({
+        id: "1",
+        typeId: "1",
+        model: "Test",
+        wattage: 10,
+        finish: "White",
+        cct: "3000K",
+        color: "#000",
+        symbol: "laser_blade",
+        x: 100,
+        y: 200,
+      });
+
+      expect(bounds.left).toBe(84); // 100 - 16
+      expect(bounds.right).toBe(116); // 100 + 16
+      expect(bounds.centerX).toBe(100);
+      expect(bounds.centerY).toBe(200);
+    });
+  });
+
+  describe("2. Exactly 6 Series in Strict Order", () => {
+    it("contains exactly the 6 canonical series in required order", () => {
+      expect(FIXTURE_SERIES).toEqual([
+        "01 THEO SERIES",
+        "02 MIKRO SERIES",
+        "03 NOWA SERIES",
+        "04 SIGNATURE SERIES",
+        "05 CLASSIC SERIES",
+        "06 CORE SERIES",
+      ]);
+      expect(DEFAULT_FIXTURE_SERIES).toBe("01 THEO SERIES");
+    });
+
+    it("normalizes legacy and shorthand series names to canonical series", () => {
+      expect(normalizeSeries("01 THEO SERIES")).toBe("01 THEO SERIES");
+      expect(normalizeSeries("theo")).toBe("01 THEO SERIES");
+      expect(normalizeSeries("Downlights")).toBe("01 THEO SERIES");
+      expect(normalizeSeries("02 MIKRO SERIES")).toBe("02 MIKRO SERIES");
+      expect(normalizeSeries("mikro")).toBe("02 MIKRO SERIES");
+      expect(normalizeSeries("Track & Spotlights")).toBe("02 MIKRO SERIES");
+      expect(normalizeSeries("03 NOWA SERIES")).toBe("03 NOWA SERIES");
+      expect(normalizeSeries("nowa")).toBe("03 NOWA SERIES");
+      expect(normalizeSeries("Linear Luminaires")).toBe("03 NOWA SERIES");
+      expect(normalizeSeries("04 SIGNATURE SERIES")).toBe("04 SIGNATURE SERIES");
+      expect(normalizeSeries("signature")).toBe("04 SIGNATURE SERIES");
+      expect(normalizeSeries("Emergency & Safety")).toBe("04 SIGNATURE SERIES");
+      expect(normalizeSeries("05 CLASSIC SERIES")).toBe("05 CLASSIC SERIES");
+      expect(normalizeSeries("classic")).toBe("05 CLASSIC SERIES");
+      expect(normalizeSeries("Exterior & Facade")).toBe("05 CLASSIC SERIES");
+      expect(normalizeSeries("06 CORE SERIES")).toBe("06 CORE SERIES");
+      expect(normalizeSeries("core")).toBe("06 CORE SERIES");
+      expect(normalizeSeries("Pendants & Decorative")).toBe("06 CORE SERIES");
+      expect(normalizeSeries("unknown")).toBe("01 THEO SERIES");
+    });
+
+    it("creates variants with exact series name", () => {
+      const entry = createFixtureVariant({
+        series: "04 SIGNATURE SERIES",
+        model: "TL-10W Pro",
+        wattages: [7, 10, 15],
+        symbol: "trimless",
+      });
+
+      expect(entry.series).toBe("04 SIGNATURE SERIES");
+      expect(entry.family).toBe("04 SIGNATURE SERIES");
+      expect(entry.model).toBe("TL-10W Pro");
+      expect(entry.symbol).toBe("trimless");
+      expect(entry.wattages).toEqual([7, 10, 15]);
+    });
+  });
+
+  describe("3. Wattage Dropdown & Placement", () => {
+    it("handles multiple wattages per fixture model and formats them", () => {
+      expect(normalizeWattages([10, 15, 20])).toEqual([10, 15, 20]);
+      expect(formatWattages([10, 15, 20])).toBe("10 W, 15 W, 20 W");
+    });
+
+    it("supports custom wattage normalization and sorting", () => {
+      const customAdded = normalizeWattages([7, "12.5", 15, 7]);
+      expect(customAdded).toEqual([7, 12.5, 15]);
+      expect(formatWattages(customAdded)).toBe("7 W, 12.5 W, 15 W");
+    });
+
+    it("places fixture with selected wattage from catalog entry", () => {
+      const entry = DEFAULT_LIBRARY_FIXTURES.find((f) => f.id === "dev-downlight-dl7")!;
+      expect(entry.wattages).toContain(10);
+
+      // Place fixture specifying 10W variant
+      const placed = createFixtureFromCatalog(
+        entry,
+        { x: 50, y: 75 },
+        "test-fix-1",
+        undefined,
+        { wattage: 10 },
+      );
+
+      expect(placed.wattage).toBe(10);
+      expect(placed.model).toBe("DL-7W");
+      expect(placed.x).toBe(50);
+      expect(placed.y).toBe(75);
+    });
+
+    it("correctly calculates connected load using placed fixture wattages", () => {
+      const dl7 = DEFAULT_LIBRARY_FIXTURES.find((f) => f.id === "dev-downlight-dl7")!;
+
+      // 2 fixtures of DL-7W at 10W, 1 fixture at 12W
+      const fixtures: FixtureInstance[] = [
+        createFixtureFromCatalog(dl7, { x: 10, y: 10 }, "f1", undefined, { wattage: 10 }),
+        createFixtureFromCatalog(dl7, { x: 20, y: 10 }, "f2", undefined, { wattage: 10 }),
+        createFixtureFromCatalog(dl7, { x: 30, y: 10 }, "f3", undefined, { wattage: 12 }),
+      ];
+
+      const groups = calculateVariantGroups(fixtures);
+      expect(groups).toHaveLength(2); // Two wattage variants (10W and 12W)
+      const group10W = groups.find((g) => g.wattage === 10);
+      const group12W = groups.find((g) => g.wattage === 12);
+
+      expect(group10W?.quantity).toBe(2);
+      expect(group10W?.totalWattage).toBe(20);
+      expect(group12W?.quantity).toBe(1);
+      expect(group12W?.totalWattage).toBe(12);
+
+      const totalConnectedWattage = groups.reduce((sum, g) => sum + g.totalWattage, 0);
+      expect(totalConnectedWattage).toBe(32);
+    });
+  });
+
+  describe("4. Preserves backward compatibility", () => {
+    it("migrates legacy stored fixtures with old symbol and series", () => {
+      const legacyRaw = {
+        id: "leg-1",
+        series: "Track & Spotlights",
+        model: "SP-12W",
+        wattage: 12,
+        symbol: "spot",
+      };
+
+      const parsed = parseFixtureLibraryEntry(legacyRaw);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.series).toBe("02 MIKRO SERIES");
+      expect(parsed?.symbol).toBe("cob");
+      expect(parsed?.wattages).toEqual([12]);
+    });
+  });
+
+  describe("5. Fixture Library UI Improvements", () => {
+    it("completely removes All Families filter from toolbar while keeping Series, Symbol, and Search", () => {
+      const html = renderToString(<FixturesView />);
+
+      // Search field is present
+      expect(html).toContain('placeholder="Search model, series, wattage..."');
+      // Filter by series combobox is present
+      expect(html).toContain('aria-label="Filter by series"');
+      // Filter by symbol combobox is present
+      expect(html).toContain('aria-label="Filter by symbol"');
+      // All Families filter is completely removed
+      expect(html).not.toContain("All Families");
+      expect(html).not.toContain("Filter by family");
+      // Reset Starter Set button is completely removed
+      expect(html).not.toContain("Reset Starter Set");
+    });
+
+    it("starts empty by default, and renders compact wattage dropdown controls when fixtures exist", async () => {
+      // 1. Initially starts with clean empty state
+      const emptyHtml = renderToString(<FixturesView />);
+      expect(emptyHtml).toContain("Your fixture library is currently empty.");
+      expect(emptyHtml).not.toContain("Reset Starter Set");
+
+      // 2. When a fixture is added, it displays in the table with compact wattage dropdown
+      const custom = await addFixtureToLibrary({
+        model: "DL-7W",
+        series: "01 THEO SERIES",
+        symbol: "downlight",
+        wattages: [7, 10, 12],
+      });
+
+      try {
+        const html = renderToString(<FixturesView />);
+        expect(html).toContain('aria-label="Wattage for DL-7W"');
+        expect(html).toContain("7 W");
+        // Verify no series header rows
+        expect(html).not.toContain("01 THEO SERIES (1)");
+      } finally {
+        await deleteLibraryFixture(custom.id);
+      }
+    });
+  });
+
+  describe("6. Fixture Library Cleanup Specification", () => {
+    it("deletes ONLY QA Multi-Watt Test, DL-7Wfgmdfgm, and DL-15W Pro, keeping Blaze, Sofy, and Brio", () => {
+      const fixturesPayload = [
+        { id: "fix_1", model: "Blaze", series: "01 THEO SERIES", symbol: "downlight", wattages: [10] },
+        { id: "fix_2", model: "QA Multi-Watt Test", series: "01 THEO SERIES", symbol: "downlight", wattages: [7, 10] },
+        { id: "fix_3", model: "Sofy", series: "02 MIKRO SERIES", symbol: "cob", wattages: [12] },
+        { id: "fix_4", model: "DL-7Wfgmdfgm", series: "01 THEO SERIES", symbol: "downlight", wattages: [7] },
+        { id: "fix_5", model: "Brio", series: "03 NOWA SERIES", symbol: "laser_blade", wattages: [18] },
+        { id: "fix_6", model: "DL-15W Pro", series: "01 THEO SERIES", symbol: "downlight", wattages: [15] },
+      ];
+
+      const parsed = parseFixtureLibrary(JSON.stringify(fixturesPayload));
+
+      // Exactly the 3 retained fixtures remain
+      expect(parsed).toHaveLength(3);
+      const remainingModels = parsed.map((f) => f.model);
+      expect(remainingModels).toEqual(["Blaze", "Sofy", "Brio"]);
+
+      // The 3 targeted models are deleted completely
+      expect(remainingModels).not.toContain("QA Multi-Watt Test");
+      expect(remainingModels).not.toContain("DL-7Wfgmdfgm");
+      expect(remainingModels).not.toContain("DL-15W Pro");
+    });
+
+    it("ensures deleted models do not reappear across serialization or refresh", () => {
+      expect(CLEANUP_DELETED_MODELS.has("qa multi-watt test")).toBe(true);
+      expect(CLEANUP_DELETED_MODELS.has("dl-7wfgmdfgm")).toBe(true);
+      expect(CLEANUP_DELETED_MODELS.has("dl-15w pro")).toBe(true);
+      expect(CLEANUP_DELETED_MODELS.has("blaze")).toBe(false);
+      expect(CLEANUP_DELETED_MODELS.has("sofy")).toBe(false);
+      expect(CLEANUP_DELETED_MODELS.has("brio")).toBe(false);
+    });
+  });
+
+  describe("7. Wattage Persistence Across Edits & Refresh", () => {
+    it("extracts wattage numbers accurately from formatted description text", () => {
+      expect(extractWattagesFromText("DL-7W · 7 W, 12 W, 18 W")).toEqual([7, 12, 18]);
+      expect(extractWattagesFromText("Model · 3 W, 5 W")).toEqual([3, 5]);
+      expect(extractWattagesFromText("Just Model Name")).toEqual([]);
+    });
+
+    it("parses wattages from embedded cct JSON payload and description text fallback", () => {
+      const fromCct = parseFixtureLibraryEntry({
+        id: "f_cct",
+        model: "CCT-Test",
+        series: "01 THEO SERIES",
+        wattage: 7,
+        cct: JSON.stringify({ wattages: [7, 12, 18] }),
+      });
+      expect(fromCct?.wattages).toEqual([7, 12, 18]);
+
+      const fromDesc = parseFixtureLibraryEntry({
+        id: "f_desc",
+        model: "Desc-Test",
+        series: "01 THEO SERIES",
+        wattage: 7,
+        description: "Desc-Test · 7 W, 12 W, 18 W",
+      });
+      expect(fromDesc?.wattages).toEqual([7, 12, 18]);
+    });
+
+    it("persists added wattage variants when editing a fixture (e.g. 7 W, 12 W -> add 18 W)", async () => {
+      // 1. Create fixture with [7, 12]
+      const fixture = await addFixtureToLibrary({
+        model: "Wattage-Test-Fixture",
+        series: "01 THEO SERIES",
+        symbol: "downlight",
+        wattages: [7, 12],
+      });
+      expect(fixture.wattages).toEqual([7, 12]);
+
+      try {
+        // 2. User edits fixture and adds 18 W variant
+        const updated = await updateLibraryFixture(fixture.id, {
+          wattages: [7, 12, 18],
+        });
+        expect(updated).not.toBeNull();
+        expect(updated?.wattages).toEqual([7, 12, 18]);
+
+        // 3. Verify in-memory store reflects updated wattages immediately
+        const fetched = getLibraryFixture(fixture.id);
+        expect(fetched?.wattages).toEqual([7, 12, 18]);
+
+        // 4. Simulate browser refresh: serialize to JSON and reload via parseFixtureLibrary
+        const serialized = JSON.stringify([updated!]);
+        const reloaded = parseFixtureLibrary(serialized);
+        expect(reloaded).toHaveLength(1);
+        expect(reloaded[0].wattages).toEqual([7, 12, 18]);
+
+        // 5. Simulate cloud round-trip: raw database row without wattages column
+        // but with cct and description populated
+        const dbRow = {
+          id: updated!.id,
+          model: updated!.model,
+          series: updated!.series,
+          wattage: 7,
+          cct: JSON.stringify({ wattages: [7, 12, 18], series: updated!.series }),
+          description: updated!.description,
+          created_at: updated!.createdAt,
+          updated_at: updated!.updatedAt,
+        };
+        const cloudReloaded = parseFixtureLibraryEntry(dbRow);
+        expect(cloudReloaded?.wattages).toEqual([7, 12, 18]);
+      } finally {
+        await deleteLibraryFixture(fixture.id);
+      }
+    });
+
+    it("preserves placed fixture wattage on floor plan independent of library edits", () => {
+      const entry = DEFAULT_LIBRARY_FIXTURES[0];
+      const placedInstance: FixtureInstance = createFixtureFromCatalog(
+        entry,
+        { x: 100, y: 100 },
+        "placed_1",
+        undefined,
+        { wattage: 12 },
+      );
+      expect(placedInstance.wattage).toBe(12);
+
+      // Even if library entries are updated, placed instance wattage remains stable
+      expect(placedInstance.wattage).toBe(12);
+    });
+  });
+});

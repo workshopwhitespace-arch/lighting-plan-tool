@@ -1,6 +1,9 @@
 "use client";
 
+import * as React from "react";
 import { NewProjectDialog } from "@/components/projects/new-project-dialog";
+import { EditProjectDialog } from "@/components/projects/edit-project-dialog";
+import { DeleteProjectDialog } from "@/components/projects/delete-project-dialog";
 import { EmptyState } from "@/components/shared/empty-state";
 import { PageHeader } from "@/components/shared/page-header";
 import { Button } from "@/components/ui/button";
@@ -16,8 +19,10 @@ import { useProjects, updateProject } from "@/hooks/use-projects";
 import { buildFloor, type Project } from "@/lib/projects";
 import {
   FolderKanbanIcon,
+  PencilIcon,
   PencilRulerIcon,
   PlusIcon,
+  Trash2Icon,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 
@@ -36,6 +41,8 @@ function formatDate(iso: string): string {
 function ProjectActions({ project }: { project: Project }) {
   const router = useRouter();
   const floors = project.floors ?? [];
+  const [editOpen, setEditOpen] = React.useState(false);
+  const [deleteOpen, setDeleteOpen] = React.useState(false);
 
   /** Opens the plan editor, creating a first floor for legacy projects. */
   const openEditor = () => {
@@ -65,28 +72,62 @@ function ProjectActions({ project }: { project: Project }) {
   };
 
   return (
-    <div className="flex items-center justify-end gap-1.5">
-      <Button
-        type="button"
-        size="xs"
-        variant="outline"
-        onClick={openEditor}
-        title="Open the lighting plan editor"
-      >
-        <PencilRulerIcon aria-hidden />
-        Open editor
-      </Button>
-      <Button
-        type="button"
-        size="xs"
-        variant="ghost"
-        onClick={addFloor}
-        title="Add another floor and edit it"
-      >
-        <PlusIcon aria-hidden />
-        Floor
-      </Button>
-    </div>
+    <>
+      <div className="flex items-center justify-end gap-1.5">
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          onClick={openEditor}
+          title="Open the lighting plan editor"
+        >
+          <PencilRulerIcon aria-hidden />
+          Open editor
+        </Button>
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          onClick={addFloor}
+          title="Add another floor and edit it"
+        >
+          <PlusIcon aria-hidden />
+          Floor
+        </Button>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost"
+          onClick={() => setEditOpen(true)}
+          title="Edit project details"
+          aria-label={`Edit ${project.name}`}
+        >
+          <PencilIcon className="size-3.5" aria-hidden />
+        </Button>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost"
+          onClick={() => setDeleteOpen(true)}
+          title="Delete project"
+          aria-label={`Delete ${project.name}`}
+          className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+        >
+          <Trash2Icon className="size-3.5" aria-hidden />
+        </Button>
+      </div>
+
+      <EditProjectDialog
+        project={project}
+        open={editOpen}
+        onOpenChange={setEditOpen}
+      />
+      <DeleteProjectDialog
+        project={project}
+        open={deleteOpen}
+        onOpenChange={setDeleteOpen}
+      />
+    </>
   );
 }
 

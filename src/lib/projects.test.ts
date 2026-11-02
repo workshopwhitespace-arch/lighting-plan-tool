@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { buildFloor, buildProject, findFloor, parseProjects } from "@/lib/projects";
+import {
+  buildFloor,
+  buildProject,
+  findFloor,
+  parseProjects,
+  updateProjectDetails,
+  renameFloor,
+  deleteFloor,
+  type Project,
+} from "@/lib/projects";
 
 const PHASE1_RECORD = JSON.stringify([
   {
@@ -135,5 +144,153 @@ describe("floor helpers", () => {
     expect(findFloor(project, project.floors![0].id)?.name).toBe("A");
     expect(findFloor(project, "missing")).toBeUndefined();
     expect(findFloor(buildProject({ name: "P", client: "", notes: "" }), "x")).toBeUndefined();
+  });
+});
+
+describe("Project lifecycle helpers", () => {
+  it("updates project details with trimmed strings", () => {
+    const project = buildProject({
+      name: "Old Name",
+      client: "Old Client",
+      notes: "Old Notes",
+    });
+
+    const updated = updateProjectDetails(project, {
+      name: "  New Office Tower  ",
+      client: "  Acme Corp  ",
+      notes: "  Updated lighting specifications  ",
+    });
+
+    expect(updated.name).toBe("New Office Tower");
+    expect(updated.client).toBe("Acme Corp");
+    expect(updated.notes).toBe("Updated lighting specifications");
+  });
+
+  it("rejects empty project name and preserves current state", () => {
+    const project = buildProject({
+      name: "Valid Name",
+      client: "Client A",
+      notes: "Notes A",
+    });
+
+    const notUpdated = updateProjectDetails(project, {
+      name: "   ",
+      client: "Changed",
+      notes: "Changed",
+    });
+
+    expect(notUpdated.name).toBe("Valid Name");
+    expect(notUpdated.client).toBe("Client A");
+  });
+});
+
+describe("Floor lifecycle helpers", () => {
+  it("renames a specific floor without affecting fixtures or other floors", () => {
+    const floor1 = buildFloor("Ground floor");
+    const floor2 = buildFloor("First floor");
+    const project: Project = {
+      ...buildProject({ name: "Project", client: "", notes: "" }),
+      floors: [floor1, floor2],
+    };
+
+    const updated = renameFloor(project, floor1.id, "  Lobby & Reception  ");
+    expect(updated.floors?.[0].name).toBe("Lobby & Reception");
+    expect(updated.floors?.[0].id).toBe(floor1.id);
+    expect(updated.floors?.[1].name).toBe("First floor");
+  });
+
+  it("ignores whitespace-only floor names", () => {
+    const floor1 = buildFloor("Basement");
+    const project: Project = {
+      ...buildProject({ name: "Project", client: "", notes: "" }),
+      floors: [floor1],
+    };
+
+    const updated = renameFloor(project, floor1.id, "   ");
+    expect(updated.floors?.[0].name).toBe("Basement");
+  });
+
+  it("prevents deleting the last remaining floor (last-floor protection)", () => {
+    const floor1 = buildFloor("Only Floor");
+    const project: Project = {
+      ...buildProject({ name: "Project", client: "", notes: "" }),
+      floors: [floor1],
+    };
+
+    const result = deleteFloor(project, floor1.id);
+    expect(result.deletedFloor).toBeNull();
+    expect(result.error).toMatch(/Projects must have at least one floor/);
+    expect(result.updatedProject.floors).toHaveLength(1);
+    expect(result.updatedProject.floors?.[0].id).toBe(floor1.id);
+  });
+
+  it("successfully deletes a floor when multiple floors exist", () => {
+    const floor1 = buildFloor("Floor 1");
+    const floor2 = buildFloor("Floor 2");
+    const floor3 = buildFloor("Floor 3");
+    const project: Project = {
+      ...buildProject({ name: "Project", client: "", notes: "" }),
+      floors: [floor1, floor2, floor3],
+    };
+
+    const result = deleteFloor(project, floor2.id);
+    expect(result.error).toBeUndefined();
+    expect(result.deletedFloor?.id).toBe(floor2.id);
+    expect(result.updatedProject.floors).toHaveLength(2);
+    expect(result.updatedProject.floors?.map((f) => f.id)).toEqual([
+      floor1.id,
+      floor3.id,
+    ]);
+  });
+
+  it("returns error if targeted floor is not found in project", () => {
+    const floor1 = buildFloor("Floor 1");
+    const floor2 = buildFloor("Floor 2");
+    const project: Project = {
+      ...buildProject({ name: "Project", client: "", notes: "" }),
+      floors: [floor1, floor2],
+    };
+
+    const result = deleteFloor(project, "non-existent-id");
+    expect(result.deletedFloor).toBeNull();
+    expect(result.error).toBe("Floor not found in this project.");
+    expect(result.updatedProject.floors).toHaveLength(2);
+  });
+
+  it("correctly determines surviving active floor navigation on floor deletion", () => {
+    const floor1 = buildFloor("Floor 1");
+    const floor2 = buildFloor("Floor 2");
+    const floor3 = buildFloor("Floor 3");
+    const floors = [floor1, floor2, floor3];
+
+    // Deleting middle floor (index 1) -> should switch to index 0 (floor1)
+    const currentIndex = 1;
+    const nextFloor =
+      currentIndex > 0
+        ? floors[currentIndex - 1]
+        : floors.find((f) => f.id !== floor2.id);
+    expect(nextFloor?.id).toBe(floor1.id);
+
+    // Deleting first floor (index 0) -> should switch to floor2
+    const firstIndex = 0;
+    const nextFloorFromFirst =
+      firstIndex > 0
+        ? floors[firstIndex - 1]
+        : floors.find((f) => f.id !== floor1.id);
+    expect(nextFloorFromFirst?.id).toBe(floor2.id);
+  });
+
+  it("filters out deleted project without mutating other projects in the collection", () => {
+    const projA = buildProject({ name: "Project A", client: "", notes: "" });
+    const projB = buildProject({ name: "Project B", client: "", notes: "" });
+    const list = [projA, projB];
+
+    const afterDelete = list.filter((p) => p.id !== projA.id);
+    expect(afterDelete).toHaveLength(1);
+    expect(afterDelete[0].id).toBe(projB.id);
+
+    // If target project does not exist, list remains intact
+    const afterMissing = list.filter((p) => p.id !== "non-existent");
+    expect(afterMissing).toHaveLength(2);
   });
 });

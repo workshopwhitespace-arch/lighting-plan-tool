@@ -13,23 +13,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { useFixtureLibrary } from "@/hooks/use-fixture-library";
+import { updateProject } from "@/hooks/use-projects";
 import { useAuth } from "@/lib/supabase/auth-context";
 import { uploadExportToCloud } from "@/lib/supabase/storage";
 import type { Project } from "@/lib/projects";
-import { exportToPowerPoint } from "@/lib/export/pptx-export";
-import { exportToPdf } from "@/lib/export/pdf-export";
 import type {
   ExportFormat,
-  PaperSize,
-  Orientation,
   ExportOptions,
   TitleBlockInfo,
 } from "@/lib/export/types";
@@ -47,14 +37,15 @@ export interface ExportCenterDialogProps {
   project: Project;
   trigger?: React.ReactNode;
   defaultFloorId?: string;
+  defaultOpen?: boolean;
 }
 
 export function ExportCenterDialog({
   project,
   trigger,
-  defaultFloorId,
+  defaultOpen = false,
 }: ExportCenterDialogProps) {
-  const [open, setOpen] = React.useState(false);
+  const [open, setOpen] = React.useState(defaultOpen);
   const { fixtures: libraryFixtures } = useFixtureLibrary();
   const { user, isCloudConfigured } = useAuth();
 
@@ -69,21 +60,13 @@ export function ExportCenterDialog({
   const floors = project.floors ?? [];
 
   // Export settings state
-  const [format, setFormat] = React.useState<ExportFormat>("pptx");
-  const [selectedFloorIds, setSelectedFloorIds] = React.useState<string[]>(() => {
-    if (defaultFloorId && floors.some((f) => f.id === defaultFloorId)) {
-      return [defaultFloorId];
-    }
-    return floors.map((f) => f.id);
-  });
-
-  const [includeCover, setIncludeCover] = React.useState(true);
-  const [includeDrawings, setIncludeDrawings] = React.useState(true);
-  const [includeSchedules, setIncludeSchedules] = React.useState(true);
-  const [includeCombinedSummary, setIncludeCombinedSummary] = React.useState(true);
-
-  const [paperSize, setPaperSize] = React.useState<PaperSize>("A3");
-  const [orientation, setOrientation] = React.useState<Orientation>("landscape");
+  const [format, setFormat] = React.useState<ExportFormat>("pdf");
+  const [includeFinish, setIncludeFinish] = React.useState<boolean>(
+    project.exportSettings?.includeFinish ?? true,
+  );
+  const [includeCct, setIncludeCct] = React.useState<boolean>(
+    project.exportSettings?.includeCct ?? true,
+  );
 
   const [titleBlock, setTitleBlock] = React.useState<TitleBlockInfo>({
     projectName: project.name,
@@ -104,46 +87,51 @@ export function ExportCenterDialog({
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
     if (nextOpen) {
-      if (defaultFloorId && floors.some((f) => f.id === defaultFloorId)) {
-        setSelectedFloorIds([defaultFloorId]);
-      } else {
-        setSelectedFloorIds(floors.map((f) => f.id));
-      }
+      setFormat("pdf");
+      setIncludeFinish(project.exportSettings?.includeFinish ?? true);
+      setIncludeCct(project.exportSettings?.includeCct ?? true);
       setExportError(null);
-    }
-  };
-
-  const toggleFloor = (id: string) => {
-    setSelectedFloorIds((prev) =>
-      prev.includes(id) ? prev.filter((fid) => fid !== id) : [...prev, id],
-    );
-  };
-
-  const toggleAllFloors = () => {
-    if (selectedFloorIds.length === floors.length) {
-      setSelectedFloorIds([]);
-    } else {
-      setSelectedFloorIds(floors.map((f) => f.id));
+      setTitleBlock((prev) => ({
+        ...prev,
+        projectName: project.name,
+      }));
     }
   };
 
   const handleStartExport = async () => {
+    if (isExporting) return;
     setIsExporting(true);
     setExportError(null);
     setLastExportedBlob(null);
-    setProgressPercent(5);
+    setProgressPercent(0);
     setProgressStage("Preparing export data...");
+
+    if (project.id) {
+      updateProject(project.id, (p) => ({
+        ...p,
+        exportSettings: {
+          ...p.exportSettings,
+          includeFinish,
+          includeCct,
+        },
+      }));
+    }
 
     const options: ExportOptions = {
       format,
-      selectedFloorIds,
-      includeCover,
-      includeDrawings,
-      includeSchedules,
-      includeCombinedSummary,
-      paperSize,
-      orientation,
-      titleBlock,
+      selectedFloorIds: floors.map((f) => f.id),
+      includeCover: true,
+      includeDrawings: true,
+      includeSchedules: true,
+      includeFinish,
+      includeCct,
+      includeCombinedSummary: false,
+      paperSize: "A3",
+      orientation: "landscape",
+      titleBlock: {
+        ...titleBlock,
+        projectName: project.name,
+      },
       onProgress: (stage, pct) => {
         setProgressStage(stage);
         if (typeof pct === "number") {
@@ -155,8 +143,10 @@ export function ExportCenterDialog({
     try {
       let result;
       if (format === "pptx") {
+        const { exportToPowerPoint } = await import("@/lib/export/pptx-export");
         result = await exportToPowerPoint(project, libraryMap, options);
       } else {
+        const { exportToPdf } = await import("@/lib/export/pdf-export");
         result = await exportToPdf(project, libraryMap, options);
       }
 
@@ -205,7 +195,7 @@ export function ExportCenterDialog({
             Export Lighting Plans & Schedules
           </DialogTitle>
           <DialogDescription className="text-xs">
-            Generate editable PowerPoint (.pptx) presentations or publication-ready PDF documents with architectural underlays, vector fixture overlays, and luminaire schedules.
+            Generate publication-ready PDF documents or editable PowerPoint (.pptx) presentations with architectural underlays, vector fixture overlays, and luminaire schedules.
           </DialogDescription>
         </DialogHeader>
 
@@ -214,28 +204,6 @@ export function ExportCenterDialog({
           <div className="flex flex-col gap-2">
             <Label className="text-xs font-semibold">Output Format</Label>
             <div className="grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => setFormat("pptx")}
-                className={`flex items-start gap-3 rounded-lg border p-3 text-left transition-all ${
-                  format === "pptx"
-                    ? "border-amber-500 bg-amber-50/50 shadow-xs"
-                    : "border-border bg-card hover:bg-muted/50"
-                }`}
-              >
-                <div className={`mt-0.5 rounded-md p-1.5 ${format === "pptx" ? "bg-amber-500 text-white" : "bg-muted text-muted-foreground"}`}>
-                  <PresentationIcon className="size-4" />
-                </div>
-                <div>
-                  <div className="text-xs font-semibold text-foreground">
-                    PowerPoint (.pptx)
-                  </div>
-                  <div className="text-[11px] text-muted-foreground mt-0.5">
-                    Editable vector shapes, native text, movable fixtures, and formatted data tables.
-                  </div>
-                </div>
-              </button>
-
               <button
                 type="button"
                 onClick={() => setFormat("pdf")}
@@ -257,135 +225,56 @@ export function ExportCenterDialog({
                   </div>
                 </div>
               </button>
+
+              <button
+                type="button"
+                onClick={() => setFormat("pptx")}
+                className={`flex items-start gap-3 rounded-lg border p-3 text-left transition-all ${
+                  format === "pptx"
+                    ? "border-amber-500 bg-amber-50/50 shadow-xs"
+                    : "border-border bg-card hover:bg-muted/50"
+                }`}
+              >
+                <div className={`mt-0.5 rounded-md p-1.5 ${format === "pptx" ? "bg-amber-500 text-white" : "bg-muted text-muted-foreground"}`}>
+                  <PresentationIcon className="size-4" />
+                </div>
+                <div>
+                  <div className="text-xs font-semibold text-foreground">
+                    PowerPoint (.pptx)
+                  </div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5">
+                    Editable vector shapes, native text, movable fixtures, and formatted data tables.
+                  </div>
+                </div>
+              </button>
             </div>
           </div>
 
-          {/* ── Floor Selection ─────────────────────────────────────────── */}
+          {/* ── Schedule Column Options ─────────────────────────────────── */}
           <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between">
-              <Label className="text-xs font-semibold">Select Floors to Include</Label>
-              {floors.length > 1 && (
-                <button
-                  type="button"
-                  onClick={toggleAllFloors}
-                  className="text-[11px] text-amber-600 hover:text-amber-500 font-medium"
-                >
-                  {selectedFloorIds.length === floors.length ? "Deselect All" : "Select All Floors"}
-                </button>
-              )}
-            </div>
-
-            {floors.length === 0 ? (
-              <div className="rounded-lg border border-dashed p-3 text-center text-xs text-muted-foreground">
-                No floors found in this project.
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {floors.map((fl) => {
-                  const checked = selectedFloorIds.includes(fl.id);
-                  return (
-                    <label
-                      key={fl.id}
-                      className={`flex items-center gap-2.5 rounded-md border p-2.5 text-xs cursor-pointer transition-colors ${
-                        checked ? "border-amber-400 bg-amber-50/30" : "border-border hover:bg-muted/40"
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleFloor(fl.id)}
-                        className="size-3.5 accent-amber-500 rounded"
-                      />
-                      <div className="flex-1 min-w-0">
-                        <span className="font-medium text-foreground block truncate">{fl.name}</span>
-                        <span className="text-[10px] text-muted-foreground">
-                          {fl.fixtures?.length ?? 0} fixtures {fl.background ? "· Architectural plan attached" : ""}
-                        </span>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* ── Sheet / Slide Inclusion Toggles ─────────────────────────── */}
-          <div className="flex flex-col gap-2">
-            <Label className="text-xs font-semibold">Sheet & Slide Inclusion</Label>
+            <Label className="text-xs font-semibold">Schedule Column Options</Label>
             <div className="grid grid-cols-2 gap-2 text-xs">
-              <label className="flex items-center gap-2 rounded border p-2 cursor-pointer hover:bg-muted/30">
+              <label className="flex items-center gap-2 rounded-md border p-2.5 cursor-pointer hover:bg-muted/30 transition-colors">
                 <input
                   type="checkbox"
-                  checked={includeCover}
-                  onChange={(e) => setIncludeCover(e.target.checked)}
+                  checked={includeFinish}
+                  onChange={(e) => setIncludeFinish(e.target.checked)}
                   className="size-3.5 accent-amber-500 rounded"
                 />
-                <span>Project Cover Sheet</span>
+                <span className="font-medium text-foreground">Include Body Finish</span>
               </label>
 
-              <label className="flex items-center gap-2 rounded border p-2 cursor-pointer hover:bg-muted/30">
+              <label className="flex items-center gap-2 rounded-md border p-2.5 cursor-pointer hover:bg-muted/30 transition-colors">
                 <input
                   type="checkbox"
-                  checked={includeDrawings}
-                  onChange={(e) => setIncludeDrawings(e.target.checked)}
+                  checked={includeCct}
+                  onChange={(e) => setIncludeCct(e.target.checked)}
                   className="size-3.5 accent-amber-500 rounded"
                 />
-                <span>Lighting Plan Drawings</span>
-              </label>
-
-              <label className="flex items-center gap-2 rounded border p-2 cursor-pointer hover:bg-muted/30">
-                <input
-                  type="checkbox"
-                  checked={includeSchedules}
-                  onChange={(e) => setIncludeSchedules(e.target.checked)}
-                  className="size-3.5 accent-amber-500 rounded"
-                />
-                <span>Luminaire Schedules of Record</span>
-              </label>
-
-              <label className="flex items-center gap-2 rounded border p-2 cursor-pointer hover:bg-muted/30">
-                <input
-                  type="checkbox"
-                  checked={includeCombinedSummary}
-                  onChange={(e) => setIncludeCombinedSummary(e.target.checked)}
-                  className="size-3.5 accent-amber-500 rounded"
-                />
-                <span>Combined Project Summary</span>
+                <span className="font-medium text-foreground">Include CCT</span>
               </label>
             </div>
           </div>
-
-          {/* ── PDF Page Settings (when PDF selected) ───────────────────── */}
-          {format === "pdf" && (
-            <div className="grid grid-cols-2 gap-3 rounded-lg border bg-muted/20 p-3">
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="pdf-size" className="text-xs">Paper Size</Label>
-                <Select value={paperSize} onValueChange={(v) => setPaperSize(v as PaperSize)}>
-                  <SelectTrigger id="pdf-size" className="h-8 text-xs">
-                    <SelectValue placeholder="Size" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="A3" className="text-xs">A3 (Recommended for Plans)</SelectItem>
-                    <SelectItem value="A4" className="text-xs">A4 (Standard Sheet)</SelectItem>
-                    <SelectItem value="Letter" className="text-xs">Letter (US)</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="pdf-orient" className="text-xs">Orientation</Label>
-                <Select value={orientation} onValueChange={(v) => setOrientation(v as Orientation)}>
-                  <SelectTrigger id="pdf-orient" className="h-8 text-xs">
-                    <SelectValue placeholder="Orientation" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="landscape" className="text-xs">Landscape (Wide)</SelectItem>
-                    <SelectItem value="portrait" className="text-xs">Portrait (Tall)</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-          )}
 
           {/* ── Title Block Metadata ────────────────────────────────────── */}
           <div className="flex flex-col gap-2">
@@ -482,7 +371,7 @@ export function ExportCenterDialog({
           <Button
             type="button"
             onClick={handleStartExport}
-            disabled={isExporting || (selectedFloorIds.length === 0 && !includeCombinedSummary && !includeCover)}
+            disabled={isExporting}
             className="gap-1.5"
           >
             {isExporting ? (

@@ -1,7 +1,11 @@
 import {
-  DEFAULT_LIBRARY_FIXTURES,
+  extractWattagesFromText,
+  formatWattages,
   loadFixtureLibrary as loadLocalLibrary,
+  normalizeSeries,
+  normalizeWattages,
   saveFixtureLibrary as saveLocalLibrary,
+  STARTER_FIXTURE_IDS,
   type FixtureLibraryEntry,
 } from "@/lib/fixtures/library";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
@@ -35,22 +39,47 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
     return null;
   }
 
-  return data.map((item) => ({
-    id: item.id,
-    family: item.family,
-    model: item.model,
-    description: item.description || "",
-    wattage: Number(item.wattage),
-    finish: item.finish || "",
-    cct: item.cct || "",
-    color: item.color || "#F59E0B",
-    symbol: item.symbol,
-    imageUrl: item.image_url || undefined,
-    automationEligible: item.automation_eligible,
-    isArchived: item.is_archived,
-    createdAt: item.created_at,
-    updatedAt: item.updated_at,
-  }));
+  return data.map((item) => {
+    const extended = item as typeof item & {
+      series?: string | null;
+      wattages?: unknown;
+      cct?: string | null;
+    };
+
+    let wattages: number[] = [];
+    if (extended.wattages) {
+      wattages = normalizeWattages(extended.wattages);
+    } else if (typeof extended.cct === "string" && extended.cct.startsWith("{")) {
+      try {
+        const parsedCct = JSON.parse(extended.cct);
+        if (Array.isArray(parsedCct.wattages)) {
+          wattages = normalizeWattages(parsedCct.wattages);
+        }
+      } catch {
+        // Ignore JSON parse error
+      }
+    }
+    if (wattages.length === 0 && item.description) {
+      wattages = extractWattagesFromText(item.description);
+    }
+    if (wattages.length === 0) {
+      wattages = normalizeWattages(item.wattage ?? 10);
+    }
+
+    return {
+      id: item.id,
+      series: normalizeSeries(extended.series ?? item.family),
+      family: item.family || normalizeSeries(extended.series ?? item.family),
+      model: item.model,
+      description: item.description || "",
+      wattages: wattages.length > 0 ? wattages : [10],
+      symbol: item.symbol,
+      imageUrl: item.image_url || undefined,
+      isArchived: item.is_archived,
+      createdAt: item.created_at,
+      updatedAt: item.updated_at,
+    };
+  });
 }
 
 export async function syncFixtureToCloud(
@@ -73,28 +102,102 @@ export async function syncFixtureToCloud(
     return false;
   }
 
+  const wattages = normalizeWattages(fixture.wattages);
+  const primaryWattage = wattages[0] ?? 0;
+  const description =
+    fixture.description || `${fixture.model} · ${formatWattages(wattages)}`;
+
   const { error } = await supabase.from("fixtures").upsert(
     {
       id: fixture.id,
       user_id: user.id,
-      family: fixture.family,
+      family: fixture.series || fixture.family,
       model: fixture.model,
-      description: fixture.description || "",
-      wattage: fixture.wattage,
-      finish: fixture.finish || "",
-      cct: fixture.cct || "",
-      color: fixture.color || "#F59E0B",
+      description,
+      wattage: primaryWattage,
+      finish: "",
+      cct: JSON.stringify({ wattages, series: fixture.series }),
+      color: "#F59E0B",
       symbol: fixture.symbol,
       image_url: fixture.imageUrl || null,
-      automation_eligible: fixture.automationEligible,
+      automation_eligible: false,
       is_archived: fixture.isArchived,
       created_at: fixture.createdAt,
-      updated_at: fixture.updatedAt,
+      updated_at: fixture.updatedAt || new Date().toISOString(),
     },
     { onConflict: "id" },
   );
 
+  if (error) {
+    console.warn("Failed to sync fixture to cloud:", error);
+    return false;
+  }
+
   return !error;
+}
+
+export async function deleteFixtureFromCloud(id: string): Promise<boolean> {
+  if (!isCloudConfigured()) {
+    return true;
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    return true;
+  }
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return true;
+  }
+
+  const { error } = await supabase
+    .from("fixtures")
+    .delete()
+    .eq("id", id)
+    .eq("user_id", user.id);
+
+  if (error) {
+    console.warn("Could not delete fixture from cloud:", error);
+    return false;
+  }
+
+  return true;
+}
+
+export async function deleteFixtureModelFromCloud(modelName: string): Promise<boolean> {
+  if (!isCloudConfigured()) {
+    return true;
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    return true;
+  }
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return true;
+  }
+
+  const { error } = await supabase
+    .from("fixtures")
+    .delete()
+    .ilike("model", modelName)
+    .eq("user_id", user.id);
+
+  if (error) {
+    console.warn("Could not delete fixture model from cloud:", error);
+    return false;
+  }
+
+  return true;
 }
 
 export async function getFixtureLibrary(): Promise<{
@@ -105,10 +208,9 @@ export async function getFixtureLibrary(): Promise<{
     try {
       const customCloud = await fetchCustomFixturesFromCloud();
       if (customCloud !== null) {
-        // Merge defaults and custom fixtures
-        const combined = [...customCloud, ...DEFAULT_LIBRARY_FIXTURES];
-        saveLocalLibrary(combined);
-        return { entries: combined, source: "cloud" };
+        const cloudFiltered = customCloud.filter((f) => !STARTER_FIXTURE_IDS.has(f.id));
+        saveLocalLibrary(cloudFiltered);
+        return { entries: cloudFiltered, source: "cloud" };
       }
     } catch (err) {
       console.warn("Cloud fixture fetch failed, falling back to local:", err);

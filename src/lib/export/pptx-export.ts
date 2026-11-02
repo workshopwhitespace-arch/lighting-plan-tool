@@ -2,15 +2,28 @@ import PptxGenJS from "pptxgenjs";
 import type { Project } from "@/lib/projects";
 import type { FixtureLibraryEntry } from "@/lib/fixtures/library";
 import {
-  calculateFloorMetrics,
   calculateProjectMetrics,
-  formatPower,
 } from "@/lib/fixtures/calculations";
+import {
+  resolveVariantThumbnail,
+  type ResolvedFixtureThumbnail,
+} from "@/lib/export/fixture-image-resolver";
 import {
   loadFloorDrawingRaster,
   aspectFit,
+  getLegendRectOpacity,
+  createExportRenderContext,
 } from "@/lib/export/drawing-render";
-import type { ExportOptions, ExportResult } from "@/lib/export/types";
+import {
+  buildExportFilename,
+  getProjectExportSettings,
+  type ExportOptions,
+  type ExportResult,
+} from "@/lib/export/types";
+import {
+  KRIPTON_LOGO_DATA_URL,
+  KRIPTON_LOGO_ASPECT_RATIO,
+} from "./kripton-logo";
 
 function cleanHex(color: string, fallback = "F59E0B"): string {
   if (!color) return fallback;
@@ -28,178 +41,124 @@ export async function exportToPowerPoint(
     includeCover,
     includeDrawings,
     includeSchedules,
-    includeCombinedSummary,
-    titleBlock,
     onProgress,
   } = options;
 
-  onProgress?.("Initializing PowerPoint presentation...", 10);
+  const renderContext = createExportRenderContext();
 
-  const pptx = new PptxGenJS();
-  pptx.defineLayout({ name: "WIDESCREEN_16_9", width: 13.333, height: 7.5 });
-  pptx.layout = "WIDESCREEN_16_9";
+  try {
+    onProgress?.("Initializing PowerPoint presentation...", 10);
 
-  const projectMetrics = calculateProjectMetrics(project, libraryMap);
-  const floorsToExport = (project.floors ?? []).filter((f) =>
-    selectedFloorIds.includes(f.id),
-  );
+    const pptx = new PptxGenJS();
+    pptx.defineLayout({ name: "WIDESCREEN_16_9", width: 13.333, height: 7.5 });
+    pptx.layout = "WIDESCREEN_16_9";
 
-  if (floorsToExport.length === 0 && !includeCover && !includeCombinedSummary) {
-    throw new Error("No floors selected for export.");
-  }
+    const floorsToExport = (project.floors ?? []).filter((f) =>
+      selectedFloorIds.includes(f.id),
+    );
 
-  // ── 1. COVER SLIDE ──────────────────────────────────────────────────────────
+    if (floorsToExport.length === 0 && !includeCover && !includeSchedules) {
+      throw new Error("No floors selected for export.");
+    }
+
+  // ── 1. COVER SLIDE (KRIPTON REFERENCE DESIGN) ──────────────────────────────
   if (includeCover) {
     onProgress?.("Generating project cover slide...", 20);
     const coverSlide = pptx.addSlide();
+    coverSlide.background = { color: "FFFFFF" };
 
-    // Amber accent top bar
-    coverSlide.addShape(pptx.ShapeType.rect, {
+    const slideWidth = 13.333;
+
+    // Centered KRIPTON logo in upper-middle area
+    const logoWidth = 3.0;
+    const logoHeight = logoWidth / KRIPTON_LOGO_ASPECT_RATIO;
+    const logoX = (slideWidth - logoWidth) / 2;
+    const logoY = 1.77;
+    coverSlide.addImage({
+      data: KRIPTON_LOGO_DATA_URL,
+      x: logoX,
+      y: logoY,
+      w: logoWidth,
+      h: logoHeight,
+    });
+
+    // Project Name automatically from current project saved data
+    const displayProjectName = (project.name || "UNTITLED PROJECT").toUpperCase();
+    coverSlide.addText(displayProjectName, {
       x: 0,
-      y: 0,
-      w: 13.333,
-      h: 0.25,
-      fill: { color: "D97706" },
-      line: { color: "D97706" },
+      y: 4.35,
+      w: slideWidth,
+      h: 0.5,
+      align: "center",
+      margin: 0,
+      fontSize: 18,
+      color: "000000",
+      charSpacing: 4,
     });
 
-    // Project title & category
-    coverSlide.addText(
-      [
-        { text: "LIGHTING PLAN OF RECORD\n", options: { fontSize: 14, color: "D97706", bold: true } },
-        { text: project.name || "Untitled Lighting Plan", options: { fontSize: 32, color: "111827", bold: true } },
-      ],
-      { x: 1.0, y: 1.2, w: 11.3, h: 1.8, valign: "top" },
-    );
-
-    coverSlide.addText(
-      "Architectural Luminaire Layouts, Specifications and Automated Schedules of Record",
-      { x: 1.0, y: 2.8, w: 11.3, h: 0.5, fontSize: 13, color: "4B5563" },
-    );
-
-    // Metadata card
-    const metaRows: [string, string][] = [
-      ["Client:", titleBlock.client || project.client || "Client Not Specified"],
-      ["Date:", titleBlock.date || new Date().toLocaleDateString()],
-      ["Prepared By:", titleBlock.preparedBy || "Lighting Design Studio"],
-      ["Revision:", titleBlock.revision || "Rev 1.0"],
-      ["Project Notes:", titleBlock.notes || project.notes || "None"],
-    ];
-
-    coverSlide.addShape(pptx.ShapeType.roundRect, {
-      x: 1.0,
-      y: 3.6,
-      w: 5.5,
-      h: 2.8,
-      fill: { color: "F9FAFB" },
-      line: { color: "E5E7EB", width: 1 },
+    // Thin horizontal divider line
+    const lineWidth = 6.666;
+    const lineX = (slideWidth - lineWidth) / 2;
+    coverSlide.addShape(pptx.ShapeType.line, {
+      x: lineX,
+      y: 4.9,
+      w: lineWidth,
+      h: 0,
+      line: { color: "A5A5A5", width: 1 },
     });
 
-    coverSlide.addText("PROJECT DETAILS", {
-      x: 1.3,
-      y: 3.8,
-      w: 4.9,
+    // LIGHTING DETAIL subtitle
+    coverSlide.addText("LIGHTING DETAIL", {
+      x: 0,
+      y: 5.12,
+      w: slideWidth,
       h: 0.35,
+      align: "center",
+      margin: 0,
       fontSize: 11,
-      color: "D97706",
-      bold: true,
-    });
-
-    const metaTableData = metaRows.map(([label, val]) => [
-      { text: label, options: { bold: true, color: "374151", fontSize: 11 } },
-      { text: val, options: { color: "111827", fontSize: 11 } },
-    ]);
-
-    coverSlide.addTable(metaTableData, {
-      x: 1.3,
-      y: 4.2,
-      w: 4.9,
-      h: 2.0,
-      colW: [1.4, 3.5],
-      border: { pt: 0, color: "FFFFFF" },
-    });
-
-    // Metric Summary Stat Boxes on Cover
-    const statCards = [
-      { label: "TOTAL FIXTURES", value: String(projectMetrics.totalQuantity), sub: `Across ${projectMetrics.floorMetrics.length} floors` },
-      { label: "CONNECTED LOAD", value: formatPower(projectMetrics.totalWattage), sub: `${projectMetrics.totalWattage} W total power` },
-      { label: "AUTOMATION READY", value: String(projectMetrics.totalAutomationQuantity), sub: "Automated control fixtures" },
-      { label: "SPECIFIED VARIANTS", value: String(projectMetrics.combinedByVariant.length), sub: "Unique luminaire types" },
-    ];
-
-    statCards.forEach((stat, i) => {
-      const col = i % 2;
-      const row = Math.floor(i / 2);
-      const cardX = 7.0 + col * 2.7;
-      const cardY = 3.6 + row * 1.45;
-
-      coverSlide.addShape(pptx.ShapeType.roundRect, {
-        x: cardX,
-        y: cardY,
-        w: 2.5,
-        h: 1.25,
-        fill: { color: "FFFFFF" },
-        line: { color: "E5E7EB", width: 1 },
-      });
-
-      coverSlide.addText(
-        [
-          { text: stat.label + "\n", options: { fontSize: 9, color: "6B7280", bold: true } },
-          { text: stat.value + "\n", options: { fontSize: 20, color: "D97706", bold: true } },
-          { text: stat.sub, options: { fontSize: 8, color: "9CA3AF" } },
-        ],
-        { x: cardX + 0.15, y: cardY + 0.1, w: 2.2, h: 1.05, valign: "middle", align: "center" },
-      );
-    });
-
-    // Cover footer
-    coverSlide.addText("CONFIDENTIAL · LIGHTING AUTOMATION PLAN", {
-      x: 1.0,
-      y: 6.9,
-      w: 11.3,
-      h: 0.3,
-      fontSize: 9,
-      color: "9CA3AF",
+      color: "A6A6A6",
+      charSpacing: 6,
     });
   }
 
-  // ── 2. FOR EACH FLOOR: LIGHTING LAYOUT & SCHEDULE SLIDES ────────────────────
-  let floorIndex = 0;
-  for (const floor of floorsToExport) {
-    floorIndex += 1;
-    const progressBase = 30 + (floorIndex / floorsToExport.length) * 50;
-
-    const floorMetric = calculateFloorMetrics(floor, libraryMap);
-
-    // ── 2A. FLOOR PLAN DRAWING SLIDE ──────────────────────────────────────────
-    if (includeDrawings) {
-      onProgress?.(`Loading plan drawing for floor "${floor.name}"...`, progressBase - 10);
+  // ── 2. FOR EACH FLOOR: LIGHTING LAYOUT DRAWING SLIDES ───────────────────────
+  if (includeDrawings) {
+    let floorIndex = 0;
+    for (const floor of floorsToExport) {
+      floorIndex += 1;
+      const progressBase = 30 + (floorIndex / floorsToExport.length) * 45;
+      onProgress?.(`Loading plan drawing for floor "${floor.name}"...`, progressBase);
       const drawingSlide = pptx.addSlide();
 
-      // Top Header Title Block
-      drawingSlide.addShape(pptx.ShapeType.rect, {
+      // Page Heading (White background, left-aligned title, thin divider line across content width)
+      const planName = (floor.name || "Floor Plan").trim().toUpperCase();
+      const drawingTitle = `LIGHTING LAYOUT PLAN – ${planName}`;
+
+      drawingSlide.addText(drawingTitle, {
         x: 0.5,
         y: 0.35,
         w: 12.333,
-        h: 0.7,
-        fill: { color: "F3F4F6" },
-        line: { color: "E5E7EB", width: 1 },
+        h: 0.4,
+        align: "left",
+        fontSize: 13,
+        bold: true,
+        color: "111827",
       });
 
-      drawingSlide.addText(
-        [
-          { text: `${project.name} · `, options: { color: "6B7280", fontSize: 11 } },
-          { text: `${floor.name} — Lighting Plan Layout\n`, options: { color: "111827", fontSize: 13, bold: true } },
-          { text: `Fixtures: ${floorMetric.totalQuantity}  |  Load: ${formatPower(floorMetric.totalWattage)}  |  Automation: ${floorMetric.totalAutomationQuantity}  |  Date: ${titleBlock.date || new Date().toLocaleDateString()}`, options: { color: "4B5563", fontSize: 9 } },
-        ],
-        { x: 0.7, y: 0.4, w: 9.0, h: 0.6, valign: "middle" },
-      );
+      // Thin horizontal divider line directly below the title extending across available content width
+      drawingSlide.addShape(pptx.ShapeType.line, {
+        x: 0.5,
+        y: 0.85,
+        w: 12.333,
+        h: 0,
+        line: { color: "E5E7EB", width: 1 },
+      });
 
       // Drawing Bounding Box (Left side of slide, w = 9.8 inches, h = 5.8 inches)
       const drawBox = { x: 0.5, y: 1.2, width: 9.8, height: 5.8 };
 
       // Load architectural floor plan raster from IndexedDB
-      const raster = await loadFloorDrawingRaster(floor);
+      const raster = await loadFloorDrawingRaster(floor, renderContext);
 
       const contentSize = raster
         ? { width: raster.width, height: raster.height }
@@ -228,88 +187,116 @@ export async function exportToPowerPoint(
         });
       }
 
-      // OVERLAY EDITABLE VECTOR FIXTURE SHAPES
-      // Each fixture is an independent editable PowerPoint shape located at its exact plan coordinates
-      const fixtures = floor.fixtures ?? [];
-      const symbolSize = 0.22; // inches in PowerPoint
+      // ── OVERLAY AREA MARKINGS (Under fixtures, above underlay) ────────
+      const crop = floor.background?.crop;
+      const cropX = crop ? crop.x : 0;
+      const cropY = crop ? crop.y : 0;
 
-      fixtures.forEach((f) => {
-        const shapeX = fit.x + f.x * fit.scale - symbolSize / 2;
-        const shapeY = fit.y + f.y * fit.scale - symbolSize / 2;
-        const hex = cleanHex(f.color, "F59E0B");
+      const areas = floor.areas ?? [];
+      areas.forEach((area) => {
+        const hex = cleanHex(area.color, "2563EB");
+        // Use exact user-configured opacity from editor (e.g. 20% -> 0.20, 40% -> 0.40, 70% -> 0.70)
+        const fillOpacity =
+          typeof area.opacity === "number" && !Number.isNaN(area.opacity)
+            ? Math.max(0.01, Math.min(1.0, area.opacity))
+            : 0.18;
+        const transparency = Math.round((1 - fillOpacity) * 100);
 
-        if (f.symbol === "downlight") {
-          drawingSlide.addShape(pptx.ShapeType.ellipse, {
-            x: shapeX,
-            y: shapeY,
-            w: symbolSize,
-            h: symbolSize,
-            fill: { color: hex },
-            line: { color: "FFFFFF", width: 1.5 },
-          });
-        } else if (f.symbol === "spot") {
-          drawingSlide.addShape(pptx.ShapeType.ellipse, {
-            x: shapeX,
-            y: shapeY,
-            w: symbolSize,
-            h: symbolSize,
-            fill: { color: hex },
-            line: { color: "111827", width: 1.5 },
-          });
-          // Inner target dot
-          drawingSlide.addShape(pptx.ShapeType.ellipse, {
-            x: shapeX + symbolSize * 0.3,
-            y: shapeY + symbolSize * 0.3,
-            w: symbolSize * 0.4,
-            h: symbolSize * 0.4,
-            fill: { color: "FFFFFF" },
-            line: { color: "FFFFFF", width: 0.5 },
-          });
-        } else if (f.symbol === "batten") {
-          // Linear luminaire bar
-          drawingSlide.addShape(pptx.ShapeType.roundRect, {
-            x: shapeX - 0.05,
-            y: shapeY + 0.04,
-            w: symbolSize + 0.15,
-            h: symbolSize * 0.6,
-            fill: { color: hex },
-            line: { color: "FFFFFF", width: 1.5 },
-          });
-        } else if (f.symbol === "emergency") {
+        if (area.type === "rectangle") {
+          if (crop) {
+            if (
+              area.x + area.width < crop.x ||
+              area.x > crop.x + crop.width ||
+              area.y + area.height < crop.y ||
+              area.y > crop.y + crop.height
+            ) {
+              return;
+            }
+          }
+
+          const ax = fit.x + (area.x - cropX) * fit.scale;
+          const ay = fit.y + (area.y - cropY) * fit.scale;
+          const aw = area.width * fit.scale;
+          const ah = area.height * fit.scale;
+
           drawingSlide.addShape(pptx.ShapeType.rect, {
-            x: shapeX,
-            y: shapeY,
-            w: symbolSize,
-            h: symbolSize,
-            fill: { color: "10B981" },
-            line: { color: "FFFFFF", width: 1.5 },
+            x: ax,
+            y: ay,
+            w: aw,
+            h: ah,
+            fill: { color: hex, transparency },
+            line: { color: hex, width: 0 },
           });
-          drawingSlide.addText("E", {
-            x: shapeX,
-            y: shapeY,
-            w: symbolSize,
-            h: symbolSize,
-            fontSize: 7,
-            bold: true,
-            color: "FFFFFF",
-            align: "center",
-            valign: "middle",
+        } else if (area.type === "polygon" && area.points && area.points.length >= 3) {
+          const areaPoints = area.points;
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          areaPoints.forEach((p) => {
+            if (p.x < minX) minX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y > maxY) maxY = p.y;
           });
-        } else {
-          // Floodlight or default
-          drawingSlide.addShape(pptx.ShapeType.trapezoid, {
-            x: shapeX,
-            y: shapeY,
-            w: symbolSize,
-            h: symbolSize,
-            fill: { color: hex },
-            line: { color: "FFFFFF", width: 1.5 },
+
+          const ax = fit.x + (minX - cropX) * fit.scale;
+          const ay = fit.y + (minY - cropY) * fit.scale;
+          const aw = Math.max(0.1, (maxX - minX) * fit.scale);
+          const ah = Math.max(0.1, (maxY - minY) * fit.scale);
+
+          const points = areaPoints.map((p) => ({
+            x: (p.x - minX) * fit.scale,
+            y: (p.y - minY) * fit.scale,
+          }));
+
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          drawingSlide.addShape((pptx.ShapeType as any).custGeom ?? "custGeom", {
+            x: ax,
+            y: ay,
+            w: aw,
+            h: ah,
+            points,
+            fill: { color: hex, transparency },
+            line: { color: hex, width: 0 },
           });
         }
       });
 
-      // Side Fixture Legend Card on Drawing Slide
-      drawingSlide.addShape(pptx.ShapeType.roundRect, {
+      // OVERLAY EDITABLE VECTOR FIXTURE SHAPES (Circles only — no internal graphics or text beside circles)
+      const fixtures = floor.fixtures ?? [];
+      const symbolSize = 0.22; // inches in PowerPoint
+
+      fixtures.forEach((f) => {
+        // If crop is present, filter fixtures outside cropped region
+        if (crop) {
+          if (
+            f.x < crop.x ||
+            f.x > crop.x + crop.width ||
+            f.y < crop.y ||
+            f.y > crop.y + crop.height
+          ) {
+            return;
+          }
+        }
+
+        const shapeX = fit.x + (f.x - cropX) * fit.scale - symbolSize / 2;
+        const shapeY = fit.y + (f.y - cropY) * fit.scale - symbolSize / 2;
+        const hex = cleanHex(f.color, "F59E0B");
+
+        // Simple colored circle only with consistent crisp outline
+        drawingSlide.addShape(pptx.ShapeType.ellipse, {
+          x: shapeX,
+          y: shapeY,
+          w: symbolSize,
+          h: symbolSize,
+          fill: { color: hex },
+          line: { color: "FFFFFF", width: 1.5 },
+        });
+      });
+
+      // Side Fixture Legend Card on Drawing Slide (Model Name Only — no wattage, finish or qty)
+      drawingSlide.addShape(pptx.ShapeType.rect, {
         x: 10.5,
         y: 1.2,
         w: 2.33,
@@ -328,207 +315,276 @@ export async function exportToPowerPoint(
         color: "D97706",
       });
 
-      // Legend items
-      const legendItems = floorMetric.byVariant.slice(0, 10);
-      legendItems.forEach((variant, idx) => {
-        const itemY = 1.75 + idx * 0.48;
-        const hex = cleanHex(variant.color, "F59E0B");
+      // Distinct models on this floor: one entry per model with assigned model color
+      const legendModels: { model: string; color: string }[] = [];
+      const seenModels = new Set<string>();
+      for (const f of floor.fixtures ?? []) {
+        const modelName = f.model || "Unknown Fixture";
+        if (!seenModels.has(modelName)) {
+          seenModels.add(modelName);
+          legendModels.push({ model: modelName, color: f.color });
+        }
+      }
 
-        drawingSlide.addShape(pptx.ShapeType.ellipse, {
-          x: 10.7,
-          y: itemY + 0.05,
-          w: 0.22,
-          h: 0.22,
-          fill: { color: hex },
-          line: { color: "FFFFFF", width: 1 },
+      const rectW = 0.40; // inches (~29px, increased from 0.36 to approx 28–30px)
+      const rectH = 0.20; // inches
+      const circleD = 0.11; // inches: centered solid circle
+      const rectX = 10.65;
+
+      legendModels.slice(0, 12).forEach((item, idx) => {
+        const itemY = 1.75 + idx * 0.36;
+        const hex = cleanHex(item.color, "F59E0B");
+        const rectOpacity = getLegendRectOpacity(floor, item.color, item.model);
+        const rectTransparency = Math.round((1 - rectOpacity) * 100);
+        const rectY = itemY + 0.03;
+        const centerX = rectX + rectW / 2;
+        const centerY = rectY + rectH / 2;
+        const circleX = centerX - circleD / 2;
+        const circleY = centerY - circleD / 2;
+
+        // 1. Translucent rectangle with sharp 90-degree corners and no border/outline
+        drawingSlide.addShape(pptx.ShapeType.rect, {
+          x: rectX,
+          y: rectY,
+          w: rectW,
+          h: rectH,
+          fill: { color: hex, transparency: rectTransparency },
         });
 
-        drawingSlide.addText(
-          [
-            { text: variant.model + "\n", options: { bold: true, fontSize: 9, color: "111827" } },
-            { text: `${variant.wattage}W · ${variant.finish} (Qty: ${variant.quantity})`, options: { fontSize: 7.5, color: "6B7280" } },
-          ],
-          { x: 11.0, y: itemY, w: 1.75, h: 0.45, valign: "top" },
-        );
+        // 2. Exactly ONE solid circle centered in the rectangle (100% opacity, same color)
+        drawingSlide.addShape(pptx.ShapeType.ellipse, {
+          x: circleX,
+          y: circleY,
+          w: circleD,
+          h: circleD,
+          fill: { color: hex },
+          line: { color: "FFFFFF", width: 0.8 },
+        });
+
+        // 3. Fixture model name immediately to the right of its rectangle
+        drawingSlide.addText(item.model, {
+          x: rectX + rectW + 0.10,
+          y: itemY,
+          w: 1.65,
+          h: 0.26,
+          fontSize: 9,
+          bold: true,
+          color: "111827",
+          valign: "middle",
+        });
       });
 
-      // Footer
-      drawingSlide.addText(`Sheet: ${floor.name} Layout  |  ${titleBlock.projectName || project.name}`, {
-        x: 0.5,
-        y: 7.1,
-        w: 12.333,
-        h: 0.3,
-        fontSize: 8,
-        color: "9CA3AF",
-      });
+
+      // Note: All footer text and page numbers are completely omitted on drawing slides
     }
+  }
 
-    // ── 2B. FLOOR SCHEDULE SLIDE ──────────────────────────────────────────────
-    if (includeSchedules) {
-      onProgress?.(`Building luminaire schedule for floor "${floor.name}"...`, progressBase);
+  // ── 3. COMBINED PROJECT LUMINAIRE SCHEDULE SLIDE ────────────────────────────
+  if (includeSchedules) {
+    onProgress?.("Generating project luminaire schedule...", 85);
+
+    const projectMetrics = calculateProjectMetrics(project, libraryMap);
+
+    // Dynamic columns based on export visibility settings
+    const { includeFinish, includeCct } = getProjectExportSettings(project, options);
+
+    const thumbnailCache = new Map<string, Promise<ResolvedFixtureThumbnail | null>>();
+    const resolvedThumbnails = await Promise.all(
+      projectMetrics.combinedByVariant.map((v) =>
+        resolveVariantThumbnail(v, libraryMap, thumbnailCache),
+      ),
+    );
+
+    const headers = [
+      "Sr.",
+      "Fixture Legend",
+      "Image",
+      "Model",
+      "Wattage",
+      ...(includeFinish ? ["Body Finish"] : []),
+      ...(includeCct ? ["CCT"] : []),
+      "Quantity",
+    ];
+
+    const baseColWidths: Record<string, number> = {
+      "Sr.": 0.6,
+      "Fixture Legend": 1.2,
+      "Image": 1.5,
+      "Model": 4.8,
+      "Wattage": 1.2,
+      "Body Finish": 1.7,
+      "CCT": 1.3,
+      "Quantity": 1.1,
+    };
+    const totalBaseW = headers.reduce((acc, h) => acc + (baseColWidths[h] || 1.0), 0);
+    const scaleFactor = 12.333 / totalBaseW;
+    const colW = headers.map((h) => Math.round((baseColWidths[h] || 1.0) * scaleFactor * 100) / 100);
+
+    type PptTableCell = PptxGenJS.TableCell;
+    const headerRow: PptTableCell[] = headers.map((h) => ({
+      text: h,
+      options: {
+        bold: true,
+        fontSize: 12.5,
+        color: "FFFFFF",
+        fill: { color: "D97706" },
+        align: h === "Model" ? ("left" as const) : ("center" as const),
+        valign: "middle" as const,
+        margin:
+          h === "Model"
+            ? [0.04, 0.08, 0.04, 0.18]
+            : [0.04, 0.08, 0.04, 0.08],
+      },
+    }));
+
+    const ROWS_PER_SLIDE = 8;
+    const totalVariants = projectMetrics.combinedByVariant.length;
+    const totalChunks = Math.max(1, Math.ceil(totalVariants / ROWS_PER_SLIDE));
+
+    for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
       const scheduleSlide = pptx.addSlide();
 
-      // Header block
-      scheduleSlide.addShape(pptx.ShapeType.rect, {
+      // Page Heading (White background, left-aligned title, thin divider line across content width)
+      const scheduleTitle = "LIGHTING FIXTURE DETAIL";
+      scheduleSlide.addText(scheduleTitle, {
         x: 0.5,
         y: 0.35,
         w: 12.333,
-        h: 0.7,
-        fill: { color: "F3F4F6" },
+        h: 0.4,
+        align: "left",
+        fontSize: 13,
+        bold: true,
+        color: "111827",
+      });
+
+      // Thin horizontal divider line directly below the title extending across available content width
+      scheduleSlide.addShape(pptx.ShapeType.line, {
+        x: 0.5,
+        y: 0.85,
+        w: 12.333,
+        h: 0,
         line: { color: "E5E7EB", width: 1 },
       });
 
-      scheduleSlide.addText(
-        [
-          { text: `${project.name} · `, options: { color: "6B7280", fontSize: 11 } },
-          { text: `${floor.name} — Luminaire Schedule of Record\n`, options: { color: "111827", fontSize: 13, bold: true } },
-          { text: "Actual calculated quantities from placed drawings. Automation quantities represent controlled lighting subsets.", options: { color: "4B5563", fontSize: 9 } },
-        ],
-        { x: 0.7, y: 0.4, w: 11.0, h: 0.6, valign: "middle" },
-      );
+      const startIdx = chunkIdx * ROWS_PER_SLIDE;
+      const endIdx = Math.min(startIdx + ROWS_PER_SLIDE, totalVariants);
+      const chunkVariants = projectMetrics.combinedByVariant.slice(startIdx, endIdx);
 
-      // 10-Column Schedule Table
-      const headers = [
-        "Sr.",
-        "Color",
-        "Symbol",
-        "Model",
-        "Wattage",
-        "Body Finish",
-        "CCT",
-        "Quantity",
-        "Auto Qty",
-        "Total Wattage",
-      ];
+      const tableRows: PptTableCell[][] = [headerRow];
+      const headerRowH = 0.42;
+      const rowHeight = 0.58;
+      const rowHeights: number[] = [headerRowH];
 
-      type PptTableCell = PptxGenJS.TableCell;
-      const tableRows: PptTableCell[][] = [];
+      chunkVariants.forEach((v, localIdx) => {
+        const globalIdx = startIdx + localIdx;
+        const hasImg = Boolean(resolvedThumbnails[globalIdx]);
+        rowHeights.push(rowHeight);
+        const rowBg = localIdx % 2 === 1 ? "F9FAFB" : "FFFFFF";
 
-      // Header row
-      tableRows.push(
-        headers.map((h, i) => ({
-          text: h,
-          options: {
-            bold: true,
-            fontSize: 9.5,
-            color: "FFFFFF",
-            fill: { color: "D97706" },
-            align: i === 0 || i === 2 ? "center" : i >= 7 ? "right" : "left",
-          },
-        })),
-      );
-
-      // Body rows
-      floorMetric.byVariant.forEach((v, idx) => {
         tableRows.push([
-          { text: String(idx + 1), options: { align: "center", fontSize: 9, color: "6B7280" } },
-          { text: v.color.toUpperCase(), options: { fontSize: 8.5, fontFace: "Courier", color: cleanHex(v.color) } },
-          { text: v.symbol, options: { align: "center", fontSize: 8.5 } },
-          { text: v.model, options: { bold: true, fontSize: 9, color: "111827" } },
-          { text: `${v.wattage} W`, options: { align: "right", fontSize: 9 } },
-          { text: v.finish, options: { fontSize: 9 } },
-          { text: v.cct, options: { fontSize: 9 } },
-          { text: String(v.quantity), options: { align: "right", bold: true, fontSize: 9.5 } },
-          { text: String(v.automationQuantity), options: { align: "right", fontSize: 9, color: "D97706" } },
-          { text: `${v.totalWattage} W`, options: { align: "right", bold: true, fontSize: 9.5 } },
+          { text: String(globalIdx + 1), options: { align: "center" as const, fontSize: 12, color: "6B7280", valign: "middle" as const, fill: { color: rowBg } } },
+          { text: "", options: { align: "center" as const, valign: "middle" as const, fill: { color: rowBg } } },
+          { text: hasImg ? "" : "—", options: { align: "center" as const, fontSize: 12, color: "9CA3AF", valign: "middle" as const, fill: { color: rowBg } } },
+          { text: v.model, options: { align: "left" as const, bold: true, fontSize: 12, color: "111827", valign: "middle" as const, fill: { color: rowBg }, margin: [0.04, 0.08, 0.04, 0.18] } },
+          { text: `${v.wattage} W`, options: { align: "center" as const, fontSize: 12, valign: "middle" as const, fill: { color: rowBg } } },
+          ...(includeFinish ? [{ text: v.finish, options: { align: "center" as const, fontSize: 12, valign: "middle" as const, fill: { color: rowBg } } }] : []),
+          ...(includeCct ? [{ text: v.cct, options: { align: "center" as const, fontSize: 12, valign: "middle" as const, fill: { color: rowBg } } }] : []),
+          { text: String(v.quantity), options: { align: "center" as const, bold: true, fontSize: 12.5, valign: "middle" as const, fill: { color: rowBg } } },
         ]);
       });
-
-      // Totals footer row
-      tableRows.push([
-        { text: "TOTALS", options: { bold: true, fontSize: 9.5, fill: { color: "F3F4F6" }, align: "center" } },
-        { text: "", options: { fill: { color: "F3F4F6" } } },
-        { text: "", options: { fill: { color: "F3F4F6" } } },
-        { text: `${floorMetric.byVariant.length} Specified Variants`, options: { bold: true, fontSize: 9, fill: { color: "F3F4F6" } } },
-        { text: "", options: { fill: { color: "F3F4F6" } } },
-        { text: "", options: { fill: { color: "F3F4F6" } } },
-        { text: "", options: { fill: { color: "F3F4F6" } } },
-        { text: String(floorMetric.totalQuantity), options: { bold: true, fontSize: 10, align: "right", fill: { color: "F3F4F6" } } },
-        { text: String(floorMetric.totalAutomationQuantity), options: { bold: true, fontSize: 10, align: "right", color: "D97706", fill: { color: "F3F4F6" } } },
-        { text: formatPower(floorMetric.totalWattage), options: { bold: true, fontSize: 10, align: "right", fill: { color: "F3F4F6" } } },
-      ]);
 
       scheduleSlide.addTable(tableRows, {
         x: 0.5,
         y: 1.25,
         w: 12.333,
-        colW: [0.6, 1.1, 1.0, 2.7, 1.0, 1.4, 0.9, 1.0, 1.1, 1.5],
+        colW,
+        rowH: rowHeights,
         border: { pt: 0.5, color: "E5E7EB" },
-        autoPage: true,
       });
 
-      scheduleSlide.addText(
-        `Floor Luminaire Schedule: ${floor.name}  |  Generated: ${new Date().toLocaleDateString()}`,
-        { x: 0.5, y: 7.1, w: 12.333, h: 0.3, fontSize: 8, color: "9CA3AF" },
-      );
+      // Overlay Fixture Legend swatch in Col index 1: light-tinted rectangle with one solid colored circle centered inside
+      chunkVariants.forEach((v, localIdx) => {
+        const hex = cleanHex(v.color);
+        const swatchW = 0.40; // inches (~28-30px)
+        const swatchH = 0.20; // inches
+        const cellX = 0.5 + colW[0];
+        const cellY = 1.25 + headerRowH + localIdx * rowHeight;
+        const cellW = colW[1];
+        const cellH = rowHeight;
+        const swatchX = cellX + (cellW - swatchW) / 2;
+        const swatchY = cellY + (cellH - swatchH) / 2;
+        const centerX = swatchX + swatchW / 2;
+        const centerY = swatchY + swatchH / 2;
+        const circleD = 0.11; // inches
+
+        // 1. Light-tinted rectangle with sharp 90-degree corners (0px radius)
+        scheduleSlide.addShape(pptx.ShapeType.rect, {
+          x: swatchX,
+          y: swatchY,
+          w: swatchW,
+          h: swatchH,
+          fill: { color: hex, transparency: 80 },
+          line: { type: "none" },
+        });
+
+        // 2. Exactly one solid colored circle centered inside (NO border or outline)
+        scheduleSlide.addShape(pptx.ShapeType.ellipse, {
+          x: centerX - circleD / 2,
+          y: centerY - circleD / 2,
+          w: circleD,
+          h: circleD,
+          fill: { color: hex },
+          line: { type: "none" },
+        });
+      });
+
+      // Overlay fixture images in Image column (Col index 2)
+      chunkVariants.forEach((_, localIdx) => {
+        const globalIdx = startIdx + localIdx;
+        const thumb = resolvedThumbnails[globalIdx];
+        if (thumb) {
+          const cellX = 0.5 + colW[0] + colW[1];
+          const cellY = 1.25 + headerRowH + localIdx * rowHeight;
+          const cellW = colW[2];
+          const cellH = rowHeight;
+          const maxW = Math.max(0.1, cellW - 0.10);
+          const maxH = Math.max(0.1, cellH - 0.14);
+          let imgW = maxW;
+          let imgH = maxH;
+          if (thumb.width > 0 && thumb.height > 0) {
+            const ratio = thumb.width / thumb.height;
+            if (ratio > maxW / maxH) {
+              imgW = maxW;
+              imgH = maxW / ratio;
+            } else {
+              imgH = maxH;
+              imgW = maxH * ratio;
+            }
+          }
+          const imgX = cellX + (cellW - imgW) / 2;
+          const imgY = cellY + (cellH - imgH) / 2;
+
+          scheduleSlide.addImage({
+            data: thumb.dataUrl,
+            x: imgX,
+            y: imgY,
+            w: imgW,
+            h: imgH,
+            sizing: {
+              type: "contain",
+              w: imgW,
+              h: imgH,
+            },
+          });
+        }
+      });
     }
-  }
 
-  // ── 3. COMBINED PROJECT SUMMARY SLIDE ───────────────────────────────────────
-  if (includeCombinedSummary && floorsToExport.length > 0) {
-    onProgress?.("Generating combined project summary...", 85);
-    const summarySlide = pptx.addSlide();
-
-    // Header
-    summarySlide.addShape(pptx.ShapeType.rect, {
-      x: 0.5,
-      y: 0.35,
-      w: 12.333,
-      h: 0.7,
-      fill: { color: "F3F4F6" },
-      line: { color: "E5E7EB", width: 1 },
-    });
-
-    summarySlide.addText(
-      [
-        { text: `${project.name} · `, options: { color: "6B7280", fontSize: 11 } },
-        { text: "Combined Project-Wide Luminaire Summary\n", options: { color: "111827", fontSize: 13, bold: true } },
-        { text: "Consolidated load analysis and floor-by-floor comparison of specified luminaires.", options: { color: "4B5563", fontSize: 9 } },
-      ],
-      { x: 0.7, y: 0.4, w: 11.0, h: 0.6, valign: "middle" },
-    );
-
-    // Floor Comparison Table
-    const floorTableRows = [
-      [
-        { text: "Floor Name", options: { bold: true, fill: { color: "D97706" }, color: "FFFFFF", fontSize: 9 } },
-        { text: "Fixtures", options: { bold: true, fill: { color: "D97706" }, color: "FFFFFF", fontSize: 9, align: "right" as const } },
-        { text: "Automated Fixtures", options: { bold: true, fill: { color: "D97706" }, color: "FFFFFF", fontSize: 9, align: "right" as const } },
-        { text: "Connected Load (W)", options: { bold: true, fill: { color: "D97706" }, color: "FFFFFF", fontSize: 9, align: "right" as const } },
-        { text: "Power (kW)", options: { bold: true, fill: { color: "D97706" }, color: "FFFFFF", fontSize: 9, align: "right" as const } },
-      ],
-      ...projectMetrics.floorMetrics.map((fm) => [
-        { text: fm.floorName, options: { bold: true, fontSize: 9 } },
-        { text: String(fm.totalQuantity), options: { align: "right" as const, fontSize: 9 } },
-        { text: String(fm.totalAutomationQuantity), options: { align: "right" as const, fontSize: 9, color: "D97706" } },
-        { text: `${fm.totalWattage} W`, options: { align: "right" as const, fontSize: 9 } },
-        { text: formatPower(fm.totalWattage), options: { align: "right" as const, fontSize: 9 } },
-      ]),
-      [
-        { text: "PROJECT TOTAL", options: { bold: true, fill: { color: "F3F4F6" }, fontSize: 9.5 } },
-        { text: String(projectMetrics.totalQuantity), options: { bold: true, fill: { color: "F3F4F6" }, align: "right" as const, fontSize: 9.5 } },
-        { text: String(projectMetrics.totalAutomationQuantity), options: { bold: true, fill: { color: "F3F4F6" }, align: "right" as const, color: "D97706", fontSize: 9.5 } },
-        { text: `${projectMetrics.totalWattage} W`, options: { bold: true, fill: { color: "F3F4F6" }, align: "right" as const, fontSize: 9.5 } },
-        { text: formatPower(projectMetrics.totalWattage), options: { bold: true, fill: { color: "F3F4F6" }, align: "right" as const, fontSize: 9.5 } },
-      ],
-    ];
-
-    summarySlide.addTable(floorTableRows, {
-      x: 0.5,
-      y: 1.3,
-      w: 12.333,
-      colW: [4.0, 2.0, 2.0, 2.3, 2.033],
-      border: { pt: 0.5, color: "E5E7EB" },
-    });
-
-    summarySlide.addText(
-      `Project Lighting Summary  |  ${project.name}  |  ${new Date().toLocaleDateString()}`,
-      { x: 0.5, y: 7.1, w: 12.333, h: 0.3, fontSize: 8, color: "9CA3AF" },
-    );
+    // Note: All footer text and page numbers are completely omitted per design specification
   }
 
   onProgress?.("Generating presentation file...", 95);
-  const cleanFilename = `${(project.name || "Lighting_Plan").replace(/[^a-zA-Z0-9_-]/g, "_")}_Presentation.pptx`;
+  const cleanFilename = buildExportFilename(project, options, "pptx");
 
   // Generate blob for verification or browser download
   const blob = (await pptx.write({ outputType: "blob" })) as Blob;
@@ -552,4 +608,7 @@ export async function exportToPowerPoint(
     filename: cleanFilename,
     blob,
   };
+  } finally {
+    await renderContext.dispose();
+  }
 }

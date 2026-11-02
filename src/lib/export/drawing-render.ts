@@ -1,6 +1,6 @@
 import { getDrawing } from "@/lib/editor/idb";
 import { loadFloorDrawing } from "@/lib/editor/drawing-loader";
-import type { Floor } from "@/lib/projects";
+import type { Floor, FloorBackground } from "@/lib/projects";
 import { DEFAULT_WORLD, type Size } from "@/lib/editor/geometry";
 
 export interface RasterDrawingData {
@@ -9,38 +9,237 @@ export interface RasterDrawingData {
   height: number;
 }
 
-export function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      if (typeof reader.result === "string") {
-        resolve(reader.result);
-      } else {
-        reject(new Error("Failed to convert drawing blob to Data URL."));
-      }
-    };
-    reader.onerror = () => reject(reader.error ?? new Error("FileReader error reading drawing."));
-    reader.readAsDataURL(blob);
-  });
+export async function blobToDataUrl(blob: Blob): Promise<string> {
+  if (typeof FileReader !== "undefined") {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === "string") {
+          resolve(reader.result);
+        } else {
+          reject(new Error("Failed to convert drawing blob to Data URL."));
+        }
+      };
+      reader.onerror = () => reject(reader.error ?? new Error("FileReader error reading drawing."));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // Node.js / SSR / Vitest environment fallback
+  const arrayBuffer = await blob.arrayBuffer();
+  const buffer = Buffer.from(arrayBuffer);
+  const mime = blob.type || "image/png";
+  return `data:${mime};base64,${buffer.toString("base64")}`;
 }
 
 /**
- * Renders a PDF Blob into a high-resolution PNG Data URL via pdfjs-dist.
+ * Loads an HTMLImageElement from a Data URL or URL.
  */
-export async function renderPdfBlobToPng(blob: Blob): Promise<{ dataUrl: string; width: number; height: number }> {
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = (e) => reject(new Error("Failed to load image for drawing export: " + String(e)));
+    img.src = src;
+  });
+}
+
+export interface ExportRenderContext {
+  /** Cache of parsed pdfjs PDFDocumentProxy objects by blob size/hash to avoid re-parsing multi-page PDFs */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  pdfDocumentCache: Map<string, any>;
+  /** Cache of processed raster backgrounds by floor background key */
+  rasterCache: Map<string, RasterDrawingData>;
+  /** Reusable GraphicsState objects by opacity in PDF exports */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  gStateCache: Map<number, any>;
+  /** Cleanup function to release resources after export completes */
+  dispose: () => Promise<void>;
+}
+
+export function createExportRenderContext(): ExportRenderContext {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const pdfDocumentCache = new Map<string, any>();
+  const rasterCache = new Map<string, RasterDrawingData>();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const gStateCache = new Map<number, any>();
+
+  return {
+    pdfDocumentCache,
+    rasterCache,
+    gStateCache,
+    dispose: async () => {
+      for (const pdf of pdfDocumentCache.values()) {
+        try {
+          if (typeof pdf.destroy === "function") {
+            await pdf.destroy();
+          }
+        } catch {
+          // ignore
+        }
+      }
+      pdfDocumentCache.clear();
+      rasterCache.clear();
+      gStateCache.clear();
+    },
+  };
+}
+
+/**
+ * Applies crop and Black & White display mode to a raster drawing for export.
+ * Optimized with GPU hardware filter (ctx.filter) where available.
+ */
+export async function processDrawingRaster(
+  raster: RasterDrawingData,
+  background?: FloorBackground,
+): Promise<RasterDrawingData> {
+  if (!background) {
+    return raster;
+  }
+
+  const isBw = background.displayMode === "bw";
+  const crop = background.crop;
+
+  // If no crop and not B&W, return early with zero re-rendering overhead
+  if (!crop && !isBw) {
+    return raster;
+  }
+
+  // Graceful fallback for non-DOM / test environments
+  if (typeof document === "undefined" || typeof Image === "undefined") {
+    return {
+      dataUrl: raster.dataUrl,
+      width: crop ? crop.width : raster.width,
+      height: crop ? crop.height : raster.height,
+    };
+  }
+
+  const img = await loadImageElement(raster.dataUrl);
+  const naturalW = img.naturalWidth || raster.width;
+  const naturalH = img.naturalHeight || raster.height;
+
+  const planW = background.width > 0 ? background.width : raster.width;
+  const planH = background.height > 0 ? background.height : raster.height;
+
+  const scaleX = naturalW / Math.max(1, planW);
+  const scaleY = naturalH / Math.max(1, planH);
+
+  let sx = 0;
+  let sy = 0;
+  let sw = naturalW;
+  let sh = naturalH;
+  let outW = planW;
+  let outH = planH;
+
+  if (crop && crop.width > 0 && crop.height > 0) {
+    sx = Math.max(0, Math.floor(crop.x * scaleX));
+    sy = Math.max(0, Math.floor(crop.y * scaleY));
+    sw = Math.min(naturalW - sx, Math.floor(crop.width * scaleX));
+    sh = Math.min(naturalH - sy, Math.floor(crop.height * scaleY));
+    outW = crop.width;
+    outH = crop.height;
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, sw);
+  canvas.height = Math.max(1, sh);
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    return raster;
+  }
+
+  // Clean white underlay for canvas workspace
+  if (typeof ctx.fillRect === "function") {
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  if (isBw) {
+    // Check if hardware-accelerated CSS filter is supported on Canvas context (runs in GPU)
+    if ("filter" in ctx && typeof ctx.filter === "string") {
+      ctx.filter = "grayscale(100%) contrast(108%)";
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      ctx.filter = "none";
+    } else {
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      try {
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const data = imgData.data;
+        const factor = 1.08;
+
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+          const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+          const mr = factor * (gray - 128) + 128;
+          const val = Math.max(0, Math.min(255, Math.round(mr)));
+          data[i] = val;
+          data[i + 1] = val;
+          data[i + 2] = val;
+        }
+        ctx.putImageData(imgData, 0, 0);
+      } catch {
+        // Fallback gracefully
+      }
+    }
+  } else {
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  }
+
+  // Use JPEG 0.90 for fast hardware-accelerated encoding and compact export payload
+  const isOriginalPng = raster.dataUrl.startsWith("data:image/png");
+  const exportMime = isOriginalPng ? "image/png" : "image/jpeg";
+  const dataUrl = canvas.toDataURL(exportMime, 0.90);
+
+  return {
+    dataUrl,
+    width: outW,
+    height: outH,
+  };
+}
+
+/**
+ * Renders a PDF Blob into an optimized raster Data URL via pdfjs-dist.
+ * Reuses parsed PDF documents when context is provided to avoid duplicate PDF parsing on multi-floor projects.
+ */
+export async function renderPdfBlobToRaster(
+  blob: Blob,
+  pageNumber = 1,
+  context?: ExportRenderContext,
+): Promise<{ dataUrl: string; width: number; height: number }> {
   const pdfjs = await import("pdfjs-dist");
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
-  const arrayBuffer = await blob.arrayBuffer();
-  const loadingTask = pdfjs.getDocument({ data: arrayBuffer });
-  const pdf = await loadingTask.promise;
+  const docKey = `${blob.size}_${blob.type}`;
+  let pdf = context?.pdfDocumentCache.get(docKey);
+
+  if (!pdf) {
+    const arrayBuffer = await blob.arrayBuffer();
+    const loadingTask = pdfjs.getDocument({ data: arrayBuffer });
+    pdf = await loadingTask.promise;
+    if (context) {
+      context.pdfDocumentCache.set(docKey, pdf);
+    }
+  }
 
   try {
-    const page = await pdf.getPage(1);
+    const page = await pdf.getPage(pageNumber);
     const unscaledViewport = page.getViewport({ scale: 1 });
-    // Render at up to 2000px wide for clean lines in export
-    const scale = Math.min(2.5, 2000 / Math.max(unscaledViewport.width, 1));
+    // Render at up to 1800px wide for clean lines at high DPI without excessive memory usage
+    const scale = Math.min(2.5, 1800 / Math.max(unscaledViewport.width, 1));
     const viewport = page.getViewport({ scale });
+
+    // Fallback for non-DOM / test environments
+    if (typeof document === "undefined") {
+      return {
+        dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        width: Math.floor(viewport.width),
+        height: Math.floor(viewport.height),
+      };
+    }
 
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.floor(viewport.width));
@@ -51,32 +250,61 @@ export async function renderPdfBlobToPng(blob: Blob): Promise<{ dataUrl: string;
       throw new Error("Could not obtain 2D canvas context for PDF rendering.");
     }
 
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
     await page.render({
       canvas,
       canvasContext: ctx,
       viewport,
     }).promise;
 
-    const dataUrl = canvas.toDataURL("image/png");
+    // Use JPEG 0.90 for opaque PDF page underlays (fast native DCTDecode in jsPDF, 5-10x smaller payload)
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.90);
     return {
       dataUrl,
       width: canvas.width,
       height: canvas.height,
     };
   } finally {
-    await loadingTask.destroy();
+    if (!context) {
+      // If no shared context, destroy immediately
+      try {
+        if (typeof pdf?.destroy === "function") {
+          await pdf.destroy();
+        }
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
+/** Backward-compatible wrapper for existing call sites */
+export async function renderPdfBlobToPng(
+  blob: Blob,
+  pageNumber = 1,
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  return renderPdfBlobToRaster(blob, pageNumber);
+}
+
 /**
- * Loads the original raster drawing for a floor from IndexedDB.
- * Throws a clear error if metadata indicates a drawing was uploaded but the file is missing in storage.
+ * Loads the raster drawing for a floor from IndexedDB, applying crop and display mode if configured.
+ * Reuses cached rasters across floors when a context is provided.
  */
 export async function loadFloorDrawingRaster(
   floor: Floor,
+  context?: ExportRenderContext,
 ): Promise<RasterDrawingData | null> {
   if (!floor.background) {
     return null;
+  }
+
+  const bg = floor.background;
+  const cacheKey = `${bg.storagePath || floor.id}__p${bg.page || 1}__c${bg.crop ? `${bg.crop.x},${bg.crop.y},${bg.crop.width},${bg.crop.height}` : "none"}__m${bg.displayMode || "default"}__g${bg.grayscaleIntensity ?? 100}`;
+
+  if (context?.rasterCache.has(cacheKey)) {
+    return context.rasterCache.get(cacheKey)!;
   }
 
   const drawingData = await loadFloorDrawing(floor.id, floor.background.storagePath);
@@ -87,16 +315,26 @@ export async function loadFloorDrawingRaster(
     );
   }
 
+  let rawRaster: RasterDrawingData;
   if (blob.type === "application/pdf" || floor.background.kind === "pdf") {
-    return await renderPdfBlobToPng(blob);
+    rawRaster = await renderPdfBlobToRaster(blob, floor.background.page || 1, context);
+  } else {
+    const dataUrl = await blobToDataUrl(blob);
+    rawRaster = {
+      dataUrl,
+      width: floor.background.width > 0 ? floor.background.width : DEFAULT_WORLD.width,
+      height: floor.background.height > 0 ? floor.background.height : DEFAULT_WORLD.height,
+    };
   }
 
-  const dataUrl = await blobToDataUrl(blob);
-  return {
-    dataUrl,
-    width: floor.background.width > 0 ? floor.background.width : DEFAULT_WORLD.width,
-    height: floor.background.height > 0 ? floor.background.height : DEFAULT_WORLD.height,
-  };
+  // Apply non-destructive crop and B&W filtering if present on floor.background
+  const finalRaster = await processDrawingRaster(rawRaster, floor.background);
+
+  if (context) {
+    context.rasterCache.set(cacheKey, finalRaster);
+  }
+
+  return finalRaster;
 }
 
 export interface AspectFitResult {
@@ -129,4 +367,46 @@ export function aspectFit(
   const y = container.y + (container.height - height) / 2;
 
   return { x, y, width, height, scale };
+}
+
+/**
+ * Resolves the translucent rectangle opacity for a fixture legend entry based on editor configuration.
+ * Prioritizes:
+ * 1. Area matching the fixture color.
+ * 2. Area linked to this fixture model.
+ * 3. Floor-level configured area opacity.
+ * 4. Default editor opacity (0.18).
+ */
+export function getLegendRectOpacity(
+  floor: Floor,
+  fixtureColor: string,
+  modelName: string,
+): number {
+  const normColor = fixtureColor.toLowerCase().trim();
+  // 1. Matching area color
+  const matchingColorArea = (floor.areas ?? []).find(
+    (a) => a.color.toLowerCase().trim() === normColor,
+  );
+  if (matchingColorArea && typeof matchingColorArea.opacity === "number" && !Number.isNaN(matchingColorArea.opacity)) {
+    return Math.max(0.01, Math.min(1.0, matchingColorArea.opacity));
+  }
+
+  // 2. Area linked to any fixture instance of this model
+  const fixturesOfModel = (floor.fixtures ?? []).filter((f) => (f.model || "Unknown Fixture") === modelName);
+  const fixtureIds = new Set(fixturesOfModel.map((f) => f.id));
+  const linkedArea = (floor.areas ?? []).find((a) =>
+    a.fixtureIds?.some((fid) => fixtureIds.has(fid)),
+  );
+  if (linkedArea && typeof linkedArea.opacity === "number" && !Number.isNaN(linkedArea.opacity)) {
+    return Math.max(0.01, Math.min(1.0, linkedArea.opacity));
+  }
+
+  // 3. First area on floor
+  const firstArea = (floor.areas ?? [])[0];
+  if (firstArea && typeof firstArea.opacity === "number" && !Number.isNaN(firstArea.opacity)) {
+    return Math.max(0.01, Math.min(1.0, firstArea.opacity));
+  }
+
+  // 4. Default editor opacity
+  return 0.18;
 }

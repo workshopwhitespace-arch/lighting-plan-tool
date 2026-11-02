@@ -9,7 +9,11 @@ import {
   COALESCE_WINDOW_MS,
   HISTORY_LIMIT,
 } from "@/lib/editor/history";
-import { createFixtureFromCatalog } from "@/lib/editor/fixture-ops";
+import {
+  alignFixtures,
+  createFixtureFromCatalog,
+  distributeFixtures,
+} from "@/lib/editor/fixture-ops";
 import type { EditorDoc } from "@/lib/editor/types";
 import { FIXTURE_CATALOG } from "@/lib/fixtures/catalog";
 
@@ -158,5 +162,59 @@ describe("undo / redo", () => {
     expect(history.past).toHaveLength(HISTORY_LIMIT);
     // Oldest states were dropped; undo still works.
     expect(canUndo(history)).toBe(true);
+  });
+
+  it("supports undo and redo for alignment operations (Phase 8C)", () => {
+    const initialDoc: EditorDoc = {
+      fixtures: [
+        createFixtureFromCatalog(entry, { x: 100, y: 10 }, "fx_1"),
+        createFixtureFromCatalog(entry, { x: 250, y: 20 }, "fx_2"),
+        createFixtureFromCatalog(entry, { x: 400, y: 30 }, "fx_3"),
+      ],
+    };
+    let history = createHistory(initialDoc);
+
+    const aligned = alignFixtures(initialDoc, ["fx_1", "fx_2", "fx_3"], "left");
+    expect(aligned).not.toBe(initialDoc);
+    history = commitHistory(history, aligned);
+
+    expect(history.present.fixtures.every((f) => f.x === 100)).toBe(true);
+    expect(canUndo(history)).toBe(true);
+
+    // Undo alignment: restored to original X positions
+    history = undoHistory(history);
+    expect(history.present.fixtures[0].x).toBe(100);
+    expect(history.present.fixtures[1].x).toBe(250);
+    expect(history.present.fixtures[2].x).toBe(400);
+
+    // Redo alignment: back to aligned state
+    history = redoHistory(history);
+    expect(history.present.fixtures.every((f) => f.x === 100)).toBe(true);
+  });
+
+  it("supports undo and redo for distribution operations (Phase 8C)", () => {
+    const initialDoc: EditorDoc = {
+      fixtures: [
+        createFixtureFromCatalog(entry, { x: 100, y: 0 }, "fx_1"),
+        createFixtureFromCatalog(entry, { x: 120, y: 0 }, "fx_2"), // uneven
+        createFixtureFromCatalog(entry, { x: 300, y: 0 }, "fx_3"),
+      ],
+    };
+    let history = createHistory(initialDoc);
+
+    // Span = 200, intermediate expected at 200
+    const distributed = distributeFixtures(initialDoc, ["fx_1", "fx_2", "fx_3"], "horizontal");
+    expect(distributed).not.toBe(initialDoc);
+    history = commitHistory(history, distributed);
+
+    expect(history.present.fixtures[1].x).toBe(200);
+
+    // Undo distribution: restored to uneven position 120
+    history = undoHistory(history);
+    expect(history.present.fixtures[1].x).toBe(120);
+
+    // Redo distribution: back to 200
+    history = redoHistory(history);
+    expect(history.present.fixtures[1].x).toBe(200);
   });
 });

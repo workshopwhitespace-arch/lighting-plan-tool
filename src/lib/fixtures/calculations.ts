@@ -15,6 +15,7 @@ import type { FixtureLibraryEntry } from "@/lib/fixtures/library";
 export interface VariantQuantityGroup {
   variantId: string;
   model: string;
+  series?: string;
   wattage: number;
   finish: string;
   cct: string;
@@ -65,21 +66,21 @@ export interface ProjectScheduleMetrics {
   combinedByFinishCct: FinishCctGroup[];
 }
 
-/** Determines if an instance is considered automated. */
+/**
+ * Determines if an instance is considered automated.
+ *
+ * Automation is an editor-level, per-instance decision now (the fixture
+ * library no longer carries an automation flag). Older instances that predate
+ * the `isAutomated` field default to `false`.
+ */
 export function isInstanceAutomated(
   fixture: FixtureInstance,
   libraryMap?: ReadonlyMap<string, FixtureLibraryEntry>,
 ): boolean {
-  if (typeof fixture.isAutomated === "boolean") {
-    return fixture.isAutomated;
-  }
-  if (libraryMap) {
-    const entry = libraryMap.get(fixture.typeId);
-    if (entry) {
-      return entry.automationEligible;
-    }
-  }
-  return false;
+  // The library map is retained for backward-compatible call sites; automation
+  // is now an instance-only decision and is never inherited from the library.
+  void libraryMap;
+  return fixture.isAutomated === true;
 }
 
 /** Formats a numeric wattage into a human-friendly string (e.g. "120 W" or "1.5 kW"). */
@@ -100,20 +101,23 @@ export function calculateVariantGroups(
   const map = new Map<string, VariantQuantityGroup>();
 
   for (const f of fixtures) {
-    const key = f.typeId || f.model;
     const entry = libraryMap?.get(f.typeId);
     const automated = isInstanceAutomated(f, libraryMap);
     const ratedWattage = Number.isFinite(f.wattage) && f.wattage > 0 ? f.wattage : 0;
+    // A model can offer several wattage variants. They share a `typeId` but
+    // must remain separate schedule rows so their connected loads never mix.
+    const key = `${f.typeId || f.model}__${ratedWattage}`;
 
     let group = map.get(key);
     if (!group) {
       group = {
         variantId: f.typeId,
         model: f.model || (entry?.model ?? "Unknown Model"),
+        series: entry?.series,
         wattage: ratedWattage,
-        finish: f.finish || (entry?.finish ?? "Standard"),
-        cct: f.cct || (entry?.cct ?? "3000K"),
-        color: f.color || (entry?.color ?? "#F59E0B"),
+        finish: f.finish || "Standard",
+        cct: f.cct || "3000K",
+        color: f.color || "#F59E0B",
         symbol: f.symbol || (entry?.symbol ?? "downlight"),
         imageUrl: entry?.imageUrl,
         quantity: 0,

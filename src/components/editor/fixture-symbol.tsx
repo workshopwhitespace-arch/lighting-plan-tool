@@ -1,3 +1,4 @@
+import * as React from "react";
 import type { FixtureInstance } from "@/lib/editor/types";
 
 /**
@@ -17,80 +18,211 @@ const SYMBOL_SIZE = 22;
 function SymbolShape({ fixture }: { fixture: FixtureInstance }) {
   const color = fixture.color;
   switch (fixture.symbol) {
-    case "spot":
+    case "trimless":
       return (
-        <g>
-          <circle r={9} fill="white" stroke={color} strokeWidth={2.5} />
-          <path
-            d="M -4 -4 L 4 4 M 4 -4 L -4 4"
-            stroke={color}
-            strokeWidth={2}
-            strokeLinecap="round"
-          />
-        </g>
-      );
-    case "batten":
-      return (
-        <g>
-          <rect
-            x={-14}
-            y={-5}
-            width={28}
-            height={10}
-            rx={3}
+        <g data-symbol="trimless">
+          {/* Flush outer plaster-in ring */}
+          <circle
+            r={9.5}
             fill="white"
             stroke={color}
-            strokeWidth={2.5}
+            strokeWidth={1.5}
+            strokeDasharray="2.5 2"
           />
-          <path d="M -8 0 L 8 0" stroke={color} strokeWidth={2} strokeLinecap="round" />
+          {/* Inner aperture */}
+          <circle r={5.5} fill="none" stroke={color} strokeWidth={2} />
+          {/* Center emitter */}
+          <circle r={2} fill={color} />
         </g>
       );
+    case "cob":
+    case "spot":
+      return (
+        <g data-symbol="cob">
+          {/* Outer spotlight housing */}
+          <circle r={9.5} fill="white" stroke={color} strokeWidth={2} />
+          {/* Concentric reflector ring */}
+          <circle
+            r={6.5}
+            fill="none"
+            stroke={color}
+            strokeWidth={1}
+            strokeDasharray="2 1.5"
+          />
+          {/* Solid central COB emitter */}
+          <circle r={3.8} fill={color} />
+        </g>
+      );
+    case "surface":
     case "emergency":
       return (
-        <g>
+        <g data-symbol="surface">
+          {/* Square surface housing */}
           <rect
-            x={-12}
-            y={-8}
-            width={24}
-            height={16}
+            x={-9}
+            y={-9}
+            width={18}
+            height={18}
             rx={2}
             fill="white"
             stroke={color}
-            strokeWidth={2.5}
-          />
-          <path
-            d="M -6 0 L 6 0 M 2 -4 L 6 0 L 2 4"
-            stroke={color}
             strokeWidth={2}
-            fill="none"
-            strokeLinecap="round"
-            strokeLinejoin="round"
           />
+          {/* Inscribed optical chamber */}
+          <circle r={5.5} fill="none" stroke={color} strokeWidth={1.5} />
+          <circle r={2.5} fill={color} />
         </g>
       );
-    case "flood":
+    case "magnetic_track":
       return (
-        <g>
-          <path
-            d="M -11 -7 L 11 -7 L 7 7 L -7 7 Z"
+        <g data-symbol="magnetic_track">
+          {/* Parallel continuous track rails */}
+          <line
+            x1={-15}
+            y1={-6}
+            x2={15}
+            y2={-6}
+            stroke={color}
+            strokeWidth={2}
+            strokeLinecap="round"
+          />
+          <line
+            x1={-15}
+            y1={6}
+            x2={15}
+            y2={6}
+            stroke={color}
+            strokeWidth={2}
+            strokeLinecap="round"
+          />
+          {/* End-stop tick marks */}
+          <line
+            x1={-15}
+            y1={-7.5}
+            x2={-15}
+            y2={7.5}
+            stroke={color}
+            strokeWidth={1.5}
+            strokeLinecap="round"
+          />
+          <line
+            x1={15}
+            y1={-7.5}
+            x2={15}
+            y2={7.5}
+            stroke={color}
+            strokeWidth={1.5}
+            strokeLinecap="round"
+          />
+          {/* Magnetic snap-in module */}
+          <rect
+            x={-8}
+            y={-3.5}
+            width={16}
+            height={7}
+            rx={1.5}
             fill="white"
             stroke={color}
-            strokeWidth={2.5}
-            strokeLinejoin="round"
+            strokeWidth={1.5}
           />
-          <path d="M -4 -7 L -4 7 M 4 -7 L 4 7" stroke={color} strokeWidth={1.5} />
+          <rect x={-5} y={-1.5} width={10} height={3} rx={0.5} fill={color} />
+        </g>
+      );
+    case "wall_washer":
+    case "flood":
+      return (
+        <g data-symbol="wall_washer">
+          {/* Asymmetric scoop housing */}
+          <path
+            d="M -9 2 A 9 9 0 0 1 9 2 Z"
+            fill="white"
+            stroke={color}
+            strokeWidth={2}
+          />
+          {/* Rear mounting baffle line */}
+          <line
+            x1={-11}
+            y1={2}
+            x2={11}
+            y2={2}
+            stroke={color}
+            strokeWidth={2.5}
+            strokeLinecap="round"
+          />
+          {/* Asymmetric wall-throw projection rays */}
+          <line
+            x1={-6}
+            y1={-1}
+            x2={-8}
+            y2={-6}
+            stroke={color}
+            strokeWidth={1.5}
+            strokeLinecap="round"
+          />
+          <line
+            x1={0}
+            y1={-2}
+            x2={0}
+            y2={-7.5}
+            stroke={color}
+            strokeWidth={1.8}
+            strokeLinecap="round"
+          />
+          <line
+            x1={6}
+            y1={-1}
+            x2={8}
+            y2={-6}
+            stroke={color}
+            strokeWidth={1.5}
+            strokeLinecap="round"
+          />
+          {/* Center optic dot */}
+          <circle cx={0} cy={2} r={2} fill={color} />
+        </g>
+      );
+    case "laser_blade":
+    case "batten":
+      return (
+        <g data-symbol="laser_blade">
+          {/* Linear housing */}
+          <rect
+            x={-16}
+            y={-5.5}
+            width={32}
+            height={11}
+            rx={2}
+            fill="white"
+            stroke={color}
+            strokeWidth={2}
+          />
+          {/* 5 micro-aperture optic cells */}
+          {[-11, -5.5, 0, 5.5, 11].map((cx) => (
+            <rect
+              key={cx}
+              x={cx - 1.6}
+              y={-1.6}
+              width={3.2}
+              height={3.2}
+              rx={0.6}
+              fill={color}
+            />
+          ))}
         </g>
       );
     case "downlight":
     default:
       return (
-        <g>
-          <circle r={10} fill="white" stroke={color} strokeWidth={2.5} />
-          <circle r={4} fill={color} />
+        <g data-symbol="downlight">
+          {/* Recessed outer downlight bezel */}
+          <circle r={9} fill="white" stroke={color} strokeWidth={2} />
+          {/* Center emitter */}
+          <circle r={3.2} fill={color} />
+          {/* 4 cardinal alignment ticks */}
           <path
-            d="M 0 -10 L 0 -14 M 0 10 L 0 14 M -10 0 L -14 0 M 10 0 L 14 0"
+            d="M 0 -9 L 0 -13 M 0 9 L 0 13 M -9 0 L -13 0 M 9 0 L 13 0"
             stroke={color}
-            strokeWidth={1.5}
+            strokeWidth={1.8}
             strokeLinecap="round"
           />
         </g>
@@ -98,7 +230,10 @@ function SymbolShape({ fixture }: { fixture: FixtureInstance }) {
   }
 }
 
-export function FixtureSymbol({ fixture, selected }: FixtureSymbolProps) {
+export const FixtureSymbol = React.memo(function FixtureSymbol({
+  fixture,
+  selected,
+}: FixtureSymbolProps) {
   return (
     <g
       transform={`translate(${fixture.x} ${fixture.y})`}
@@ -146,4 +281,4 @@ export function FixtureSymbol({ fixture, selected }: FixtureSymbolProps) {
       )}
     </g>
   );
-}
+});

@@ -86,7 +86,7 @@ describe("PowerPoint & PDF Export (Phase 4)", () => {
     const result = await exportToPowerPoint(multiFloorProject, libraryMap, options);
 
     expect(result.success).toBe(true);
-    expect(result.filename).toMatch(/Grand_Hotel.*_Presentation\.pptx/);
+    expect(result.filename).toMatch(/Metropolitan Resorts Ltd-LIGHTING DETAIL-.*\.pptx/);
     expect(result.blob).toBeInstanceOf(Blob);
     expect(result.blob!.size).toBeGreaterThan(1000);
     expect(progressUpdates.length).toBeGreaterThan(0);
@@ -105,7 +105,7 @@ describe("PowerPoint & PDF Export (Phase 4)", () => {
     const result = await exportToPdf(multiFloorProject, libraryMap, options);
 
     expect(result.success).toBe(true);
-    expect(result.filename).toMatch(/Grand_Hotel.*_Export\.pdf/);
+    expect(result.filename).toMatch(/Metropolitan Resorts Ltd-LIGHTING DETAIL-.*\.pdf/);
     expect(result.blob).toBeInstanceOf(Blob);
     expect(result.blob!.size).toBeGreaterThan(1000);
     expect(progressUpdates.length).toBeGreaterThan(0);

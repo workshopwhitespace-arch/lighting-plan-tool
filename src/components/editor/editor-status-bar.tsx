@@ -8,6 +8,7 @@ import { formatWattage } from "@/lib/editor/quantities";
 import {
   CheckCircle2Icon,
   Loader2Icon,
+  MagnetIcon,
   MaximizeIcon,
   MinusIcon,
   PlusIcon,
@@ -31,6 +32,8 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
     resetView,
     saveStatus,
     selection,
+    snapEnabled,
+    toggleSnap,
   } = editor;
 
   const percent = zoomPercent(viewport, containerSize.width);
@@ -57,6 +60,31 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
         </>
       )}
 
+      {/* Snap toggle control */}
+      <Separator orientation="vertical" className="h-4" />
+      <Button
+        type="button"
+        size="xs"
+        variant="ghost"
+        onClick={toggleSnap}
+        data-testid="snap-toggle-btn"
+        title={
+          snapEnabled
+            ? "Magnetic snapping: ON (Click to disable snapping)"
+            : "Magnetic snapping: OFF (Click to enable snapping)"
+        }
+        aria-label={snapEnabled ? "Disable magnetic snapping" : "Enable magnetic snapping"}
+        aria-pressed={snapEnabled}
+        className={
+          snapEnabled
+            ? "h-6 px-2 text-[10px] gap-1 font-medium bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 border border-amber-500/30"
+            : "h-6 px-2 text-[10px] gap-1 text-muted-foreground hover:text-foreground"
+        }
+      >
+        <MagnetIcon className="size-3" />
+        <span>Snap {snapEnabled ? "ON" : "OFF"}</span>
+      </Button>
+
       {/* Save state */}
       <div className="ml-auto flex items-center gap-1.5" aria-live="polite">
         {saveStatus === "saving" ? (
@@ -68,6 +96,11 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
           <>
             <SaveIcon className="size-3.5" />
             <span>Unsaved changes…</span>
+          </>
+        ) : saveStatus === "pending_sync" ? (
+          <>
+            <CheckCircle2Icon className="size-3.5 text-amber-500" />
+            <span>Saved locally (pending cloud sync)</span>
           </>
         ) : (
           <>

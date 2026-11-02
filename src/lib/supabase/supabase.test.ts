@@ -10,7 +10,13 @@ import {
   ALLOWED_DRAWING_MIMES,
 } from "./storage";
 import { inspectLocalData, migrateLocalDataToSupabase } from "./migration";
-import { getProjects, fetchProjectsFromCloud, syncProjectToCloud } from "@/lib/repositories/projects-repository";
+import {
+  getProjects,
+  fetchProjectsFromCloud,
+  syncProjectToCloud,
+  deleteProjectFromCloud,
+  deleteFloorFromCloud,
+} from "@/lib/repositories/projects-repository";
 import { fetchCustomFixturesFromCloud, syncFixtureToCloud } from "@/lib/repositories/fixtures-repository";
 import type { Project } from "@/lib/projects";
 import { calculateProjectMetrics } from "@/lib/fixtures/calculations";
@@ -213,21 +219,32 @@ describe("Repositories Dual-Mode Fallback", () => {
     clearCloudEnv();
     const dummyFixture = {
       id: "fix-1",
-      family: "Downlights",
+      series: "01 THEO SERIES" as const,
+      family: "01 THEO SERIES",
       model: "Custom DL",
       description: "Custom",
-      wattage: 10,
-      finish: "White",
-      cct: "3000K",
-      color: "#F59E0B",
+      wattages: [10, 15],
       symbol: "downlight" as const,
-      automationEligible: true,
       isArchived: false,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
     const result = await syncFixtureToCloud(dummyFixture);
     expect(result).toBe(false);
+  });
+
+  it("deleteProjectFromCloud returns false when unconfigured", async () => {
+    clearCloudEnv();
+    const result = await deleteProjectFromCloud("proj-1");
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/Cloud is not configured/);
+  });
+
+  it("deleteFloorFromCloud returns false when unconfigured", async () => {
+    clearCloudEnv();
+    const result = await deleteFloorFromCloud("floor-1");
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/Cloud is not configured/);
   });
 });
 

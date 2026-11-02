@@ -6,6 +6,7 @@ import {
   type FloorBackground,
 } from "@/lib/projects";
 import type { FixtureInstance } from "@/lib/editor/types";
+import { findPaletteColorByHex, DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
 import type { Database } from "@/lib/supabase/types";
 
@@ -66,7 +67,11 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
   if (floorIds.length > 0) {
     const [drawingsRes, fixturesRes] = await Promise.all([
       supabase.from("drawings").select("*").in("floor_id", floorIds),
-      supabase.from("fixture_instances").select("*").in("floor_id", floorIds),
+      supabase
+        .from("fixture_instances")
+        .select("*")
+        .in("floor_id", floorIds)
+        .order("created_at", { ascending: true }),
     ]);
     dbDrawings = drawingsRes.data || [];
     dbFixtures = fixturesRes.data || [];
@@ -94,6 +99,8 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
   const fixturesByFloor = new Map<string, FixtureInstance[]>();
   for (const f of dbFixtures) {
     const list = fixturesByFloor.get(f.floor_id) || [];
+    const color = f.color || DEFAULT_PALETTE_COLOR.hex;
+    const match = findPaletteColorByHex(color);
     list.push({
       id: f.id,
       typeId: f.type_id,
@@ -101,11 +108,14 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
       wattage: Number(f.wattage),
       finish: f.finish,
       cct: f.cct,
-      color: f.color,
+      color,
       symbol: f.symbol,
       x: Number(f.x),
       y: Number(f.y),
       isAutomated: f.is_automated,
+      colorMode: "auto",
+      paletteIndex: match ? match.index : undefined,
+      creationIndex: list.length + 1,
     });
     fixturesByFloor.set(f.floor_id, list);
   }
@@ -134,6 +144,7 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
     client: p.client || "",
     notes: p.notes || "",
     createdAt: p.created_at,
+    updatedAt: p.updated_at || p.created_at,
     floors: floorsByProject.get(p.id) || [],
   }));
 
@@ -162,6 +173,8 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
   }
 
   try {
+    const updatedAt = project.updatedAt || new Date().toISOString();
+
     // 1. Upsert project
     const { error: projErr } = await supabase.from("projects").upsert(
       {
@@ -171,15 +184,36 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
         client: project.client || "",
         notes: project.notes || "",
         created_at: project.createdAt,
-        updated_at: new Date().toISOString(),
+        updated_at: updatedAt,
       },
       { onConflict: "id" },
     );
 
     if (projErr) throw projErr;
 
-    // 2. Upsert floors and fixture instances
+    // 2. Sync floors
     const floors = project.floors ?? [];
+    const currentFloorIds = new Set(floors.map((f) => f.id));
+
+    // Delete any floors from Supabase that are no longer in project.floors
+    const { data: dbExistingFloors } = await supabase
+      .from("floors")
+      .select("id")
+      .eq("project_id", project.id);
+
+    if (dbExistingFloors && dbExistingFloors.length > 0) {
+      const removedFloorIds = dbExistingFloors
+        .map((f) => f.id)
+        .filter((id) => !currentFloorIds.has(id));
+
+      if (removedFloorIds.length > 0) {
+        await supabase.from("fixture_instances").delete().in("floor_id", removedFloorIds);
+        await supabase.from("drawings").delete().in("floor_id", removedFloorIds);
+        await supabase.from("floors").delete().in("id", removedFloorIds);
+      }
+    }
+
+    // 3. Upsert current floors and their fixtures/drawings
     for (let i = 0; i < floors.length; i++) {
       const floor = floors[i];
       const { error: floorErr } = await supabase.from("floors").upsert(
@@ -188,7 +222,7 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
           project_id: project.id,
           name: floor.name,
           sort_order: i,
-          updated_at: new Date().toISOString(),
+          updated_at: updatedAt,
         },
         { onConflict: "id" },
       );
@@ -211,16 +245,56 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
             page: floor.background.page ?? null,
             storage_path: floor.background.storagePath,
             imported_at: floor.background.importedAt,
-            updated_at: new Date().toISOString(),
+            updated_at: updatedAt,
           },
           { onConflict: "floor_id" },
         );
+      } else {
+        // If drawing removed, delete drawing record from Supabase
+        await supabase.from("drawings").delete().eq("floor_id", floor.id);
       }
 
-      // Upsert fixture instances
+      // Sync fixture instances
       const fixtures = floor.fixtures ?? [];
-      for (const fix of fixtures) {
-        await supabase.from("fixture_instances").upsert(
+      const currentFixtureIds = new Set(fixtures.map((f) => f.id));
+      const tombstonedIds = new Set(floor.deletedFixtureIds ?? []);
+
+      // Fetch existing fixtures in Supabase for this floor to detect deletions
+      const { data: dbExistingFixtures, error: fetchFixErr } = await supabase
+        .from("fixture_instances")
+        .select("id")
+        .eq("floor_id", floor.id);
+
+      if (fetchFixErr) {
+        throw new Error(`Failed to query existing cloud fixtures for deletion: ${fetchFixErr.message}`);
+      }
+
+      const toDeleteIds = new Set<string>();
+      if (dbExistingFixtures && dbExistingFixtures.length > 0) {
+        for (const f of dbExistingFixtures) {
+          if (!currentFixtureIds.has(f.id) || tombstonedIds.has(f.id)) {
+            toDeleteIds.add(f.id);
+          }
+        }
+      }
+      for (const id of tombstonedIds) {
+        toDeleteIds.add(id);
+      }
+
+      if (toDeleteIds.size > 0) {
+        const { error: delErr } = await supabase
+          .from("fixture_instances")
+          .delete()
+          .in("id", Array.from(toDeleteIds));
+        if (delErr) {
+          throw new Error(`Failed to delete removed fixture instances in cloud: ${delErr.message}`);
+        }
+      }
+
+      // Upsert current fixtures (strictly filtering out any tombstoned IDs)
+      const validFixtures = fixtures.filter((f) => !tombstonedIds.has(f.id));
+      for (const fix of validFixtures) {
+        const { error: upsertErr } = await supabase.from("fixture_instances").upsert(
           {
             id: fix.id,
             floor_id: floor.id,
@@ -229,15 +303,18 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
             wattage: fix.wattage || 0,
             finish: fix.finish || "",
             cct: fix.cct || "",
-            color: fix.color || "#F59E0B",
+            color: fix.color || DEFAULT_PALETTE_COLOR.hex,
             symbol: fix.symbol,
             x: fix.x || 0,
             y: fix.y || 0,
             is_automated: Boolean(fix.isAutomated),
-            updated_at: new Date().toISOString(),
+            updated_at: updatedAt,
           },
           { onConflict: "id" },
         );
+        if (upsertErr) {
+          throw new Error(`Failed to upsert fixture instance in cloud: ${upsertErr.message}`);
+        }
       }
     }
 
@@ -260,7 +337,26 @@ export async function getProjects(): Promise<{
     try {
       const cloudProjects = await fetchProjectsFromCloud();
       if (cloudProjects !== null) {
-        // Cache to local storage
+        const local = loadLocalProjects();
+        const tombstoneMap = new Map<string, Set<string>>();
+        for (const lp of local) {
+          for (const lf of lp.floors ?? []) {
+            if (lf.deletedFixtureIds && lf.deletedFixtureIds.length > 0) {
+              tombstoneMap.set(lf.id, new Set(lf.deletedFixtureIds));
+            }
+          }
+        }
+        for (const cp of cloudProjects) {
+          for (const cf of cp.floors ?? []) {
+            const tombstones = tombstoneMap.get(cf.id);
+            if (tombstones && tombstones.size > 0) {
+              cf.fixtures = (cf.fixtures ?? []).filter((f) => !tombstones.has(f.id));
+              cf.deletedFixtureIds = Array.from(
+                new Set([...(cf.deletedFixtureIds ?? []), ...tombstones]),
+              );
+            }
+          }
+        }
         saveLocalProjects(cloudProjects);
         return { projects: cloudProjects, source: "cloud" };
       }
@@ -270,4 +366,102 @@ export async function getProjects(): Promise<{
   }
 
   return { projects: loadLocalProjects(), source: "local" };
+}
+
+export interface CloudDeleteResult {
+  success: boolean;
+  error?: string;
+}
+
+/**
+ * Permanently removes a project from Supabase.
+ * Database foreign key cascade ensures all nested floors, drawings, and
+ * fixture instances are also removed.
+ */
+export async function deleteProjectFromCloud(
+  projectId: string,
+): Promise<CloudDeleteResult> {
+  if (!isCloudConfigured()) {
+    return { success: false, error: "Cloud is not configured." };
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    return { success: false, error: "Supabase client is not available." };
+  }
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !user) {
+    return {
+      success: false,
+      error: authError?.message || "You must be signed in to delete cloud projects.",
+    };
+  }
+
+  try {
+    const { error } = await supabase
+      .from("projects")
+      .delete()
+      .eq("id", projectId);
+
+    if (error) {
+      console.warn("Failed to delete project from cloud:", error);
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Unexpected cloud error";
+    console.warn("Unexpected error deleting project from cloud:", err);
+    return { success: false, error: msg };
+  }
+}
+
+/**
+ * Permanently removes a floor from Supabase.
+ * Cascades to nested drawings and fixture instances for that floor.
+ */
+export async function deleteFloorFromCloud(
+  floorId: string,
+): Promise<CloudDeleteResult> {
+  if (!isCloudConfigured()) {
+    return { success: false, error: "Cloud is not configured." };
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    return { success: false, error: "Supabase client is not available." };
+  }
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !user) {
+    return {
+      success: false,
+      error: authError?.message || "You must be signed in to delete cloud floors.",
+    };
+  }
+
+  try {
+    const { error } = await supabase
+      .from("floors")
+      .delete()
+      .eq("id", floorId);
+
+    if (error) {
+      console.warn("Failed to delete floor from cloud:", error);
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Unexpected cloud error";
+    console.warn("Unexpected error deleting floor from cloud:", err);
+    return { success: false, error: msg };
+  }
 }

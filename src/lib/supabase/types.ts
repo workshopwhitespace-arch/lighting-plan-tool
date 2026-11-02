@@ -6,7 +6,18 @@ export type Json =
   | { [key: string]: Json | undefined }
   | Json[];
 
-export type SymbolType = "downlight" | "spot" | "batten" | "emergency" | "flood";
+export type SymbolType =
+  | "trimless"
+  | "cob"
+  | "downlight"
+  | "surface"
+  | "magnetic_track"
+  | "wall_washer"
+  | "laser_blade"
+  | "spot"
+  | "batten"
+  | "emergency"
+  | "flood";
 export type DrawingKind = "image" | "pdf";
 export type ExportFormat = "pptx" | "pdf";
 

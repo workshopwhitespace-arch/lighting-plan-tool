@@ -7,9 +7,23 @@
  * coordinates never depend on screen pixels.
  */
 
+import type { AreaShape } from "@/lib/editor/area-types";
+export * from "@/lib/editor/area-types";
+
 export type FixtureId = string;
 
-export type SymbolType = "downlight" | "spot" | "batten" | "emergency" | "flood";
+export type SymbolType =
+  | "trimless"
+  | "cob"
+  | "downlight"
+  | "surface"
+  | "magnetic_track"
+  | "wall_washer"
+  | "laser_blade"
+  | "spot"
+  | "batten"
+  | "emergency"
+  | "flood";
 
 export interface FixtureInstance {
   id: FixtureId;
@@ -31,13 +45,37 @@ export interface FixtureInstance {
   y: number;
   /** Whether this instance is automated (defaults to variant's automation eligibility). */
   isAutomated?: boolean;
+  /** Color assignment mode: automatic or manual override (Phase 8E) */
+  colorMode?: "auto" | "manual";
+  /** 1-based index (1-20) in the fixed 20-color palette */
+  paletteIndex?: number;
+  /** Persistent 1-based creation sequence index */
+  creationIndex?: number;
+  /** Whether Body Finish is included in export (defaults to true) */
+  includeFinish?: boolean;
+  /** Whether CCT is included in export (defaults to true) */
+  includeCct?: boolean;
 }
 
-/** The editable document of a floor: the fixture layout. */
+/** Mapping of model identifiers to assigned drawing colors and palette indices. */
+export type ModelColorMap = Record<string, { hex: string; paletteIndex: number }>;
+
+/** The editable document of a floor: fixture layout and area marking overlays. */
 export interface EditorDoc {
   fixtures: FixtureInstance[];
+  areas?: AreaShape[];
+  /** Model-based color assignments */
+  modelColors?: ModelColorMap;
+  /** Tombstones for reliably preventing deleted fixtures from reappearing */
+  deletedFixtureIds?: string[];
 }
 
-export type EditorTool = "select" | "place" | "pan";
+export type EditorTool =
+  | "select"
+  | "place"
+  | "pan"
+  | "crop"
+  | "area-rect"
+  | "area-polygon";
 
-export const EMPTY_DOC: EditorDoc = { fixtures: [] };
+export const EMPTY_DOC: EditorDoc = { fixtures: [], areas: [] };

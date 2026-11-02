@@ -1,0 +1,115 @@
+import { describe, expect, it, vi, beforeEach } from "vitest";
+import * as React from "react";
+import { renderToString } from "react-dom/server";
+import { ExportCenterDialog } from "./export-center-dialog";
+import type { Project, Floor } from "@/lib/projects";
+
+// Mock Supabase Auth
+vi.mock("@/lib/supabase/auth-context", () => ({
+  useAuth: () => ({
+    user: null,
+    isCloudConfigured: false,
+  }),
+}));
+
+// Mock projects hook
+vi.mock("@/hooks/use-projects", () => ({
+  updateProject: vi.fn(),
+}));
+
+// Mock fixture library
+vi.mock("@/hooks/use-fixture-library", () => ({
+  useFixtureLibrary: () => ({
+    fixtures: [
+      {
+        id: "fx-dl7",
+        model: "DL-7W",
+        wattages: [7],
+        defaultWattage: 7,
+        symbol: "downlight",
+        defaultFinish: "White",
+        defaultCct: "3000K",
+      },
+    ],
+  }),
+}));
+
+// Mock Dialog components so DialogContent renders inline during SSR/renderToString
+vi.mock("@/components/ui/dialog", () => ({
+  Dialog: ({ children }: { children: React.ReactNode }) => <div data-slot="dialog">{children}</div>,
+  DialogTrigger: ({ children }: { children: React.ReactNode }) => <div data-slot="dialog-trigger">{children}</div>,
+  DialogContent: ({ children, className }: { children: React.ReactNode; className?: string }) => (
+    <div data-slot="dialog-content" className={className}>
+      {children}
+    </div>
+  ),
+  DialogHeader: ({ children }: { children: React.ReactNode }) => <div data-slot="dialog-header">{children}</div>,
+  DialogFooter: ({ children }: { children: React.ReactNode }) => <div data-slot="dialog-footer">{children}</div>,
+  DialogTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
+  DialogDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
+}));
+
+describe("ExportCenterDialog", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const floor1: Floor = {
+    id: "fl-1",
+    name: "First Floor",
+    fixtures: [],
+  };
+
+  const floor2: Floor = {
+    id: "fl-2",
+    name: "Second Floor",
+    fixtures: [],
+  };
+
+  const testProject: Project = {
+    id: "proj-123",
+    name: "Commercial Complex",
+    client: "Summit Corp",
+    notes: "",
+    createdAt: new Date().toISOString(),
+    floors: [floor1, floor2],
+  };
+
+  it("renders with Floor Selection and Sheet Inclusion removed, and Schedule Column Options present", () => {
+    const html = renderToString(
+      <ExportCenterDialog project={testProject} defaultOpen={true} />,
+    );
+
+    // Verify Output Format order (PDF first on left, PPTX second on right)
+    expect(html).toContain("Output Format");
+    const outputFormatSection = html.slice(html.indexOf("Output Format"));
+    const pdfIndex = outputFormatSection.indexOf("PDF Document (.pdf)");
+    const pptxIndex = outputFormatSection.indexOf("PowerPoint (.pptx)");
+    expect(pdfIndex).toBeGreaterThan(-1);
+    expect(pptxIndex).toBeGreaterThan(-1);
+    expect(pdfIndex).toBeLessThan(pptxIndex);
+
+    // Verify PDF is default selected format
+    expect(html).toMatch(/Export.*PDF/);
+
+    // Verify Floor Selection section is completely removed
+    expect(html).not.toContain("Select Floors to Include");
+    expect(html).not.toContain("Select All Floors");
+    expect(html).not.toContain("Deselect All");
+
+    // Verify Sheet & Slide Inclusion section is completely removed
+    expect(html).not.toContain("Sheet & Slide Inclusion");
+    expect(html).not.toContain("Project Cover Sheet");
+    expect(html).not.toContain("Lighting Plan Drawings");
+    expect(html).not.toContain("Luminaire Schedules of Record");
+
+    // Verify Schedule Column Options are present
+    expect(html).toContain("Schedule Column Options");
+    expect(html).toContain("Include Body Finish");
+    expect(html).toContain("Include CCT");
+
+    // Verify Title Block metadata fields are preserved
+    expect(html).toContain("Summit Corp");
+    expect(html).toContain("Title Block &amp; Presentation Metadata");
+  });
+});

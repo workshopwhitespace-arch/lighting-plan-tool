@@ -33,7 +33,7 @@ const em3 = DEFAULT_LIBRARY_FIXTURES.find((f) => f.id === "dev-emergency-em3")!;
 describe("Automatic Fixture Calculations (Phase 3)", () => {
   it("calculates variant groups with correct quantity, automation subset, and total wattage", () => {
     const fixtures: FixtureInstance[] = [
-      createFixtureFromCatalog(dl7, { x: 10, y: 10 }, "1"),
+      { ...createFixtureFromCatalog(dl7, { x: 10, y: 10 }, "1"), isAutomated: true },
       createFixtureFromCatalog(dl7, { x: 20, y: 10 }, "2"),
       createFixtureFromCatalog(sp12, { x: 30, y: 10 }, "3"),
     ];
@@ -43,14 +43,14 @@ describe("Automatic Fixture Calculations (Phase 3)", () => {
 
     const dlGroup = groups.find((g) => g.variantId === dl7.id)!;
     expect(dlGroup.quantity).toBe(2);
-    // dl7 is automationEligible: true, so both instances default to automated
-    expect(dlGroup.automationQuantity).toBe(2);
+    // Automation is now an instance-level toggle; only instance "1" opted in.
+    expect(dlGroup.automationQuantity).toBe(1);
     // Formula: quantity * rated wattage = 2 * 7 = 14 W
     expect(dlGroup.totalWattage).toBe(14);
 
     const spGroup = groups.find((g) => g.variantId === sp12.id)!;
     expect(spGroup.quantity).toBe(1);
-    expect(spGroup.automationQuantity).toBe(1);
+    expect(spGroup.automationQuantity).toBe(0);
     expect(spGroup.totalWattage).toBe(12);
   });
 
@@ -90,11 +90,54 @@ describe("Automatic Fixture Calculations (Phase 3)", () => {
     expect(dl.totalWattage).toBe(14);
   });
 
+  it("keeps different wattage variants of one model as separate schedule rows", () => {
+    const multiVariant: FixtureLibraryEntry = {
+      ...dl7,
+      id: "multi-variant",
+      model: "DL-Multi",
+      wattages: [7, 12],
+    };
+    const multiMap = new Map(libraryMap);
+    multiMap.set(multiVariant.id, multiVariant);
+
+    const fixtures: FixtureInstance[] = [
+      createFixtureFromCatalog(multiVariant, { x: 0, y: 0 }, "a", undefined, {
+        wattage: 7,
+      }),
+      createFixtureFromCatalog(multiVariant, { x: 1, y: 0 }, "b", undefined, {
+        wattage: 12,
+      }),
+      createFixtureFromCatalog(multiVariant, { x: 2, y: 0 }, "c", undefined, {
+        wattage: 12,
+      }),
+    ];
+
+    const groups = calculateVariantGroups(fixtures, multiMap);
+    expect(groups).toHaveLength(2);
+
+    const seven = groups.find((group) => group.wattage === 7)!;
+    expect(seven.quantity).toBe(1);
+    expect(seven.totalWattage).toBe(7);
+
+    const twelve = groups.find((group) => group.wattage === 12)!;
+    expect(twelve.quantity).toBe(2);
+    expect(twelve.totalWattage).toBe(24);
+  });
+
   it("calculates groups by Body Finish and CCT", () => {
     const fixtures: FixtureInstance[] = [
-      createFixtureFromCatalog(dl7, { x: 0, y: 0 }, "1"), // White, 3000K
-      createFixtureFromCatalog(sp12, { x: 1, y: 0 }, "2"), // Black, 3000K
-      createFixtureFromCatalog(ln18, { x: 2, y: 0 }, "3"), // White, 4000K
+      createFixtureFromCatalog(dl7, { x: 0, y: 0 }, "1", undefined, {
+        finish: "White",
+        cct: "3000K",
+      }),
+      createFixtureFromCatalog(sp12, { x: 1, y: 0 }, "2", undefined, {
+        finish: "Black",
+        cct: "3000K",
+      }),
+      createFixtureFromCatalog(ln18, { x: 2, y: 0 }, "3", undefined, {
+        finish: "White",
+        cct: "4000K",
+      }),
     ];
 
     const finishGroups = calculateFinishCctGroups(fixtures, libraryMap);
@@ -152,12 +195,12 @@ describe("Automatic Fixture Calculations (Phase 3)", () => {
     doc = updateFixture(doc, newId, {
       typeId: ln18.id,
       model: ln18.model,
-      wattage: ln18.wattage,
-      finish: ln18.finish,
-      cct: ln18.cct,
-      color: ln18.color,
+      wattage: ln18.wattages[0],
+      finish: "White",
+      cct: "4000K",
+      color: "#0EA5E9",
       symbol: ln18.symbol,
-      isAutomated: ln18.automationEligible,
+      isAutomated: false,
     });
     metrics = calculateVariantGroups(doc.fixtures, libraryMap);
     expect(metrics).toHaveLength(3);
@@ -177,9 +220,9 @@ describe("Automatic Fixture Calculations (Phase 3)", () => {
       id: "fl-1",
       name: "Ground Floor",
       fixtures: [
-        createFixtureFromCatalog(dl7, { x: 10, y: 10 }, "1"),
-        createFixtureFromCatalog(dl7, { x: 20, y: 10 }, "2"),
-        createFixtureFromCatalog(sp12, { x: 30, y: 10 }, "3"),
+        { ...createFixtureFromCatalog(dl7, { x: 10, y: 10 }, "1"), isAutomated: true },
+        { ...createFixtureFromCatalog(dl7, { x: 20, y: 10 }, "2"), isAutomated: true },
+        { ...createFixtureFromCatalog(sp12, { x: 30, y: 10 }, "3"), isAutomated: true },
       ],
     };
 
@@ -187,7 +230,7 @@ describe("Automatic Fixture Calculations (Phase 3)", () => {
       id: "fl-2",
       name: "First Floor",
       fixtures: [
-        createFixtureFromCatalog(ln18, { x: 10, y: 10 }, "4"),
+        { ...createFixtureFromCatalog(ln18, { x: 10, y: 10 }, "4"), isAutomated: true },
         createFixtureFromCatalog(em3, { x: 20, y: 10 }, "5"), // Non-automated
       ],
     };

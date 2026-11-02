@@ -2,16 +2,31 @@
 
 import * as React from "react";
 import { FixtureSymbol } from "@/components/editor/fixture-symbol";
+import { FixtureImage } from "@/components/fixtures/fixture-image";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import type { UseEditorResult } from "@/hooks/use-editor";
 import type { FixtureInstance } from "@/lib/editor/types";
 import {
-  FIXTURE_CATALOG,
+  resolveCatalogWattage,
   type FixtureCatalogEntry,
 } from "@/lib/fixtures/catalog";
+import { formatWattages, FIXTURE_SERIES } from "@/lib/fixtures/library";
 import { useFixtureLibrary } from "@/hooks/use-fixture-library";
+import {
+  resolveFixtureImageUrl,
+  useFixtureImages,
+} from "@/hooks/use-fixture-images";
+import { inspectPdf } from "@/lib/editor/pdf-import";
+import { PdfPageSelectDialog } from "@/components/editor/pdf-page-dialog";
 import Link from "next/link";
 import {
   FileImageIcon,
@@ -23,19 +38,25 @@ import {
   XIcon,
   SearchIcon,
   ExternalLinkIcon,
-  CpuIcon,
+  PanelLeftCloseIcon,
 } from "lucide-react";
 
 /** Small plan-unit preview of a catalog symbol for the palette list. */
-function SymbolPreview({ entry }: { entry: FixtureCatalogEntry }) {
+function SymbolPreview({
+  entry,
+  wattage,
+}: {
+  entry: FixtureCatalogEntry;
+  wattage: number;
+}) {
   const fixture: FixtureInstance = {
     id: `preview-${entry.id}`,
     typeId: entry.id,
     model: entry.model,
-    wattage: entry.wattage,
-    finish: entry.finish,
-    cct: entry.cct,
-    color: entry.color,
+    wattage,
+    finish: "White",
+    cct: "3000K",
+    color: "#475569",
     symbol: entry.symbol,
     x: 0,
     y: 0,
@@ -43,7 +64,7 @@ function SymbolPreview({ entry }: { entry: FixtureCatalogEntry }) {
   return (
     <svg
       viewBox="-18 -18 36 36"
-      className="size-8 shrink-0 rounded-md border bg-white"
+      className="size-9 shrink-0 rounded-md border bg-white p-0.5"
       aria-hidden="true"
     >
       <FixtureSymbol fixture={fixture} selected={false} />
@@ -65,34 +86,59 @@ export interface FixturePaletteProps {
   editor: UseEditorResult;
   backgroundOpacity: number;
   onBackgroundOpacityChange: (value: number) => void;
+  onCloseSidebar?: () => void;
 }
 
 export function FixturePalette({
   editor,
   backgroundOpacity,
   onBackgroundOpacityChange,
+  onCloseSidebar,
 }: FixturePaletteProps) {
   const {
     tool,
     activeTypeId,
     setTool,
     setActiveTypeId,
+    setActiveWattage,
     backgroundMeta,
     backgroundRestorable,
     importError,
     importImage,
-    importPdf,
     clearBackground,
   } = editor;
 
   const imageInputRef = React.useRef<HTMLInputElement | null>(null);
   const pdfInputRef = React.useRef<HTMLInputElement | null>(null);
   const [importing, setImporting] = React.useState(false);
+  const [pendingPdf, setPendingPdf] = React.useState<{
+    file: File;
+    numPages: number;
+    arrayBuffer: ArrayBuffer;
+  } | null>(null);
+  const [pdfInspectError, setPdfInspectError] = React.useState<string | null>(null);
   const [search, setSearch] = React.useState("");
+  const [seriesFilter, setSeriesFilter] = React.useState<string>("all");
   const { activeFixtures } = useFixtureLibrary();
+  const { images } = useFixtureImages();
+
+  // Per-model wattage selection. The first variant is the default until the
+  // user explicitly chooses another one.
+  const [selectedWattages, setSelectedWattages] = React.useState<
+    Record<string, number>
+  >({});
+
+  const wattageFor = React.useCallback(
+    (entry: FixtureCatalogEntry) =>
+      selectedWattages[entry.id] ?? resolveCatalogWattage(entry, null),
+    [selectedWattages],
+  );
 
   const displayedFixtures = React.useMemo(() => {
-    const list = activeFixtures.length > 0 ? activeFixtures : FIXTURE_CATALOG;
+    let list = activeFixtures;
+    if (seriesFilter !== "all") {
+      list = list.filter((e) => e.series === seriesFilter);
+    }
     if (!search.trim()) {
       return list;
     }
@@ -100,12 +146,30 @@ export function FixturePalette({
     return list.filter(
       (e) =>
         e.model.toLowerCase().includes(q) ||
+        e.series.toLowerCase().includes(q) ||
         (e.family && e.family.toLowerCase().includes(q)) ||
-        e.finish.toLowerCase().includes(q) ||
-        e.cct.toLowerCase().includes(q) ||
-        e.symbol.toLowerCase().includes(q),
+        e.symbol.toLowerCase().includes(q) ||
+        formatWattages(e.wattages).toLowerCase().includes(q),
     );
-  }, [activeFixtures, search]);
+  }, [activeFixtures, seriesFilter, search]);
+
+  const chooseEntry = (entry: FixtureCatalogEntry) => {
+    const wattage = wattageFor(entry);
+    setActiveTypeId(entry.id);
+    setActiveWattage(wattage);
+    setTool("place");
+  };
+
+  const changeWattage = (entry: FixtureCatalogEntry, value: string) => {
+    const wattage = Number(value);
+    if (!Number.isFinite(wattage)) {
+      return;
+    }
+    setSelectedWattages((current) => ({ ...current, [entry.id]: wattage }));
+    if (activeTypeId === entry.id) {
+      setActiveWattage(wattage);
+    }
+  };
 
   const handleImageFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -119,9 +183,15 @@ export function FixturePalette({
     const file = event.target.files?.[0];
     event.target.value = "";
     if (file) {
+      setPdfInspectError(null);
       setImporting(true);
       try {
-        await importPdf(file);
+        const { numPages, arrayBuffer } = await inspectPdf(file);
+        setPendingPdf({ file, numPages, arrayBuffer });
+      } catch (err) {
+        setPdfInspectError(
+          err instanceof Error ? err.message : "Failed to read the PDF file.",
+        );
       } finally {
         setImporting(false);
       }
@@ -132,9 +202,24 @@ export function FixturePalette({
     <div className="flex h-full min-h-0 flex-col gap-5 overflow-y-auto p-4">
       {/* ── Tools ─────────────────────────────────────────────────────── */}
       <section>
-        <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          Tools
-        </h3>
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Tools
+          </h3>
+          {onCloseSidebar && (
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              onClick={onCloseSidebar}
+              title="Hide sidebar"
+              aria-label="Hide sidebar"
+              className="text-muted-foreground hover:text-foreground"
+            >
+              <PanelLeftCloseIcon className="size-3.5" />
+            </Button>
+          )}
+        </div>
         <div className="mt-2 grid grid-cols-2 gap-2">
           <Button
             type="button"
@@ -179,18 +264,39 @@ export function FixturePalette({
           </Link>
         </div>
         <p className="mt-1 text-[11px] text-muted-foreground">
-          Click a luminaire, then click the plan canvas to place it.
+          Select a fixture, choose wattage if available, then click canvas to place.
         </p>
 
-        <div className="relative mt-2">
-          <SearchIcon className="absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search library..."
-            className="h-7 w-full rounded-md border bg-background pl-8 pr-2 text-xs outline-none focus:border-primary"
-          />
+        <div className="mt-2 space-y-1.5">
+          <Select value={seriesFilter} onValueChange={setSeriesFilter}>
+            <SelectTrigger
+              className="h-7 text-xs font-medium"
+              aria-label="Filter by series"
+            >
+              <SelectValue placeholder="All Series" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all" className="text-xs font-medium">
+                All Series
+              </SelectItem>
+              {FIXTURE_SERIES.map((series) => (
+                <SelectItem key={series} value={series} className="text-xs">
+                  {series}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <div className="relative">
+            <SearchIcon className="absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search model, series, wattage..."
+              className="h-7 w-full rounded-md border bg-background pl-8 pr-2 text-xs outline-none focus:border-primary"
+            />
+          </div>
         </div>
 
         {displayedFixtures.length === 0 ? (
@@ -198,47 +304,89 @@ export function FixturePalette({
             No fixtures match &ldquo;{search}&rdquo;.
           </div>
         ) : (
-          <ul className="mt-2 max-h-80 space-y-1.5 overflow-y-auto pr-0.5">
+          <ul className="mt-2 max-h-96 space-y-1.5 overflow-y-auto pr-0.5">
             {displayedFixtures.map((entry) => {
               const active = tool === "place" && activeTypeId === entry.id;
+              const wattage = wattageFor(entry);
+              const imageSrc = resolveFixtureImageUrl(entry, images);
               return (
-                <li key={entry.id}>
-                  <button
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => {
-                      setActiveTypeId(entry.id);
-                      setTool("place");
-                    }}
+                <li
+                  key={entry.id}
+                  draggable
+                  onDragStart={(event) => {
+                    event.dataTransfer.setData(
+                      "application/json",
+                      JSON.stringify({ type: "fixture-drag", entryId: entry.id, wattage }),
+                    );
+                    event.dataTransfer.setData("text/plain", entry.id);
+                    event.dataTransfer.effectAllowed = "copy";
+                    setActiveTypeId(entry.id);
+                    setActiveWattage(wattage);
+                  }}
+                  className="cursor-grab active:cursor-grabbing"
+                >
+                  <div
                     className={[
-                      "flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors outline-none",
-                      "focus-visible:ring-3 focus-visible:ring-ring/50",
+                      "flex flex-col rounded-lg border transition-colors",
                       active
-                        ? "border-primary bg-primary/10 shadow-sm"
-                        : "border-border bg-card hover:bg-muted",
+                        ? "border-primary bg-primary/10 shadow-xs"
+                        : "border-border bg-card hover:bg-muted/70",
                     ].join(" ")}
                   >
-                    <SymbolPreview entry={entry} />
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center justify-between gap-1">
-                        <span className="truncate text-xs font-semibold text-foreground">
-                          {entry.model}
-                        </span>
-                        <span className="shrink-0 text-[10px] font-medium text-muted-foreground">
-                          {entry.wattage}W
-                        </span>
-                      </span>
-                      <span className="block truncate text-[11px] text-muted-foreground">
-                        {entry.family ? `${entry.family} · ` : ""}
-                        {entry.finish} · {entry.cct}
-                      </span>
-                      {entry.automationEligible && (
-                        <span className="mt-0.5 inline-flex items-center gap-1 text-[9px] font-medium text-amber-600">
-                          <CpuIcon className="size-2.5" /> Automation ready
-                        </span>
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => chooseEntry(entry)}
+                      className="flex min-w-0 w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {imageSrc ? (
+                        <FixtureImage
+                          src={imageSrc}
+                          alt={entry.model}
+                          className="size-8 shrink-0 rounded-md border bg-white p-0.5 object-contain"
+                        />
+                      ) : (
+                        <SymbolPreview entry={entry} wattage={wattage} />
                       )}
-                    </span>
-                  </button>
+                      <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground">
+                        {entry.model}
+                      </span>
+                    </button>
+
+                    {/* Active wattage selector for multi-wattage fixtures */}
+                    {active && entry.wattages.length > 1 && (
+                      <div
+                        className="flex flex-wrap items-center gap-1 border-t border-primary/20 px-2 py-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                        onMouseDown={(e) => e.stopPropagation()}
+                      >
+                        <span className="text-[10px] font-medium text-muted-foreground mr-0.5">
+                          Wattage:
+                        </span>
+                        {entry.wattages.map((val) => {
+                          const isSelected = wattage === val;
+                          return (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                changeWattage(entry, String(val));
+                              }}
+                              className={[
+                                "h-5 px-1.5 rounded text-[10.5px] font-medium transition-colors cursor-pointer",
+                                isSelected
+                                  ? "bg-primary text-primary-foreground font-semibold shadow-xs"
+                                  : "bg-background border border-border text-foreground hover:bg-muted",
+                              ].join(" ")}
+                            >
+                              {val} W
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </li>
               );
             })}
@@ -269,7 +417,7 @@ export function FixturePalette({
             onClick={() => pdfInputRef.current?.click()}
             disabled={importing}
           >
-            <FileTextIcon /> {importing ? "Rendering PDF…" : "Import PDF (page 1)"}
+            <FileTextIcon /> {importing ? "Processing PDF…" : "Import PDF"}
           </Button>
         </div>
         <input
@@ -287,6 +435,27 @@ export function FixturePalette({
           className="hidden"
           onChange={handlePdfFile}
           data-testid="import-pdf-input"
+        />
+
+        <PdfPageSelectDialog
+          open={pendingPdf !== null}
+          onOpenChange={(open) => {
+            if (!open) {
+              setPendingPdf(null);
+            }
+          }}
+          file={pendingPdf?.file ?? null}
+          numPages={pendingPdf?.numPages ?? 0}
+          arrayBuffer={pendingPdf?.arrayBuffer ?? null}
+          onConfirm={async (selectedPages, onProgress) => {
+            if (pendingPdf) {
+              await editor.importMultiplePdfPages(
+                pendingPdf.file,
+                selectedPages,
+                onProgress,
+              );
+            }
+          }}
         />
 
         {backgroundMeta && (
@@ -347,21 +516,20 @@ export function FixturePalette({
             {backgroundRestorable && (
               <p className="mt-2 rounded-md border border-amber-300 bg-amber-50 p-2 text-[10.5px] leading-snug text-amber-800">
                 <Grid2X2Icon className="mr-1 inline size-3 align-[-2px]" />
-                The file itself is <strong>not stored</strong> — only its
-                metadata and your fixture layout are saved. Re-import{" "}
-                <span className="font-medium">{backgroundMeta.name}</span> to see
-                the drawing again.
+                The drawing file could not be restored from local storage.
+                Re-import <span className="font-medium">{backgroundMeta.name}</span>{" "}
+                to see it again. Your fixture layout is safe.
               </p>
             )}
           </div>
         )}
 
-        {importError && (
+        {(importError || pdfInspectError) && (
           <p
             role="alert"
             className="mt-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-[11px] text-destructive"
           >
-            {importError}
+            {importError || pdfInspectError}
           </p>
         )}
       </section>

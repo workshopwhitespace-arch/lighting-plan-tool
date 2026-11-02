@@ -2,15 +2,23 @@
 
 import * as React from "react";
 import {
+  CLEANUP_DELETED_MODELS,
   createFixtureVariant,
-  DEFAULT_LIBRARY_FIXTURES,
   duplicateFixtureVariant,
+  FIXTURE_SERIES,
+  formatWattages,
   loadFixtureLibrary,
+  normalizeSeries,
+  normalizeWattages,
   saveFixtureLibrary,
+  STARTER_FIXTURE_IDS,
   type FixtureLibraryEntry,
   type FixtureLibraryInput,
+  type FixtureSeries,
 } from "@/lib/fixtures/library";
 import {
+  deleteFixtureFromCloud,
+  deleteFixtureModelFromCloud,
   fetchCustomFixturesFromCloud,
   syncFixtureToCloud,
 } from "@/lib/repositories/fixtures-repository";
@@ -19,7 +27,7 @@ import { isCloudConfigured } from "@/lib/supabase/client";
 const EMPTY: FixtureLibraryEntry[] = [];
 
 let cache: FixtureLibraryEntry[] | null = null;
-let serverCache: FixtureLibraryEntry[] = [...DEFAULT_LIBRARY_FIXTURES];
+let serverCache: FixtureLibraryEntry[] = [];
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -43,6 +51,29 @@ function getServerSnapshot(): FixtureLibraryEntry[] {
   return serverCache;
 }
 
+const DELETED_FIXTURES_KEY = "lumen.plan.deleted_fixtures.v1";
+
+export function loadDeletedFixtureIds(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(DELETED_FIXTURES_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveDeletedFixtureIds(ids: Set<string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(DELETED_FIXTURES_KEY, JSON.stringify(Array.from(ids)));
+  } catch {
+    // Ignore storage quota
+  }
+}
+
 let cloudFixturesSyncTriggered = false;
 
 function ensureLoaded(): void {
@@ -54,16 +85,50 @@ function ensureLoaded(): void {
 
   if (!cloudFixturesSyncTriggered && typeof window !== "undefined" && isCloudConfigured()) {
     cloudFixturesSyncTriggered = true;
+
+    // Delete any targeted cleanup models from Supabase in the background
+    for (const model of CLEANUP_DELETED_MODELS) {
+      deleteFixtureModelFromCloud(model).catch(() => {});
+    }
+
     fetchCustomFixturesFromCloud()
       .then((customCloud) => {
         if (customCloud && customCloud.length > 0) {
-          const defaultIds = new Set(DEFAULT_LIBRARY_FIXTURES.map((f) => f.id));
-          const localCustom = (cache ?? []).filter((f) => !defaultIds.has(f.id));
-          // Merge avoiding ID duplication
+          const deletedIds = loadDeletedFixtureIds();
+          const isAllowed = (f: FixtureLibraryEntry) =>
+            !STARTER_FIXTURE_IDS.has(f.id) &&
+            !deletedIds.has(f.id) &&
+            !CLEANUP_DELETED_MODELS.has(f.model.trim().toLowerCase());
+
+          const localCustom = (cache ?? []).filter(isAllowed);
+          const cloudCustom = customCloud.filter(isAllowed);
+          // Merge avoiding ID duplication; ensure local newer edits are NEVER overwritten by stale cloud data
           const map = new Map<string, FixtureLibraryEntry>();
-          for (const d of DEFAULT_LIBRARY_FIXTURES) map.set(d.id, d);
-          for (const l of localCustom) map.set(l.id, l);
-          for (const c of customCloud) map.set(c.id, c);
+          for (const l of localCustom) {
+            map.set(l.id, l);
+          }
+          for (const c of cloudCustom) {
+            const local = map.get(c.id);
+            if (!local) {
+              map.set(c.id, c);
+              continue;
+            }
+            const localTime = new Date(local.updatedAt || local.createdAt).getTime();
+            const cloudTime = new Date(c.updatedAt || c.createdAt).getTime();
+            if (localTime >= cloudTime) {
+              // Local is newer or equal: preserve local wattages and modifications!
+              const mergedWattages =
+                local.wattages && local.wattages.length > 0 ? local.wattages : c.wattages;
+              map.set(c.id, {
+                ...c,
+                ...local,
+                wattages: mergedWattages,
+              });
+            } else {
+              // Cloud is strictly newer
+              map.set(c.id, c);
+            }
+          }
 
           const merged = Array.from(map.values());
           cache = merged;
@@ -78,7 +143,9 @@ function ensureLoaded(): void {
   }
 }
 
-export function addFixtureToLibrary(input: FixtureLibraryInput): FixtureLibraryEntry {
+export async function addFixtureToLibrary(
+  input: FixtureLibraryInput,
+): Promise<FixtureLibraryEntry> {
   ensureLoaded();
   const created = createFixtureVariant(input);
   const next = [created, ...(cache ?? EMPTY)];
@@ -88,18 +155,23 @@ export function addFixtureToLibrary(input: FixtureLibraryInput): FixtureLibraryE
   emit();
 
   if (isCloudConfigured()) {
-    syncFixtureToCloud(created).catch((err) => {
+    try {
+      const ok = await syncFixtureToCloud(created);
+      if (!ok) {
+        console.warn("Could not sync created fixture to cloud database.");
+      }
+    } catch (err) {
       console.warn("Could not sync created fixture to cloud:", err);
-    });
+    }
   }
 
   return created;
 }
 
-export function updateLibraryFixture(
+export async function updateLibraryFixture(
   id: string,
   patch: Partial<FixtureLibraryInput> & { isArchived?: boolean },
-): FixtureLibraryEntry | null {
+): Promise<FixtureLibraryEntry | null> {
   ensureLoaded();
   let updated: FixtureLibraryEntry | null = null;
   const now = new Date().toISOString();
@@ -107,9 +179,20 @@ export function updateLibraryFixture(
     if (item.id !== id) {
       return item;
     }
+    const wattages = patch.wattages ? normalizeWattages(patch.wattages) : item.wattages;
+    const series = patch.series ? normalizeSeries(patch.series) : item.series;
+    const model = patch.model !== undefined ? patch.model.trim() : item.model;
+    const description =
+      patch.description !== undefined
+        ? patch.description
+        : `${model} · ${wattages.length > 0 ? formatWattages(wattages) : series}`;
     updated = {
       ...item,
       ...patch,
+      model,
+      series,
+      wattages,
+      description,
       updatedAt: now,
     };
     return updated;
@@ -123,9 +206,15 @@ export function updateLibraryFixture(
   emit();
 
   if (isCloudConfigured() && updated) {
-    syncFixtureToCloud(updated).catch((err) => {
+    try {
+      const ok = await syncFixtureToCloud(updated);
+      if (!ok) {
+        throw new Error("Could not sync updated fixture to cloud database.");
+      }
+    } catch (err) {
       console.warn("Could not sync updated fixture to cloud:", err);
-    });
+      throw err;
+    }
   }
 
   return updated;
@@ -160,21 +249,29 @@ export function setLibraryFixtureArchived(id: string, isArchived: boolean): void
   updateLibraryFixture(id, { isArchived });
 }
 
-export function deleteLibraryFixture(id: string): void {
+export async function deleteLibraryFixture(id: string): Promise<boolean> {
   ensureLoaded();
+  const deletedSet = loadDeletedFixtureIds();
+  deletedSet.add(id);
+  saveDeletedFixtureIds(deletedSet);
+
   const next = (cache ?? EMPTY).filter((item) => item.id !== id);
   cache = next;
   serverCache = next;
   saveFixtureLibrary(next);
   emit();
-}
 
-export function resetLibraryToDefaults(): void {
-  const next = [...DEFAULT_LIBRARY_FIXTURES];
-  cache = next;
-  serverCache = next;
-  saveFixtureLibrary(next);
-  emit();
+  if (isCloudConfigured()) {
+    try {
+      const ok = await deleteFixtureFromCloud(id);
+      return ok;
+    } catch (err) {
+      console.warn("Could not sync fixture deletion to cloud:", err);
+      return false;
+    }
+  }
+
+  return true;
 }
 
 export function getLibraryFixture(id: string): FixtureLibraryEntry | undefined {
@@ -185,17 +282,19 @@ export function getLibraryFixture(id: string): FixtureLibraryEntry | undefined {
 export interface UseFixtureLibraryResult {
   fixtures: FixtureLibraryEntry[];
   activeFixtures: FixtureLibraryEntry[];
+  /** Legacy category values present in the library. */
   families: string[];
+  /** All six canonical series, even when a series has no fixtures yet. */
+  series: readonly FixtureSeries[];
   isLoaded: boolean;
-  addFixture: (input: FixtureLibraryInput) => FixtureLibraryEntry;
+  addFixture: (input: FixtureLibraryInput) => Promise<FixtureLibraryEntry>;
   updateFixture: (
     id: string,
     patch: Partial<FixtureLibraryInput> & { isArchived?: boolean },
-  ) => FixtureLibraryEntry | null;
+  ) => Promise<FixtureLibraryEntry | null>;
   duplicateFixture: (id: string, newName?: string) => FixtureLibraryEntry | null;
   archiveFixture: (id: string, isArchived?: boolean) => void;
-  deleteFixture: (id: string) => void;
-  resetToDefaults: () => void;
+  deleteFixture: (id: string) => Promise<boolean>;
   getFixture: (id: string) => FixtureLibraryEntry | undefined;
 }
 
@@ -256,8 +355,6 @@ export function useFixtureLibrary(): UseFixtureLibraryResult {
     [],
   );
 
-  const resetToDefaults = React.useCallback(() => resetLibraryToDefaults(), []);
-
   const getFixture = React.useCallback(
     (id: string) => fixtures.find((f) => f.id === id),
     [fixtures],
@@ -267,13 +364,13 @@ export function useFixtureLibrary(): UseFixtureLibraryResult {
     fixtures,
     activeFixtures,
     families,
+    series: FIXTURE_SERIES,
     isLoaded,
     addFixture,
     updateFixture,
     duplicateFixture,
     archiveFixture,
     deleteFixture,
-    resetToDefaults,
     getFixture,
   };
 }

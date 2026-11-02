@@ -1,4 +1,13 @@
-import type { FixtureInstance } from "@/lib/editor/types";
+import type {
+  AreaShape,
+  CropBox,
+  DrawingDisplayMode,
+  FixtureInstance,
+  ModelColorMap,
+} from "@/lib/editor/types";
+import type { ProjectExportSettings } from "@/lib/export/types";
+import { DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
+import { normalizeSymbolType } from "@/lib/fixtures/library";
 
 export interface Project {
   id: string;
@@ -7,11 +16,17 @@ export interface Project {
   notes: string;
   /** ISO timestamp */
   createdAt: string;
+  /** ISO timestamp of last modification */
+  updatedAt?: string;
+  /** Monotonically increasing revision counter to avoid stale overwrite */
+  revision?: number;
   /**
    * Floors of the project (Phase 2). Optional so Phase 1 records keep
    * parsing unchanged; treat a missing/empty array as "no floors yet".
    */
   floors?: Floor[];
+  /** Export visibility settings (e.g. Body Finish & CCT column inclusion) */
+  exportSettings?: ProjectExportSettings;
 }
 
 export interface ProjectInput {
@@ -45,6 +60,14 @@ export interface FloorBackground {
   storagePath?: string;
   /** ISO timestamp of the import. */
   importedAt: string;
+  /** Drawing display mode: original color or black & white (Phase 8E) */
+  displayMode?: DrawingDisplayMode;
+  /** Grayscale intensity (0 to 100%, default 100% when bw) */
+  grayscaleIntensity?: number;
+  /** Non-destructive drawing crop boundaries in plan units (Phase 8E) */
+  crop?: CropBox | null;
+  /** Whether white background conversion is enabled (converts dark CAD/blueprints to clean white background) */
+  whiteBackground?: boolean;
 }
 
 export interface Floor {
@@ -54,6 +77,12 @@ export interface Floor {
   background?: FloorBackground;
   /** Fixture layout in plan units. */
   fixtures: FixtureInstance[];
+  /** Custom area marking overlays (Phase 8E) */
+  areas?: AreaShape[];
+  /** Model-to-color assignments for automatic fixture coloring */
+  modelColors?: ModelColorMap;
+  /** Deleted fixture IDs preserved as tombstones to prevent resurrection */
+  deletedFixtureIds?: string[];
 }
 
 const STORAGE_KEY = "lumen.plan.projects.v1";
@@ -72,8 +101,6 @@ function asFiniteNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-const VALID_SYMBOLS = new Set(["downlight", "spot", "batten", "emergency", "flood"]);
-
 function parseFixture(raw: unknown): FixtureInstance | null {
   if (!isRecord(raw)) {
     return null;
@@ -85,6 +112,12 @@ function parseFixture(raw: unknown): FixtureInstance | null {
   }
   const symbol = asTrimmedString(raw.symbol);
   const isAutomated = typeof raw.isAutomated === "boolean" ? raw.isAutomated : undefined;
+  const colorMode = raw.colorMode === "manual" || raw.colorMode === "auto" ? raw.colorMode : undefined;
+  const paletteIndex = typeof raw.paletteIndex === "number" && raw.paletteIndex >= 1 && raw.paletteIndex <= 20 ? raw.paletteIndex : undefined;
+  const creationIndex = typeof raw.creationIndex === "number" && raw.creationIndex >= 1 ? raw.creationIndex : undefined;
+  const includeFinish = typeof raw.includeFinish === "boolean" ? raw.includeFinish : undefined;
+  const includeCct = typeof raw.includeCct === "boolean" ? raw.includeCct : undefined;
+
   return {
     id,
     typeId,
@@ -92,12 +125,31 @@ function parseFixture(raw: unknown): FixtureInstance | null {
     wattage: asFiniteNumber(raw.wattage),
     finish: asTrimmedString(raw.finish),
     cct: asTrimmedString(raw.cct),
-    color: asTrimmedString(raw.color) || "#F59E0B",
-    symbol: (VALID_SYMBOLS.has(symbol) ? symbol : "downlight") as FixtureInstance["symbol"],
+    color: asTrimmedString(raw.color) || DEFAULT_PALETTE_COLOR.hex,
+    symbol: normalizeSymbolType(symbol),
     x: asFiniteNumber(raw.x),
     y: asFiniteNumber(raw.y),
     ...(isAutomated !== undefined ? { isAutomated } : {}),
+    ...(colorMode ? { colorMode } : {}),
+    ...(paletteIndex ? { paletteIndex } : {}),
+    ...(creationIndex ? { creationIndex } : {}),
+    ...(includeFinish !== undefined ? { includeFinish } : {}),
+    ...(includeCct !== undefined ? { includeCct } : {}),
   };
+}
+
+function parseCrop(raw: unknown): CropBox | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const x = asFiniteNumber(raw.x);
+  const y = asFiniteNumber(raw.y);
+  const width = asFiniteNumber(raw.width);
+  const height = asFiniteNumber(raw.height);
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
+  return { x, y, width, height };
 }
 
 function parseBackground(raw: unknown): FloorBackground | undefined {
@@ -130,7 +182,69 @@ function parseBackground(raw: unknown): FloorBackground | undefined {
   if (storagePath) {
     background.storagePath = storagePath;
   }
+  const displayMode = raw.displayMode === "bw" || raw.displayMode === "color" ? raw.displayMode : undefined;
+  if (displayMode) {
+    background.displayMode = displayMode;
+  }
+  const grayscaleIntensity = asFiniteNumber(raw.grayscaleIntensity, -1);
+  if (grayscaleIntensity >= 0 && grayscaleIntensity <= 100) {
+    background.grayscaleIntensity = grayscaleIntensity;
+  }
+  const crop = parseCrop(raw.crop);
+  if (crop) {
+    background.crop = crop;
+  }
+  if (typeof raw.whiteBackground === "boolean") {
+    background.whiteBackground = raw.whiteBackground;
+  }
   return background;
+}
+
+function parseArea(raw: unknown): AreaShape | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const id = asTrimmedString(raw.id);
+  const type = raw.type === "polygon" ? "polygon" : "rectangle";
+  if (!id) {
+    return null;
+  }
+  const color = asTrimmedString(raw.color) || "#2563EB";
+  const opacity = Math.min(0.4, Math.max(0.05, asFiniteNumber(raw.opacity, 0.18)));
+  const x = asFiniteNumber(raw.x);
+  const y = asFiniteNumber(raw.y);
+  const width = Math.max(0, asFiniteNumber(raw.width));
+  const height = Math.max(0, asFiniteNumber(raw.height));
+
+  const area: AreaShape = {
+    id,
+    type,
+    color,
+    opacity,
+    x,
+    y,
+    width,
+    height,
+    strokeWidth: asFiniteNumber(raw.strokeWidth, 1.5),
+    strokeOpacity: asFiniteNumber(raw.strokeOpacity, 0.7),
+  };
+
+  const name = asTrimmedString(raw.name);
+  if (name) {
+    area.name = name;
+  }
+
+  if (type === "polygon" && Array.isArray(raw.points)) {
+    area.points = raw.points
+      .filter(isRecord)
+      .map((p) => ({ x: asFiniteNumber(p.x), y: asFiniteNumber(p.y) }));
+  }
+
+  if (Array.isArray(raw.fixtureIds)) {
+    area.fixtureIds = raw.fixtureIds.map(asTrimmedString).filter(Boolean);
+  }
+
+  return area;
 }
 
 function parseFloor(raw: unknown): Floor | null {
@@ -151,10 +265,48 @@ function parseFloor(raw: unknown): Floor | null {
       }
     }
   }
+  const areas: AreaShape[] = [];
+  if (Array.isArray(raw.areas)) {
+    for (const entry of raw.areas) {
+      const area = parseArea(entry);
+      if (area) {
+        areas.push(area);
+      }
+    }
+  }
   const floor: Floor = { id, name, fixtures };
+  if (areas.length > 0) {
+    floor.areas = areas;
+  }
   const background = parseBackground(raw.background);
   if (background) {
     floor.background = background;
+  }
+  if (isRecord(raw.modelColors)) {
+    const modelColors: ModelColorMap = {};
+    for (const [key, val] of Object.entries(raw.modelColors)) {
+      if (isRecord(val) && typeof val.hex === "string" && typeof val.paletteIndex === "number") {
+        modelColors[key] = { hex: val.hex, paletteIndex: val.paletteIndex };
+      }
+    }
+    if (Object.keys(modelColors).length > 0) {
+      floor.modelColors = modelColors;
+    }
+  }
+  if (Array.isArray(raw.deletedFixtureIds)) {
+    const deletedFixtureIds: string[] = [];
+    for (const item of raw.deletedFixtureIds) {
+      const idStr = asTrimmedString(item);
+      if (idStr) {
+        deletedFixtureIds.push(idStr);
+      }
+    }
+    if (deletedFixtureIds.length > 0) {
+      floor.deletedFixtureIds = Array.from(new Set(deletedFixtureIds));
+      // Strictly ensure tombstoned fixtures never exist in the parsed active fixtures list
+      const delSet = new Set(deletedFixtureIds);
+      floor.fixtures = floor.fixtures.filter((f) => !delSet.has(f.id));
+    }
   }
   return floor;
 }
@@ -196,17 +348,33 @@ export function parseProjects(raw: string | null): Project[] {
         continue;
       }
       const createdAt = asTrimmedString(entry.createdAt);
+      const updatedAt = asTrimmedString(entry.updatedAt);
+      const revision = typeof entry.revision === "number" && entry.revision >= 0 ? entry.revision : 0;
       const project: Project = {
         id,
         name,
         client: asTrimmedString(entry.client),
         notes: asTrimmedString(entry.notes),
         createdAt: createdAt || new Date(0).toISOString(),
+        updatedAt: updatedAt || createdAt || new Date(0).toISOString(),
+        revision,
       };
       // Backward compatible: Phase 1 records have no `floors` key at all.
       const floors = parseFloors(entry.floors);
       if (floors) {
         project.floors = floors;
+      }
+      if (isRecord(entry.exportSettings)) {
+        project.exportSettings = {
+          includeFinish:
+            typeof entry.exportSettings.includeFinish === "boolean"
+              ? entry.exportSettings.includeFinish
+              : undefined,
+          includeCct:
+            typeof entry.exportSettings.includeCct === "boolean"
+              ? entry.exportSettings.includeCct
+              : undefined,
+        };
       }
       projects.push(project);
     }
@@ -241,7 +409,7 @@ export function saveProjects(projects: Project[]): void {
   }
 }
 
-function generateId(prefix: string): string {
+export function generateId(prefix: string): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
     return crypto.randomUUID();
   }
@@ -250,12 +418,14 @@ function generateId(prefix: string): string {
 
 /** Creates a new project entity from user input. */
 export function buildProject(input: ProjectInput): Project {
+  const now = new Date().toISOString();
   return {
     id: generateId("project"),
     name: input.name.trim(),
     client: input.client.trim(),
     notes: input.notes.trim(),
-    createdAt: new Date().toISOString(),
+    createdAt: now,
+    updatedAt: now,
     floors: [],
   };
 }
@@ -272,4 +442,80 @@ export function buildFloor(name: string): Floor {
 /** Finds a floor inside a project. */
 export function findFloor(project: Project, floorId: string): Floor | undefined {
   return (project.floors ?? []).find((floor) => floor.id === floorId);
+}
+
+/** Updates top-level project metadata (name, client, notes). */
+export function updateProjectDetails(
+  project: Project,
+  input: ProjectInput,
+): Project {
+  const trimmedName = input.name.trim();
+  if (!trimmedName) {
+    return project;
+  }
+  return {
+    ...project,
+    name: trimmedName,
+    client: input.client.trim(),
+    notes: input.notes.trim(),
+  };
+}
+
+/** Renames a floor inside a project while preserving all floor data. */
+export function renameFloor(
+  project: Project,
+  floorId: string,
+  newName: string,
+): Project {
+  const trimmed = newName.trim();
+  if (!trimmed) {
+    return project;
+  }
+  const currentFloors = project.floors ?? [];
+  const nextFloors = currentFloors.map((floor) => {
+    if (floor.id !== floorId) {
+      return floor;
+    }
+    return { ...floor, name: trimmed };
+  });
+  return { ...project, floors: nextFloors };
+}
+
+export interface DeleteFloorResult {
+  updatedProject: Project;
+  deletedFloor: Floor | null;
+  error?: string;
+}
+
+/**
+ * Safely removes a floor from a project.
+ * Enforces the rule that a project must contain at least one floor.
+ */
+export function deleteFloor(
+  project: Project,
+  floorId: string,
+): DeleteFloorResult {
+  const currentFloors = project.floors ?? [];
+  if (currentFloors.length <= 1) {
+    return {
+      updatedProject: project,
+      deletedFloor: null,
+      error: "Projects must have at least one floor. You cannot delete the only remaining floor.",
+    };
+  }
+
+  const target = currentFloors.find((f) => f.id === floorId);
+  if (!target) {
+    return {
+      updatedProject: project,
+      deletedFloor: null,
+      error: "Floor not found in this project.",
+    };
+  }
+
+  const nextFloors = currentFloors.filter((f) => f.id !== floorId);
+  return {
+    updatedProject: { ...project, floors: nextFloors },
+    deletedFloor: target,
+  };
 }

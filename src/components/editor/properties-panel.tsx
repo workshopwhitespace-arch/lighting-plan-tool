@@ -13,28 +13,36 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { AlignmentToolbar } from "@/components/editor/alignment-toolbar";
 import type { UseEditorResult } from "@/hooks/use-editor";
 import { roundPlanCoord } from "@/lib/editor/geometry";
 import { formatWattage } from "@/lib/editor/quantities";
+import { FIXED_20_PALETTE } from "@/lib/editor/palette";
 import type { FixtureInstance, SymbolType } from "@/lib/editor/types";
+import { Slider } from "@/components/ui/slider";
 import { useFixtureLibrary } from "@/hooks/use-fixture-library";
+import type { Project } from "@/lib/projects";
+import {
+  BODY_FINISH_OPTIONS,
+  CCT_OPTIONS,
+  withCurrentOption,
+} from "@/lib/editor/fixture-options";
+import {
+  formatSymbolLabel,
+  formatWattages,
+  SYMBOL_OPTIONS,
+} from "@/lib/fixtures/library";
 import {
   CopyIcon,
   CrosshairIcon,
   LayersIcon,
   MousePointerClickIcon,
+  RotateCcwIcon,
+  SquareIcon,
   Trash2Icon,
-  CpuIcon,
 } from "lucide-react";
 
-const CCT_OPTIONS = ["2700K", "3000K", "4000K", "5000K", "6500K"];
-const SYMBOL_OPTIONS: { value: SymbolType; label: string }[] = [
-  { value: "downlight", label: "Downlight" },
-  { value: "spot", label: "Spot" },
-  { value: "batten", label: "Batten" },
-  { value: "emergency", label: "Emergency" },
-  { value: "flood", label: "Flood" },
-];
+
 
 function Field({
   label,
@@ -111,6 +119,7 @@ export interface PropertiesPanelProps {
   editor: UseEditorResult;
   floorName: string;
   projectName: string;
+  project?: Project;
 }
 
 export function PropertiesPanel({
@@ -132,9 +141,87 @@ export function PropertiesPanel({
 
   const patch = usePropertyPatch(editor);
   const { activeFixtures } = useFixtureLibrary();
+
   const single = selectedFixtures.length === 1 ? selectedFixtures[0] : null;
   const multi = selectedFixtures.length > 1;
   const nothingSelected = selection.length === 0;
+
+  const singleEntry = single
+    ? activeFixtures.find((fixture) => fixture.id === single.typeId)
+    : undefined;
+
+  const singleWattageOptions = React.useMemo(() => {
+    if (!single) {
+      return [] as number[];
+    }
+    const values = new Set<number>(singleEntry?.wattages ?? []);
+    if (Number.isFinite(single.wattage) && single.wattage > 0) {
+      values.add(single.wattage);
+    }
+    return Array.from(values).sort((a, b) => a - b);
+  }, [single, singleEntry]);
+
+  const allSameWattage = React.useMemo(() => {
+    if (selectedFixtures.length === 0) return true;
+    const first = selectedFixtures[0].wattage;
+    return selectedFixtures.every((f) => f.wattage === first);
+  }, [selectedFixtures]);
+
+  const multiWattageOptions = React.useMemo(() => {
+    if (selectedFixtures.length === 0) return [] as number[];
+    const sets = selectedFixtures.map((fixture) => {
+      const entry = activeFixtures.find((f) => f.id === fixture.typeId);
+      const wattages =
+        entry && entry.wattages.length > 0
+          ? [...entry.wattages]
+          : [fixture.wattage];
+      if (
+        Number.isFinite(fixture.wattage) &&
+        fixture.wattage > 0 &&
+        !wattages.includes(fixture.wattage)
+      ) {
+        wattages.push(fixture.wattage);
+      }
+      return new Set<number>(wattages);
+    });
+
+    let common = Array.from(sets[0]);
+    for (let i = 1; i < sets.length; i++) {
+      common = common.filter((w) => sets[i].has(w));
+    }
+    return common.sort((a, b) => a - b);
+  }, [selectedFixtures, activeFixtures]);
+
+  const allSameFinish = React.useMemo(() => {
+    if (selectedFixtures.length === 0) return true;
+    const first = selectedFixtures[0].finish;
+    return selectedFixtures.every((f) => f.finish === first);
+  }, [selectedFixtures]);
+
+  const multiFinishOptions = React.useMemo(() => {
+    const options = [...BODY_FINISH_OPTIONS];
+    if (allSameFinish && selectedFixtures[0]?.finish) {
+      return withCurrentOption(options, selectedFixtures[0].finish);
+    }
+    return options;
+  }, [allSameFinish, selectedFixtures]);
+
+  const allSameCct = React.useMemo(() => {
+    if (selectedFixtures.length === 0) return true;
+    const first = selectedFixtures[0].cct;
+    return selectedFixtures.every((f) => f.cct === first);
+  }, [selectedFixtures]);
+
+  const allSameSymbol = React.useMemo(() => {
+    if (selectedFixtures.length === 0) return true;
+    const first = selectedFixtures[0].symbol;
+    return selectedFixtures.every((f) => f.symbol === first);
+  }, [selectedFixtures]);
+
+  const selectedArea = React.useMemo(() => {
+    if (!editor.selectedAreaId) return null;
+    return (editor.doc.areas ?? []).find((a) => a.id === editor.selectedAreaId) ?? null;
+  }, [editor.doc.areas, editor.selectedAreaId]);
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4">
@@ -143,21 +230,132 @@ export function PropertiesPanel({
         <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
           Properties
         </h3>
-        {selection.length > 0 && (
+        {selection.length > 0 ? (
           <Badge variant="secondary" className="text-[10px]">
             {selection.length} selected
           </Badge>
-        )}
+        ) : selectedArea ? (
+          <Badge variant="secondary" className="text-[10px] bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/20">
+            {selectedArea.type === "rectangle" ? "Rectangle Area" : "Polygon Area"}
+          </Badge>
+        ) : null}
       </div>
 
-      {nothingSelected && (
+      {nothingSelected && !selectedArea && (
         <div className="rounded-lg border border-dashed bg-card/60 p-4 text-center">
           <MousePointerClickIcon className="mx-auto size-4 text-muted-foreground" />
           <p className="mt-2 text-xs font-medium">Nothing selected</p>
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            Click a fixture to inspect it, drag on empty space to marquee-select
-            several.
+            Click a fixture to inspect it, drag on empty space to marquee-select,
+            or click an area overlay to inspect its properties.
           </p>
+        </div>
+      )}
+
+      {/* ── Area Shape Properties (Phase 8E) ───────────────────────────── */}
+      {nothingSelected && selectedArea && (
+        <div className="space-y-4" data-testid="area-properties-panel">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              {selectedArea.type === "rectangle" ? (
+                <SquareIcon className="size-4 text-blue-600" />
+              ) : (
+                <LayersIcon className="size-4 text-emerald-600" />
+              )}
+              <span className="text-xs font-semibold">
+                {selectedArea.type === "rectangle" ? "Rectangle Area" : "Custom Polygon Area"}
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              onClick={() => editor.deleteArea(selectedArea.id)}
+              title="Delete this area"
+              aria-label="Delete area"
+              className="size-6 text-destructive hover:bg-destructive/10"
+            >
+              <Trash2Icon className="size-3.5" />
+            </Button>
+          </div>
+
+          {/* Area Fill Opacity (5% to 100%) */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label className="text-[11px] text-muted-foreground">Area fill opacity</Label>
+              <span className="font-mono text-xs font-medium">
+                {Math.round(selectedArea.opacity * 100)}%
+              </span>
+            </div>
+            <Slider
+              value={[Math.round(selectedArea.opacity * 100)]}
+              min={5}
+              max={100}
+              step={1}
+              onValueChange={([val]) =>
+                editor.updateArea(selectedArea.id, { opacity: val / 100 })
+              }
+            />
+            <p className="text-[10px] text-muted-foreground">
+              Maintains clear visibility of architectural details underneath.
+            </p>
+          </div>
+
+          {/* 20-Color Architectural Swatches */}
+          <div className="space-y-2">
+            <Label className="text-[11px] text-muted-foreground">Area color</Label>
+            <div
+              className="grid grid-cols-5 gap-1 rounded-md border bg-card p-1.5"
+              data-testid="area-palette-grid"
+            >
+              {FIXED_20_PALETTE.map((color) => {
+                const isSelected =
+                  selectedArea.color.toUpperCase() === color.hex.toUpperCase();
+                return (
+                  <button
+                    key={color.index}
+                    type="button"
+                    onClick={() =>
+                      editor.updateArea(selectedArea.id, { color: color.hex })
+                    }
+                    title={`${color.index}. ${color.name} (${color.hex})`}
+                    aria-label={`Select ${color.name}`}
+                    className={`group relative flex h-6 w-full items-center justify-center rounded text-[9px] font-bold transition-all hover:scale-105 ${
+                      isSelected
+                        ? "ring-2 ring-foreground ring-offset-1 z-10"
+                        : "border border-black/10 opacity-90 hover:opacity-100"
+                    }`}
+                    style={{
+                      backgroundColor: color.hex,
+                      color: color.darkText ? "#000000" : "#FFFFFF",
+                    }}
+                  >
+                    <span>{color.index}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Area Coordinates & Size */}
+          <div className="grid grid-cols-2 gap-2 text-[11px] text-muted-foreground">
+            <div>
+              <span>X: </span>
+              <span className="font-mono text-foreground font-medium">{roundPlanCoord(selectedArea.x)}</span>
+            </div>
+            <div>
+              <span>Y: </span>
+              <span className="font-mono text-foreground font-medium">{roundPlanCoord(selectedArea.y)}</span>
+            </div>
+            <div>
+              <span>Width: </span>
+              <span className="font-mono text-foreground font-medium">{roundPlanCoord(selectedArea.width)}</span>
+            </div>
+            <div>
+              <span>Height: </span>
+              <span className="font-mono text-foreground font-medium">{roundPlanCoord(selectedArea.height)}</span>
+            </div>
+          </div>
         </div>
       )}
 
@@ -166,17 +364,12 @@ export function PropertiesPanel({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Badge variant="outline" className="text-[10px]">
-                {single.symbol}
+                {formatSymbolLabel(single.symbol)}
               </Badge>
               <span className="truncate text-xs text-muted-foreground">
-                {single.typeId}
+                {singleEntry ? `${singleEntry.series} · ${single.model}` : single.model}
               </span>
             </div>
-            {single.isAutomated && (
-              <Badge variant="secondary" className="gap-1 text-[10px] text-amber-600">
-                <CpuIcon className="size-2.5" /> Automated
-              </Badge>
-            )}
           </div>
 
           <Field label="Change library variant" htmlFor="prop-variant">
@@ -185,16 +378,15 @@ export function PropertiesPanel({
               onValueChange={(newTypeId) => {
                 const variant = activeFixtures.find((f) => f.id === newTypeId);
                 if (variant) {
+                  const nextWattage = variant.wattages.includes(single.wattage)
+                    ? single.wattage
+                    : variant.wattages[0] ?? single.wattage;
                   patch(
                     {
                       typeId: variant.id,
                       model: variant.model,
-                      wattage: variant.wattage,
-                      finish: variant.finish,
-                      cct: variant.cct,
-                      color: variant.color,
+                      wattage: nextWattage,
                       symbol: variant.symbol,
-                      isAutomated: variant.automationEligible,
                     },
                     `props:${single.id}:variant:${variant.id}`,
                   );
@@ -207,35 +399,12 @@ export function PropertiesPanel({
               <SelectContent>
                 {activeFixtures.map((f) => (
                   <SelectItem key={f.id} value={f.id} className="text-xs">
-                    {f.model} ({f.wattage}W, {f.finish}, {f.cct})
+                    {f.model} ({formatWattages(f.wattages)}, {f.series})
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           </Field>
-
-          <div className="flex items-center justify-between rounded-md border bg-card p-2">
-            <div>
-              <Label htmlFor="prop-is-automated" className="cursor-pointer text-xs font-medium">
-                Automation fixture
-              </Label>
-              <p className="text-[10px] text-muted-foreground">
-                Count towards automated lighting
-              </p>
-            </div>
-            <input
-              id="prop-is-automated"
-              type="checkbox"
-              checked={Boolean(single.isAutomated)}
-              onChange={(e) =>
-                patch(
-                  { isAutomated: e.target.checked },
-                  `props:${single.id}:isAutomated`,
-                )
-              }
-              className="size-4 cursor-pointer accent-amber-500"
-            />
-          </div>
 
           <Field label="Model name" htmlFor="prop-model">
             <Input
@@ -249,27 +418,43 @@ export function PropertiesPanel({
           </Field>
 
           <div className="grid grid-cols-2 gap-3">
-            <NumberField
-              label="Wattage (W)"
-              htmlFor="prop-wattage"
-              value={single.wattage}
-              step={0.5}
-              onCommit={(value) =>
-                patch(
-                  { wattage: Math.max(0, value) },
-                  `props:${single.id}:wattage`,
-                )
-              }
-            />
+            <Field label="Wattage variant" htmlFor="prop-wattage">
+              <Select
+                value={String(single.wattage)}
+                onValueChange={(value) =>
+                  patch(
+                    { wattage: Number(value) },
+                    `props:${single.id}:wattage`,
+                  )
+                }
+              >
+                <SelectTrigger id="prop-wattage" className="h-8 text-xs">
+                  <SelectValue placeholder="Wattage" />
+                </SelectTrigger>
+                <SelectContent>
+                  {singleWattageOptions.map((wattage) => (
+                    <SelectItem key={wattage} value={String(wattage)} className="text-xs">
+                      {wattage} W
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
             <Field label="Body finish" htmlFor="prop-finish">
               <Input
                 id="prop-finish"
+                list="body-finish-options"
                 value={single.finish}
                 onChange={(event) =>
                   patch({ finish: event.target.value }, `props:${single.id}:finish`)
                 }
                 className="h-8 text-xs"
               />
+              <datalist id="body-finish-options">
+                {BODY_FINISH_OPTIONS.map((finish) => (
+                  <option key={finish} value={finish} />
+                ))}
+              </datalist>
             </Field>
           </div>
 
@@ -285,10 +470,7 @@ export function PropertiesPanel({
                   <SelectValue placeholder="CCT" />
                 </SelectTrigger>
                 <SelectContent>
-                  {[
-                    ...CCT_OPTIONS,
-                    ...(CCT_OPTIONS.includes(single.cct) ? [] : [single.cct]),
-                  ].map((cct) => (
+                  {withCurrentOption(CCT_OPTIONS, single.cct).map((cct) => (
                     <SelectItem key={cct} value={cct} className="text-xs">
                       {cct}
                     </SelectItem>
@@ -322,17 +504,74 @@ export function PropertiesPanel({
             </Field>
           </div>
 
-          <Field label="Drawing colour" htmlFor="prop-color">
-            <div className="flex items-center gap-2">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label className="text-[11px] text-muted-foreground">Drawing colour</Label>
+              <div className="flex items-center gap-1.5">
+                <Badge
+                  variant={single.colorMode === "manual" ? "secondary" : "outline"}
+                  className="h-4 px-1 text-[9px] font-normal"
+                >
+                  {single.colorMode === "manual" ? "Manual" : "Auto"}
+                </Badge>
+                {single.colorMode === "manual" && (
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    onClick={() => editor.resetFixtureColorToAuto(single.id)}
+                    title="Reset to automatic contrast color assignment"
+                    aria-label="Reset color to automatic"
+                    className="size-4 text-muted-foreground hover:text-foreground"
+                  >
+                    <RotateCcwIcon className="size-2.5" />
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {/* 20-Color Architectural Swatches Grid */}
+            <div
+              className="grid grid-cols-5 gap-1 rounded-md border bg-card p-1.5"
+              data-testid="fixture-palette-grid"
+            >
+              {FIXED_20_PALETTE.map((color) => {
+                const isSelected = single.color.toUpperCase() === color.hex.toUpperCase();
+                return (
+                  <button
+                    key={color.index}
+                    type="button"
+                    onClick={() =>
+                      patch({ color: color.hex }, `props:${single.id}:color`)
+                    }
+                    title={`${color.index}. ${color.name} (${color.hex})`}
+                    aria-label={`Select ${color.name}`}
+                    className={`group relative flex h-6 w-full items-center justify-center rounded text-[9px] font-bold transition-all hover:scale-105 ${
+                      isSelected
+                        ? "ring-2 ring-foreground ring-offset-1 z-10"
+                        : "border border-black/10 opacity-90 hover:opacity-100"
+                    }`}
+                    style={{
+                      backgroundColor: color.hex,
+                      color: color.darkText ? "#000000" : "#FFFFFF",
+                    }}
+                  >
+                    <span>{color.index}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2 pt-0.5">
               <input
                 id="prop-color"
                 type="color"
-                value={/^#[0-9a-fA-F]{6}$/.test(single.color) ? single.color : "#f59e0b"}
+                value={/^#[0-9a-fA-F]{6}$/.test(single.color) ? single.color : "#2563eb"}
                 onChange={(event) =>
                   patch({ color: event.target.value }, `props:${single.id}:color`)
                 }
-                className="h-8 w-12 cursor-pointer rounded-md border bg-card p-1"
-                aria-label="Drawing colour"
+                className="h-7 w-10 cursor-pointer rounded-md border bg-card p-0.5"
+                aria-label="Drawing colour custom"
               />
               <Input
                 value={single.color}
@@ -342,11 +581,11 @@ export function PropertiesPanel({
                     patch({ color: value }, `props:${single.id}:color`);
                   }
                 }}
-                className="h-8 flex-1 font-mono text-xs uppercase"
+                className="h-7 flex-1 font-mono text-[11px] uppercase"
                 aria-label="Drawing colour hex"
               />
             </div>
-          </Field>
+          </div>
 
           <Separator />
 
@@ -407,6 +646,8 @@ export function PropertiesPanel({
             </p>
           </div>
 
+          <AlignmentToolbar editor={editor} variant="panel" />
+
           <Field label="Apply library variant to selection" htmlFor="multi-variant">
             <Select
               onValueChange={(newTypeId) => {
@@ -416,12 +657,8 @@ export function PropertiesPanel({
                     {
                       typeId: variant.id,
                       model: variant.model,
-                      wattage: variant.wattage,
-                      finish: variant.finish,
-                      cct: variant.cct,
-                      color: variant.color,
+                      wattage: variant.wattages[0] ?? 0,
                       symbol: variant.symbol,
-                      isAutomated: variant.automationEligible,
                     },
                     `props:multi:variant:${variant.id}`,
                   );
@@ -434,50 +671,94 @@ export function PropertiesPanel({
               <SelectContent>
                 {activeFixtures.map((f) => (
                   <SelectItem key={f.id} value={f.id} className="text-xs">
-                    {f.model} ({f.wattage}W, {f.finish}, {f.cct})
+                    {f.model} ({formatWattages(f.wattages)}, {f.series})
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           </Field>
 
-          <div className="flex items-center justify-between rounded-md border bg-card p-2">
-            <div>
-              <p className="text-xs font-medium">Batch automation</p>
-              <p className="text-[10px] text-muted-foreground">
-                Set automation for all {selectedFixtures.length} items
-              </p>
-            </div>
-            <div className="flex gap-1.5">
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                className="h-6 text-[11px]"
-                onClick={() => patch({ isAutomated: true }, "props:multi:auto:on")}
+          <div className="grid grid-cols-2 gap-3">
+            <Field
+              label="Wattage variant"
+              htmlFor="multi-wattage"
+              hint={
+                multiWattageOptions.length === 0
+                  ? "Selected fixtures have no common wattage variants."
+                  : undefined
+              }
+            >
+              <Select
+                value={allSameWattage ? String(selectedFixtures[0].wattage) : undefined}
+                onValueChange={(value) => {
+                  patch({ wattage: Number(value) }, "props:multi:wattage");
+                }}
+                disabled={multiWattageOptions.length === 0}
               >
-                Enable
-              </Button>
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                className="h-6 text-[11px]"
-                onClick={() => patch({ isAutomated: false }, "props:multi:auto:off")}
+                <SelectTrigger id="multi-wattage" className="h-8 text-xs">
+                  <SelectValue
+                    placeholder={
+                      multiWattageOptions.length === 0
+                        ? "Incompatible"
+                        : allSameWattage
+                          ? `${selectedFixtures[0].wattage} W`
+                          : "Mixed"
+                    }
+                  >
+                    {allSameWattage ? `${selectedFixtures[0].wattage} W` : undefined}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {multiWattageOptions.map((wattage) => (
+                    <SelectItem
+                      key={wattage}
+                      value={String(wattage)}
+                      className="text-xs"
+                    >
+                      {wattage} W
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+
+            <Field label="Body finish" htmlFor="multi-finish">
+              <Select
+                value={allSameFinish ? selectedFixtures[0].finish : undefined}
+                onValueChange={(value) => {
+                  patch({ finish: value }, "props:multi:finish");
+                }}
               >
-                Disable
-              </Button>
-            </div>
+                <SelectTrigger id="multi-finish" className="h-8 text-xs">
+                  <SelectValue
+                    placeholder={allSameFinish ? selectedFixtures[0].finish : "Mixed"}
+                  >
+                    {allSameFinish ? selectedFixtures[0].finish : undefined}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {multiFinishOptions.map((finish) => (
+                    <SelectItem key={finish} value={finish} className="text-xs">
+                      {finish}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
           </div>
 
           <div className="grid grid-cols-2 gap-3">
             <Field label="CCT" htmlFor="multi-cct">
               <Select
-                value={selectedFixtures[0].cct}
-                onValueChange={(value) => patch({ cct: value }, "props:multi:cct")}
+                value={allSameCct ? selectedFixtures[0].cct : undefined}
+                onValueChange={(value) => {
+                  patch({ cct: value }, "props:multi:cct");
+                }}
               >
                 <SelectTrigger id="multi-cct" className="h-8 text-xs">
-                  <SelectValue placeholder="CCT" />
+                  <SelectValue placeholder={allSameCct ? selectedFixtures[0].cct : "Mixed"}>
+                    {allSameCct ? selectedFixtures[0].cct : undefined}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {CCT_OPTIONS.map((cct) => (
@@ -490,13 +771,23 @@ export function PropertiesPanel({
             </Field>
             <Field label="Symbol type" htmlFor="multi-symbol">
               <Select
-                value={selectedFixtures[0].symbol}
-                onValueChange={(value) =>
-                  patch({ symbol: value as SymbolType }, "props:multi:symbol")
-                }
+                value={allSameSymbol ? selectedFixtures[0].symbol : undefined}
+                onValueChange={(value) => {
+                  patch({ symbol: value as SymbolType }, "props:multi:symbol");
+                }}
               >
                 <SelectTrigger id="multi-symbol" className="h-8 text-xs">
-                  <SelectValue placeholder="Symbol" />
+                  <SelectValue
+                    placeholder={
+                      allSameSymbol
+                        ? formatSymbolLabel(selectedFixtures[0].symbol)
+                        : "Mixed"
+                    }
+                  >
+                    {allSameSymbol
+                      ? formatSymbolLabel(selectedFixtures[0].symbol)
+                      : undefined}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {SYMBOL_OPTIONS.map((option) => (
@@ -513,22 +804,65 @@ export function PropertiesPanel({
             </Field>
           </div>
 
-          <Field label="Drawing colour" htmlFor="multi-color">
-            <input
-              id="multi-color"
-              type="color"
-              value={
-                /^#[0-9a-fA-F]{6}$/.test(selectedFixtures[0].color)
-                  ? selectedFixtures[0].color
-                  : "#f59e0b"
-              }
-              onChange={(event) =>
-                patch({ color: event.target.value }, "props:multi:color")
-              }
-              className="h-8 w-full cursor-pointer rounded-md border bg-card p-1"
-              aria-label="Drawing colour for selection"
-            />
-          </Field>
+          <div className="space-y-2">
+            <Label className="text-[11px] text-muted-foreground">Drawing colour (all selected)</Label>
+            <div
+              className="grid grid-cols-5 gap-1 rounded-md border bg-card p-1.5"
+              data-testid="multi-fixture-palette-grid"
+            >
+              {FIXED_20_PALETTE.map((color) => {
+                const isSelected =
+                  selectedFixtures[0].color.toUpperCase() === color.hex.toUpperCase();
+                return (
+                  <button
+                    key={color.index}
+                    type="button"
+                    onClick={() => patch({ color: color.hex }, "props:multi:color")}
+                    title={`${color.index}. ${color.name} (${color.hex})`}
+                    aria-label={`Apply ${color.name} to all`}
+                    className={`group relative flex h-6 w-full items-center justify-center rounded text-[9px] font-bold transition-all hover:scale-105 ${
+                      isSelected
+                        ? "ring-2 ring-foreground ring-offset-1 z-10"
+                        : "border border-black/10 opacity-90 hover:opacity-100"
+                    }`}
+                    style={{
+                      backgroundColor: color.hex,
+                      color: color.darkText ? "#000000" : "#FFFFFF",
+                    }}
+                  >
+                    <span>{color.index}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-2 pt-0.5">
+              <input
+                id="multi-color"
+                type="color"
+                value={
+                  /^#[0-9a-fA-F]{6}$/.test(selectedFixtures[0].color)
+                    ? selectedFixtures[0].color
+                    : "#2563eb"
+                }
+                onChange={(event) =>
+                  patch({ color: event.target.value }, "props:multi:color")
+                }
+                className="h-7 w-10 cursor-pointer rounded-md border bg-card p-0.5"
+                aria-label="Drawing colour for selection"
+              />
+              <Input
+                value={selectedFixtures[0].color}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (/^#[0-9a-fA-F]{0,6}$/.test(value)) {
+                    patch({ color: value }, "props:multi:color");
+                  }
+                }}
+                className="h-7 flex-1 font-mono text-[11px] uppercase"
+                aria-label="Drawing colour hex for selection"
+              />
+            </div>
+          </div>
 
           <div className="grid grid-cols-2 gap-2">
             <Button type="button" size="sm" variant="outline" onClick={duplicateSelection}>
@@ -568,18 +902,6 @@ export function PropertiesPanel({
             <div className="flex justify-between gap-2">
               <dt className="text-muted-foreground">Fixtures</dt>
               <dd className="font-medium tabular-nums">{quantities.count}</dd>
-            </div>
-            <div className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">Automated</dt>
-              <dd className="font-medium tabular-nums text-amber-600">
-                {editor.doc.fixtures.filter((f) => f.isAutomated).length}
-              </dd>
-            </div>
-            <div className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">Connected load</dt>
-              <dd className="font-medium tabular-nums">
-                {formatWattage(quantities.wattage)}
-              </dd>
             </div>
           </dl>
         </div>
