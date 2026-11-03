@@ -3,6 +3,7 @@ import { Inter } from "next/font/google";
 import "./globals.css";
 import { AppShell } from "@/components/layout/app-shell";
 import { AuthProvider } from "@/lib/supabase/auth-context";
+import { AutoMigrationProvider } from "@/lib/supabase/auto-migration-context";
 
 const inter = Inter({
   variable: "--font-inter",
@@ -28,7 +29,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     >
       <body className="flex min-h-full flex-col">
         <AuthProvider>
-          <AppShell>{children}</AppShell>
+          <AutoMigrationProvider>
+            <AppShell>{children}</AppShell>
+          </AutoMigrationProvider>
         </AuthProvider>
       </body>
     </html>

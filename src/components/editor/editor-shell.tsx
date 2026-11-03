@@ -24,13 +24,28 @@ import {
   DeleteFloorDialog,
 } from "@/components/editor/floor-dialogs";
 import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import {
   ArrowLeftIcon,
   LayersIcon,
+  LightbulbIcon,
+  MagnetIcon,
+  MaximizeIcon,
   PanelLeftOpenIcon,
+  PanelRightCloseIcon,
+  PanelRightOpenIcon,
   PencilIcon,
   PlusIcon,
+  Redo2Icon,
   Share2Icon,
+  SlidersHorizontalIcon,
   Trash2Icon,
+  Undo2Icon,
+  XIcon,
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -121,8 +136,20 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
   const [activeAreaColor, setActiveAreaColor] = React.useState<string>("#2563EB");
   const [activeAreaOpacity, setActiveAreaOpacity] = React.useState<number>(0.18);
   const [leftSidebarOpen, setLeftSidebarOpen] = React.useState(true);
+  const [rightSidebarOpen, setRightSidebarOpen] = React.useState(true);
+  const [mobilePaletteOpen, setMobilePaletteOpen] = React.useState(false);
+  const [mobilePropertiesOpen, setMobilePropertiesOpen] = React.useState(false);
   const [renameFloorOpen, setRenameFloorOpen] = React.useState(false);
   const [deleteFloorOpen, setDeleteFloorOpen] = React.useState(false);
+
+  // Automatically close mobile palette drawer when a fixture is selected for placement
+  React.useEffect(() => {
+    if (editor.activeTypeId && editor.tool === "place") {
+      queueMicrotask(() => {
+        setMobilePaletteOpen(false);
+      });
+    }
+  }, [editor.activeTypeId, editor.tool]);
 
   const activeEntry = editor.activeTypeId
     ? getCatalogEntry(editor.activeTypeId) ?? null
@@ -142,19 +169,19 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
   return (
     <div
       data-editor-root
-      className="-mx-4 -my-6 flex flex-col overflow-y-auto border bg-background lg:-mx-8 lg:h-[calc(100svh-3.5rem)] lg:overflow-hidden"
+      className="flex h-[calc(100svh-3.5rem)] w-full flex-col overflow-hidden bg-background"
     >
       {/* ── Editor header ──────────────────────────────────────────────── */}
-      <header className="sticky top-0 z-20 flex h-12 shrink-0 items-center justify-between border-b bg-background/95 px-3 backdrop-blur lg:static relative">
-        <div className="flex min-w-0 items-center gap-2 text-sm z-10">
-          <Button asChild variant="ghost" size="sm" title="Back to projects" className="h-7 px-2 text-xs gap-1">
+      <header className="relative z-20 flex h-12 shrink-0 items-center justify-between border-b bg-background/95 px-3 backdrop-blur">
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2 text-sm z-10">
+          <Button asChild variant="ghost" size="sm" title="Back to projects" className="h-7 px-1.5 sm:px-2 text-xs gap-1">
             <Link href="/projects" onClick={() => editor.flushAutosave()}>
               <ArrowLeftIcon className="size-3.5" />
               <span className="hidden sm:inline">Projects</span>
             </Link>
           </Button>
 
-          <span className="max-w-24 truncate font-semibold sm:max-w-40 md:max-w-52">
+          <span className="max-w-20 sm:max-w-36 md:max-w-48 truncate font-semibold">
             {project.name}
           </span>
           <span className="text-muted-foreground">/</span>
@@ -168,7 +195,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
             >
               <SelectTrigger
                 size="sm"
-                className="h-7 min-w-24 sm:min-w-28 md:min-w-32 gap-1 text-xs font-medium"
+                className="h-7 min-w-20 sm:min-w-28 md:min-w-32 gap-1 text-xs font-medium"
                 aria-label="Switch floor"
               >
                 <LayersIcon className="size-3.5 text-muted-foreground" />
@@ -186,7 +213,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
               </SelectContent>
             </Select>
           ) : (
-            <span className="text-xs font-medium text-foreground">{floor.name}</span>
+            <span className="text-xs font-medium text-foreground truncate max-w-20 sm:max-w-none">{floor.name}</span>
           )}
 
           {/* Floor actions: Rename, Add Floor, Delete Floor */}
@@ -233,10 +260,10 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           </div>
         </div>
 
-        {/* Center: Drawing Editor Toolbar horizontally centered across the ENTIRE editor page/header */}
+        {/* Center: Drawing Editor Toolbar horizontally centered across the ENTIRE editor page/header on desktop */}
         <div
           data-testid="header-centered-toolbar-container"
-          className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 flex items-center justify-center max-w-[calc(100%-200px)] sm:max-w-[calc(100%-280px)] md:max-w-[calc(100%-380px)]"
+          className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 hidden lg:flex items-center justify-center max-w-[calc(100%-380px)]"
         >
           <div className="pointer-events-auto flex items-center">
             <DrawingToolsBar
@@ -251,18 +278,52 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           </div>
         </div>
 
-        <div className="ml-auto flex items-center gap-2 z-10 shrink-0">
+        <div className="ml-auto flex items-center gap-1.5 sm:gap-2 z-10 shrink-0">
+          {/* Tablet right sidebar toggle */}
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            onClick={() => setRightSidebarOpen((v) => !v)}
+            title={rightSidebarOpen ? "Collapse properties panel" : "Expand properties panel"}
+            className="hidden md:inline-flex lg:hidden text-muted-foreground"
+          >
+            {rightSidebarOpen ? (
+              <PanelRightCloseIcon className="size-3.5" />
+            ) : (
+              <PanelRightOpenIcon className="size-3.5" />
+            )}
+          </Button>
+
           <ExportCenterDialog
             project={currentProject}
             defaultFloorId={floor.id}
             trigger={
-              <Button size="sm" variant="outline" className="h-7 gap-1 text-xs">
-                <Share2Icon className="size-3.5" /> Export PPTX / PDF
+              <Button size="sm" variant="outline" className="h-7 gap-1 text-xs px-2 sm:px-2.5">
+                <Share2Icon className="size-3.5" />
+                <span className="hidden sm:inline">Export PPTX / PDF</span>
+                <span className="sm:hidden">Export</span>
               </Button>
             }
           />
         </div>
       </header>
+
+      {/* ── Responsive Subheader Toolbar for Tablet & Mobile (< lg) ───────── */}
+      <div
+        data-testid="responsive-sub-toolbar"
+        className="flex lg:hidden w-full border-b bg-card/95 backdrop-blur px-2 py-1 overflow-x-auto scrollbar-none items-center justify-start sm:justify-center gap-1 shrink-0 z-10"
+      >
+        <DrawingToolsBar
+          editor={editor}
+          activeAreaColor={activeAreaColor}
+          onActiveAreaColorChange={setActiveAreaColor}
+          activeAreaOpacity={activeAreaOpacity}
+          onActiveAreaOpacityChange={setActiveAreaOpacity}
+          backgroundOpacity={backgroundOpacity}
+          onBackgroundOpacityChange={handleBackgroundOpacityChange}
+        />
+      </div>
 
       {/* Dialogs for Floor Lifecycle */}
       <RenameFloorDialog
@@ -278,15 +339,17 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
         onOpenChange={setDeleteFloorOpen}
       />
 
-      {/* ── Panels ─────────────────────────────────────────────────────── */}
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      {/* ── Main Workspace & Panels ─────────────────────────────────────── */}
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row relative overflow-hidden">
+        {/* Left Side Panel (Desktop & Tablet) */}
         <aside
-          className={`shrink-0 bg-card transition-all duration-300 ease-in-out ${leftSidebarOpen
-              ? "w-full border-b opacity-100 lg:h-full lg:w-64 lg:overflow-y-auto lg:border-b-0 lg:border-r"
-              : "max-h-0 w-full overflow-hidden border-0 p-0 opacity-0 pointer-events-none lg:max-h-none lg:h-full lg:w-0"
-            }`}
+          className={`hidden md:block shrink-0 bg-card transition-all duration-300 ease-in-out ${
+            leftSidebarOpen
+              ? "h-full w-56 lg:w-64 overflow-y-auto border-r opacity-100"
+              : "h-full w-0 overflow-hidden border-0 p-0 opacity-0 pointer-events-none"
+          }`}
         >
-          <div className="w-full lg:w-64">
+          <div className="w-56 lg:w-64">
             <FixturePalette
               editor={editor}
               backgroundOpacity={backgroundOpacity}
@@ -296,13 +359,15 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           </div>
         </aside>
 
-        <main className="relative h-[55vh] min-h-[320px] w-full min-w-0 flex-1 transition-all duration-300 ease-in-out lg:h-full">
+        {/* Center Drawing Canvas */}
+        <main className="relative flex-1 min-w-0 h-full overflow-hidden">
+          {/* Tablet & Desktop left sidebar toggle when closed */}
           {!leftSidebarOpen && (
             <Button
               type="button"
               variant="outline"
               size="icon-xs"
-              className="absolute left-2.5 top-2.5 z-20 h-7 w-7 rounded-md border bg-card/95 shadow-sm backdrop-blur hover:bg-muted"
+              className="hidden md:flex absolute left-2.5 top-2.5 z-20 h-7 w-7 rounded-md border bg-card/95 shadow-sm backdrop-blur hover:bg-muted"
               onClick={(e) => {
                 e.stopPropagation();
                 setLeftSidebarOpen(true);
@@ -315,6 +380,40 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
             </Button>
           )}
 
+          {/* Tablet & Desktop right sidebar toggle when closed */}
+          {!rightSidebarOpen && (
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-xs"
+              className="hidden md:flex absolute right-2.5 top-2.5 z-20 h-7 w-7 rounded-md border bg-card/95 shadow-sm backdrop-blur hover:bg-muted"
+              onClick={(e) => {
+                e.stopPropagation();
+                setRightSidebarOpen(true);
+              }}
+              onMouseDown={(e) => e.stopPropagation()}
+              title="Show right sidebar"
+              aria-label="Show right sidebar"
+            >
+              <PanelRightOpenIcon className="size-3.5" />
+            </Button>
+          )}
+
+          {/* Floating placement guidance pill on mobile/tablet */}
+          {editor.tool === "place" && activeEntry && (
+            <div className="absolute top-2 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-full border bg-amber-500/95 px-3 py-1 text-xs font-medium text-white shadow-md backdrop-blur pointer-events-auto">
+              <span>Tap canvas to place {activeEntry.model}</span>
+              <button
+                type="button"
+                onClick={() => editor.setTool("select")}
+                className="rounded-full bg-black/20 p-0.5 hover:bg-black/30"
+                aria-label="Cancel placement"
+              >
+                <XIcon className="size-3" />
+              </button>
+            </div>
+          )}
+
           <PlanCanvas
             editor={editor}
             activeEntry={activeEntry}
@@ -324,14 +423,143 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           />
         </main>
 
-        <aside className="w-full shrink-0 border-t bg-card lg:h-full lg:w-72 lg:overflow-y-auto lg:border-t-0 lg:border-l">
-          <PropertiesPanel
-            editor={editor}
-            floorName={floor.name}
-            projectName={currentProject.name}
-            project={currentProject}
-          />
+        {/* Right Side Panel (Desktop & Tablet) */}
+        <aside
+          className={`hidden md:block shrink-0 bg-card transition-all duration-300 ease-in-out ${
+            rightSidebarOpen
+              ? "h-full w-60 lg:w-72 overflow-y-auto border-l opacity-100"
+              : "h-full w-0 overflow-hidden border-0 p-0 opacity-0 pointer-events-none"
+          }`}
+        >
+          <div className="w-60 lg:w-72">
+            <PropertiesPanel
+              editor={editor}
+              floorName={floor.name}
+              projectName={currentProject.name}
+              project={currentProject}
+              onClose={() => setRightSidebarOpen(false)}
+            />
+          </div>
         </aside>
+      </div>
+
+      {/* ── Mobile Drawers (Bottom Sheets on < md screens) ──────────────── */}
+      <Sheet open={mobilePaletteOpen} onOpenChange={setMobilePaletteOpen}>
+        <SheetContent side="bottom" className="h-[75vh] max-h-[550px] p-0 flex flex-col rounded-t-xl z-50">
+          <SheetHeader className="px-4 py-2.5 border-b shrink-0">
+            <SheetTitle className="text-sm font-semibold flex items-center gap-2">
+              <LightbulbIcon className="size-4 text-amber-500" />
+              Fixture Library & Floor Plan
+            </SheetTitle>
+          </SheetHeader>
+          <div className="flex-1 overflow-y-auto p-2">
+            <FixturePalette
+              editor={editor}
+              backgroundOpacity={backgroundOpacity}
+              onBackgroundOpacityChange={handleBackgroundOpacityChange}
+              onCloseSidebar={() => setMobilePaletteOpen(false)}
+            />
+          </div>
+        </SheetContent>
+      </Sheet>
+
+      <Sheet open={mobilePropertiesOpen} onOpenChange={setMobilePropertiesOpen}>
+        <SheetContent side="bottom" className="h-[75vh] max-h-[550px] p-0 flex flex-col rounded-t-xl z-50">
+          <SheetHeader className="px-4 py-2.5 border-b shrink-0">
+            <SheetTitle className="text-sm font-semibold flex items-center gap-2">
+              <SlidersHorizontalIcon className="size-4 text-blue-500" />
+              Properties & Alignment
+            </SheetTitle>
+          </SheetHeader>
+          <div className="flex-1 overflow-y-auto p-2">
+            <PropertiesPanel
+              editor={editor}
+              floorName={floor.name}
+              projectName={currentProject.name}
+              project={currentProject}
+              onClose={() => setMobilePropertiesOpen(false)}
+            />
+          </div>
+        </SheetContent>
+      </Sheet>
+
+      {/* ── Mobile Bottom Navigation Bar (< md screens) ─────────────────── */}
+      <div className="flex md:hidden h-11 shrink-0 items-center justify-between border-t bg-card px-2 gap-1 z-20">
+        <Button
+          type="button"
+          variant={editor.tool === "place" ? "secondary" : "outline"}
+          size="sm"
+          onClick={() => setMobilePaletteOpen(true)}
+          className="h-7 gap-1 text-[11px] px-2 flex-1 relative border-amber-500/30"
+        >
+          <LightbulbIcon className="size-3.5 text-amber-500" />
+          <span>Fixtures</span>
+          {editor.tool === "place" && (
+            <span className="size-2 rounded-full bg-amber-500 absolute top-1 right-1" />
+          )}
+        </Button>
+
+        <Button
+          type="button"
+          variant={(editor.selection.length > 0 || editor.selectedAreaId) ? "secondary" : "outline"}
+          size="sm"
+          onClick={() => setMobilePropertiesOpen(true)}
+          className="h-7 gap-1 text-[11px] px-2 flex-1 relative border-blue-500/30"
+        >
+          <SlidersHorizontalIcon className="size-3.5 text-blue-500" />
+          <span>Properties</span>
+          {editor.selection.length > 0 && (
+            <span className="rounded-full bg-primary text-[9px] px-1 text-white font-mono leading-tight">
+              {editor.selection.length}
+            </span>
+          )}
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          onClick={editor.toggleSnap}
+          title="Toggle magnetic snapping"
+          className={`h-7 w-7 ${editor.snapEnabled ? "text-amber-600 bg-amber-500/10" : "text-muted-foreground"}`}
+        >
+          <MagnetIcon className="size-3" />
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          onClick={editor.fitToScreen}
+          title="Fit plan to screen"
+          className="h-7 w-7 text-muted-foreground hover:text-foreground"
+        >
+          <MaximizeIcon className="size-3" />
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          onClick={editor.undo}
+          disabled={!editor.undoAvailable}
+          title="Undo"
+          className="h-7 w-7 text-muted-foreground disabled:opacity-40"
+        >
+          <Undo2Icon className="size-3" />
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          onClick={editor.redo}
+          disabled={!editor.redoAvailable}
+          title="Redo"
+          className="h-7 w-7 text-muted-foreground disabled:opacity-40"
+        >
+          <Redo2Icon className="size-3" />
+        </Button>
       </div>
 
       <EditorStatusBar editor={editor} />

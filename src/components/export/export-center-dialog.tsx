@@ -203,7 +203,7 @@ export function ExportCenterDialog({
           {/* ── Format selection ────────────────────────────────────────── */}
           <div className="flex flex-col gap-2">
             <Label className="text-xs font-semibold">Output Format</Label>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <button
                 type="button"
                 onClick={() => setFormat("pdf")}
@@ -279,7 +279,7 @@ export function ExportCenterDialog({
           {/* ── Title Block Metadata ────────────────────────────────────── */}
           <div className="flex flex-col gap-2">
             <Label className="text-xs font-semibold">Title Block & Presentation Metadata</Label>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <div className="flex flex-col gap-1">
                 <span className="text-[10px] text-muted-foreground">Client Name</span>
                 <Input

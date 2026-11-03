@@ -80,9 +80,10 @@ function ProjectActions({ project }: { project: Project }) {
           variant="outline"
           onClick={openEditor}
           title="Open the lighting plan editor"
+          aria-label="Open editor"
         >
           <PencilRulerIcon aria-hidden />
-          Open editor
+          <span className="hidden sm:inline">Open editor</span>
         </Button>
         <Button
           type="button"
@@ -90,9 +91,10 @@ function ProjectActions({ project }: { project: Project }) {
           variant="ghost"
           onClick={addFloor}
           title="Add another floor and edit it"
+          aria-label="Add floor"
         >
           <PlusIcon aria-hidden />
-          Floor
+          <span className="hidden sm:inline">Floor</span>
         </Button>
         <Button
           type="button"

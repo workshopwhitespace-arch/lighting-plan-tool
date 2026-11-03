@@ -140,4 +140,5 @@
  */
 main:has(> [data-editor-root]) {
   max-width: none;
+  padding: 0;
 }

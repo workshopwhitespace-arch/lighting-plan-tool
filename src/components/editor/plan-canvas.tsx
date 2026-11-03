@@ -25,6 +25,7 @@ import {
   snapPointToAreaShapes,
   snapPolygonMoveToAreaShapes,
 } from "@/lib/editor/area-snapping";
+import { snapLinePoint } from "@/lib/editor/line-snapping";
 import {
   computeSnapAndGuides,
   type AlignmentGuide,
@@ -456,6 +457,78 @@ export function PlanCanvas({
     return () => element.removeEventListener("wheel", onWheel);
   }, [viewport, setViewport]);
 
+  /* ── Multi-touch pinch zoom & two-finger pan for tablets and mobile ──── */
+
+  const touchRef = React.useRef<{ dist: number; midX: number; midY: number } | null>(null);
+
+  React.useEffect(() => {
+    const element = wrapRef.current;
+    const svg = svgRef.current;
+    if (!element || !svg) return;
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        const midX = (t1.clientX + t2.clientX) / 2;
+        const midY = (t1.clientY + t2.clientY) / 2;
+        touchRef.current = { dist, midX, midY };
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2 && touchRef.current) {
+        e.preventDefault();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        const midX = (t1.clientX + t2.clientX) / 2;
+        const midY = (t1.clientY + t2.clientY) / 2;
+        const rect = svg.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        const dxPixels = touchRef.current.midX - midX;
+        const dyPixels = touchRef.current.midY - midY;
+
+        let factor = 1;
+        if (touchRef.current.dist > 0 && dist > 0) {
+          factor = touchRef.current.dist / dist;
+        }
+
+        const anchor = clientToPlan(midX, midY, rect, viewport);
+        let nextVp = panBy(viewport, dxPixels, dyPixels, {
+          width: rect.width,
+          height: rect.height,
+        });
+        if (Math.abs(factor - 1) > 0.005) {
+          nextVp = zoomAt(nextVp, factor, anchor);
+        }
+        setViewport(nextVp);
+        touchRef.current = { dist, midX, midY };
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        touchRef.current = null;
+      }
+    };
+
+    element.addEventListener("touchstart", onTouchStart, { passive: false });
+    element.addEventListener("touchmove", onTouchMove, { passive: false });
+    element.addEventListener("touchend", onTouchEnd);
+    element.addEventListener("touchcancel", onTouchEnd);
+
+    return () => {
+      element.removeEventListener("touchstart", onTouchStart);
+      element.removeEventListener("touchmove", onTouchMove);
+      element.removeEventListener("touchend", onTouchEnd);
+      element.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [viewport, setViewport]);
+
   /* ── Helpers ─────────────────────────────────────────────────────────── */
 
   const svgPoint = React.useCallback(
@@ -678,8 +751,17 @@ export function PlanCanvas({
 
     // Line Tool
     if (tool === "line") {
-      const startPlanX = point.x;
-      const startPlanY = point.y;
+      const planPerPixel = rect.width > 0 ? viewport.width / rect.width : 1;
+      const snapStart = snapLinePoint({
+        point,
+        fixtures: doc.fixtures,
+        areas: doc.areas ?? [],
+        planPerPixel,
+        snapEnabled: !event.shiftKey,
+      });
+      const startPlanX = snapStart.point.x;
+      const startPlanY = snapStart.point.y;
+      setActiveGuides(snapStart.guides);
       dragRef.current = {
         kind: "draw-line",
         startX: event.clientX,
@@ -808,6 +890,22 @@ export function PlanCanvas({
             });
             setActiveGuides(snapResult.guides);
           }
+        } else if (tool === "line") {
+          const pt = svgPoint(clientX, clientY);
+          const rect = svgRef.current?.getBoundingClientRect();
+          if (rect && rect.width > 0) {
+            const planPerPixel = viewport.width / rect.width;
+            const snapResult = snapLinePoint({
+              point: pt,
+              fixtures: doc.fixtures,
+              areas: doc.areas ?? [],
+              planPerPixel,
+              snapEnabled,
+            });
+            setActiveGuides(snapResult.guides);
+          } else {
+            setActiveGuides((prev) => (prev.length > 0 ? [] : prev));
+          }
         } else if (tool === "place" && activeEntry) {
           const rawPoint = svgPoint(clientX, clientY);
           const rect = svgRef.current?.getBoundingClientRect();
@@ -890,12 +988,22 @@ export function PlanCanvas({
         drag.currentY = clientY;
         drag.moved = true;
         const current = clientToPlan(clientX, clientY, drag.rect, viewport);
+        const planPerPixel = drag.rect.width > 0 ? viewport.width / drag.rect.width : 1;
+        const snapResult = snapLinePoint({
+          point: current,
+          startPoint: { x: drag.startPlanX, y: drag.startPlanY },
+          fixtures: doc.fixtures,
+          areas: doc.areas ?? [],
+          planPerPixel,
+          snapEnabled,
+        });
         setDrawLineData({
           x1: drag.startPlanX,
           y1: drag.startPlanY,
-          x2: current.x,
-          y2: current.y,
+          x2: snapResult.point.x,
+          y2: snapResult.point.y,
         });
+        setActiveGuides(snapResult.guides);
         return;
       }
 
@@ -970,10 +1078,28 @@ export function PlanCanvas({
         if (drag.moved && drag.initialArea.points && drag.initialArea.points.length >= 2) {
           const p0 = drag.initialArea.points[0];
           const p1 = drag.initialArea.points[1];
+          const planPerPixel = drag.rect.width > 0 ? viewport.width / drag.rect.width : 1;
+
+          const unconstrained =
+            drag.handleType === "start"
+              ? { x: p0.x + rawDx, y: p0.y + rawDy }
+              : { x: p1.x + rawDx, y: p1.y + rawDy };
+          const fixedPoint = drag.handleType === "start" ? p1 : p0;
+
+          const snapResult = snapLinePoint({
+            point: unconstrained,
+            startPoint: fixedPoint,
+            fixtures: doc.fixtures,
+            areas: drag.baseDoc.areas ?? [],
+            ignoreAreaId: drag.areaId,
+            planPerPixel,
+            snapEnabled,
+          });
+
           const newPoints =
             drag.handleType === "start"
-              ? [{ x: p0.x + rawDx, y: p0.y + rawDy }, p1]
-              : [p0, { x: p1.x + rawDx, y: p1.y + rawDy }];
+              ? [snapResult.point, p1]
+              : [p0, snapResult.point];
           const minX = Math.min(newPoints[0].x, newPoints[1].x);
           const minY = Math.min(newPoints[0].y, newPoints[1].y);
           const width = Math.abs(newPoints[0].x - newPoints[1].x);
@@ -986,6 +1112,7 @@ export function PlanCanvas({
             height,
           });
           previewInteraction(nextDoc);
+          setActiveGuides(snapResult.guides);
         }
         return;
       }
@@ -1328,13 +1455,24 @@ export function PlanCanvas({
       setActiveGuides([]);
       if (!cancelled) {
         const current = clientToPlan(event.clientX, event.clientY, drag.rect, viewport);
-        const dx = current.x - drag.startPlanX;
-        const dy = current.y - drag.startPlanY;
+        const planPerPixel = drag.rect.width > 0 ? viewport.width / drag.rect.width : 1;
+        const snapResult = snapLinePoint({
+          point: current,
+          startPoint: { x: drag.startPlanX, y: drag.startPlanY },
+          fixtures: doc.fixtures,
+          areas: doc.areas ?? [],
+          planPerPixel,
+          snapEnabled: !event.shiftKey,
+        });
+        const finalEndX = snapResult.point.x;
+        const finalEndY = snapResult.point.y;
+        const dx = finalEndX - drag.startPlanX;
+        const dy = finalEndY - drag.startPlanY;
         const length = Math.hypot(dx, dy);
         if (length >= 5) {
           const strokeW = editor.activeLineThickness ?? 3;
-          const minX = Math.min(drag.startPlanX, current.x);
-          const minY = Math.min(drag.startPlanY, current.y);
+          const minX = Math.min(drag.startPlanX, finalEndX);
+          const minY = Math.min(drag.startPlanY, finalEndY);
           const newLineArea: AreaShape = {
             id: createAreaId(),
             type: "line",
@@ -1344,12 +1482,12 @@ export function PlanCanvas({
             height: Math.abs(dy),
             points: [
               { x: drag.startPlanX, y: drag.startPlanY },
-              { x: current.x, y: current.y },
+              { x: finalEndX, y: finalEndY },
             ],
             color: activeAreaColor,
-            opacity: activeAreaOpacity,
+            opacity: 1.0,
             strokeWidth: strokeW,
-            strokeOpacity: activeAreaOpacity,
+            strokeOpacity: 1.0,
             fixtureIds: [],
           };
           addArea(newLineArea);

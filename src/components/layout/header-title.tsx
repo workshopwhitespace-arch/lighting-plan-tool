@@ -15,7 +15,7 @@ function HeaderTitleText() {
 
   return (
     <div className="flex min-w-0 items-center gap-2">
-      <h1 className="truncate text-sm font-semibold tracking-tight text-foreground">
+      <h1 className="truncate max-w-[130px] sm:max-w-none text-sm font-semibold tracking-tight text-foreground">
         {title}
       </h1>
     </div>
@@ -27,7 +27,7 @@ export function HeaderTitle() {
     <Suspense
       fallback={
         <div className="flex min-w-0 items-center gap-2">
-          <h1 className="truncate text-sm font-semibold tracking-tight text-foreground">
+          <h1 className="truncate max-w-[130px] sm:max-w-none text-sm font-semibold tracking-tight text-foreground">
             Lumen Plan
           </h1>
         </div>

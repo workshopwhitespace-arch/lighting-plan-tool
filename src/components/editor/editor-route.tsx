@@ -13,14 +13,17 @@ import { useParams, useRouter } from "next/navigation";
 /** Loading skeleton shown while the local project store hydrates. */
 function EditorLoading() {
   return (
-    <div className="-mx-4 -my-6 flex h-[calc(100svh-3.5rem)] flex-col border bg-background lg:-mx-8">
+    <div
+      data-editor-root
+      className="flex h-[calc(100svh-3.5rem)] w-full flex-col overflow-hidden bg-background"
+    >
       <div className="flex h-12 shrink-0 items-center gap-3 border-b px-3">
         <Skeleton className="h-7 w-24" />
         <Skeleton className="h-7 w-40" />
         <Skeleton className="ml-auto h-5 w-28" />
       </div>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <div className="w-full space-y-3 border-b p-4 lg:w-64 lg:border-r">
+        <div className="hidden lg:block w-64 space-y-3 border-r p-4">
           <Skeleton className="h-4 w-20" />
           <Skeleton className="h-8 w-full" />
           <Skeleton className="h-8 w-full" />
@@ -30,7 +33,7 @@ function EditorLoading() {
         <div className="flex min-h-[320px] flex-1 items-center justify-center p-6">
           <Skeleton className="h-full w-full" />
         </div>
-        <div className="w-full space-y-3 border-t p-4 lg:w-72 lg:border-t-0 lg:border-l">
+        <div className="hidden lg:block w-72 space-y-3 border-l p-4">
           <Skeleton className="h-4 w-24" />
           <Skeleton className="h-16 w-full" />
           <Skeleton className="h-8 w-full" />

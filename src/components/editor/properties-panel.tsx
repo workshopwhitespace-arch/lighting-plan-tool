@@ -37,6 +37,7 @@ import {
   CrosshairIcon,
   LayersIcon,
   MousePointerClickIcon,
+  PanelRightCloseIcon,
   RotateCcwIcon,
   SquareIcon,
   Trash2Icon,
@@ -120,12 +121,14 @@ export interface PropertiesPanelProps {
   floorName: string;
   projectName: string;
   project?: Project;
+  onClose?: () => void;
 }
 
 export function PropertiesPanel({
   editor,
   floorName,
   projectName,
+  onClose,
 }: PropertiesPanelProps) {
   const {
     selectedFixtures,
@@ -227,9 +230,24 @@ export function PropertiesPanel({
     <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4">
       {/* ── Selection header ───────────────────────────────────────────── */}
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          Properties
-        </h3>
+        <div className="flex items-center gap-1.5">
+          {onClose && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={onClose}
+              title="Close properties panel"
+              aria-label="Close properties panel"
+              className="h-6 w-6"
+            >
+              <PanelRightCloseIcon className="size-3.5" />
+            </Button>
+          )}
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Properties
+          </h3>
+        </div>
         {selection.length > 0 ? (
           <Badge variant="secondary" className="text-[10px]">
             {selection.length} selected

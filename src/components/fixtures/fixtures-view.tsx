@@ -466,19 +466,19 @@ export function FixturesView() {
       {/* ── Top controls bar ────────────────────────────────────────── */}
       <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-64">
+          <div className="relative w-full sm:w-64">
             <SearchIcon className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
             <Input
               type="text"
               placeholder="Search model, series, wattage..."
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              className="h-9 pl-9 text-xs"
+              className="h-9 pl-9 text-xs w-full"
             />
           </div>
 
           <Select value={seriesFilter} onValueChange={setSeriesFilter}>
-            <SelectTrigger size="sm" className="h-9 w-44 text-xs" aria-label="Filter by series">
+            <SelectTrigger size="sm" className="h-9 w-full sm:w-44 text-xs" aria-label="Filter by series">
               <FilterIcon className="mr-1.5 size-3.5 text-muted-foreground" />
               <SelectValue placeholder="All Series" />
             </SelectTrigger>
@@ -495,7 +495,7 @@ export function FixturesView() {
           </Select>
 
           <Select value={symbolFilter} onValueChange={setSymbolFilter}>
-            <SelectTrigger size="sm" className="h-9 w-44 text-xs" aria-label="Filter by symbol">
+            <SelectTrigger size="sm" className="h-9 w-full sm:w-44 text-xs" aria-label="Filter by symbol">
               <SelectValue placeholder="All Symbols" />
             </SelectTrigger>
             <SelectContent>
@@ -510,7 +510,7 @@ export function FixturesView() {
             </SelectContent>
           </Select>
 
-          <div className="flex rounded-lg border bg-muted/40 p-0.5">
+          <div className="flex flex-wrap sm:flex-nowrap rounded-lg border bg-muted/40 p-0.5">
             <button
               type="button"
               onClick={() => setStatusFilter("active")}
@@ -548,14 +548,14 @@ export function FixturesView() {
         </div>
 
         <div className="flex items-center gap-2">
-          <Button type="button" size="sm" onClick={openAdd} className="text-xs">
+          <Button type="button" size="sm" onClick={openAdd} className="text-xs w-full sm:w-auto">
             <PlusIcon className="size-4" /> Add Fixture
           </Button>
         </div>
       </div>
 
       {/* ── Table / Catalog List ────────────────────────────────────── */}
-      <div className="overflow-hidden rounded-lg border bg-card shadow-sm">
+      <div className="overflow-x-auto rounded-lg border bg-card shadow-sm">
         <Table>
           <TableHeader>
             <TableRow className="bg-muted/50 hover:bg-muted/50">

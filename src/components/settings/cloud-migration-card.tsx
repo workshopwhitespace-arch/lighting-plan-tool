@@ -10,98 +10,73 @@ import {
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/lib/supabase/auth-context";
-import {
-  inspectLocalData,
-  migrateLocalDataToSupabase,
-  clearLocalDataAfterMigration,
-  formatSupabaseError,
-  type LocalDataInventory,
-  type MigrationProgress,
-  type MigrationResult,
-} from "@/lib/supabase/migration";
+import { useAutoMigration } from "@/lib/supabase/auto-migration-context";
+import { clearLocalDataAfterMigration } from "@/lib/supabase/migration";
 import {
   AlertCircleIcon,
   CheckCircle2Icon,
   CloudIcon,
   CloudUploadIcon,
   DatabaseIcon,
-  FolderSyncIcon,
   Loader2Icon,
   RefreshCwIcon,
   Trash2Icon,
 } from "lucide-react";
 
+const STAGE_LABELS: Record<string, string> = {
+  checking: "Checking local workspace",
+  pending: "Migration pending",
+  "migrating-projects": "Migrating projects",
+  "migrating-floors": "Migrating floors",
+  "migrating-fixtures": "Migrating fixtures",
+  "uploading-drawings": "Uploading drawings",
+  "migrating-library": "Migrating custom fixture library",
+  verifying: "Verifying cloud data",
+  completed: "Migration completed",
+  "completed-with-failures": "Migration completed with failures",
+  idle: "Idle",
+};
+
 export function CloudMigrationCard() {
   const { user, isCloudConfigured } = useAuth();
-  const [inventory, setInventory] = React.useState<LocalDataInventory | null>(null);
-  const [isLoadingInventory, setIsLoadingInventory] = React.useState(true);
-  const [isMigrating, setIsMigrating] = React.useState(false);
-  const [progress, setProgress] = React.useState<MigrationProgress | null>(null);
-  const [result, setResult] = React.useState<MigrationResult | null>(null);
+  const {
+    status,
+    isChecking,
+    isMigrating,
+    inventory,
+    progress,
+    result,
+    failedItems,
+    migratedItemCount,
+    totalItemCount,
+    errorMessage,
+    checkStatus,
+    retryFailedItems,
+  } = useAutoMigration();
+
   const [showClearConfirm, setShowClearConfirm] = React.useState(false);
   const [localCleared, setLocalCleared] = React.useState(false);
-
-  const scanInventory = React.useCallback(async () => {
-    setIsLoadingInventory(true);
-    try {
-      const data = await inspectLocalData();
-      setInventory(data);
-    } finally {
-      setIsLoadingInventory(false);
-    }
-  }, []);
-
-  React.useEffect(() => {
-    let active = true;
-    inspectLocalData()
-      .then((data) => {
-        if (active) setInventory(data);
-      })
-      .finally(() => {
-        if (active) setIsLoadingInventory(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const handleStartMigration = async (retryIds?: string[]) => {
-    setIsMigrating(true);
-    setResult(null);
-    try {
-      const res = await migrateLocalDataToSupabase((p) => {
-        setProgress(p);
-      }, retryIds);
-      setResult(res);
-      await scanInventory();
-    } catch (err) {
-      const formatted = formatSupabaseError("migration pipeline", err);
-      setResult({
-        success: false,
-        migratedCounts: { projects: 0, floors: 0, fixtures: 0, drawings: 0, library: 0 },
-        skippedExistingCounts: { projects: 0, drawings: 0, library: 0 },
-        failedItems: [
-          {
-            id: "system",
-            type: "project",
-            name: "Migration Execution",
-            ...formatted,
-          },
-        ],
-        verified: false,
-      });
-    } finally {
-      setIsMigrating(false);
-    }
-  };
 
   const handleClearLocalData = async () => {
     await clearLocalDataAfterMigration();
     setLocalCleared(true);
     setShowClearConfirm(false);
-    await scanInventory();
+    await checkStatus();
   };
+
+  const isWorking =
+    isMigrating ||
+    isChecking ||
+    status === "checking" ||
+    status === "pending" ||
+    status === "migrating-projects" ||
+    status === "migrating-floors" ||
+    status === "migrating-fixtures" ||
+    status === "uploading-drawings" ||
+    status === "migrating-library" ||
+    status === "verifying";
+
+  const stageDisplay = STAGE_LABELS[status] || status;
 
   return (
     <Card className="ring-border">
@@ -116,18 +91,18 @@ export function CloudMigrationCard() {
                 Cloud Synchronization & Migration
               </CardTitle>
               <CardDescription className="text-xs">
-                Safely transfer projects, fixture configurations, and architectural drawings from this browser into Supabase PostgreSQL and private Cloud Storage.
+                Automatically transfers projects, fixture configurations, and architectural drawings from this browser into Supabase PostgreSQL and private Cloud Storage.
               </CardDescription>
             </div>
           </div>
           <Button
             variant="outline"
             size="sm"
-            onClick={scanInventory}
-            disabled={isLoadingInventory || isMigrating}
+            onClick={checkStatus}
+            disabled={isWorking}
             className="h-8 gap-1.5 text-xs"
           >
-            <RefreshCwIcon className={`size-3.5 ${isLoadingInventory ? "animate-spin" : ""}`} />
+            <RefreshCwIcon className={`size-3.5 ${isWorking ? "animate-spin" : ""}`} />
             Scan Storage
           </Button>
         </div>
@@ -188,69 +163,79 @@ export function CloudMigrationCard() {
           <div className="flex items-center justify-between rounded-lg border border-border bg-muted/40 p-3 text-xs">
             <div className="flex items-center gap-2 text-muted-foreground">
               <CloudIcon className="size-4 text-amber-600" />
-              <span>Supabase Cloud is configured. Sign in to sync your local data.</span>
+              <span>Supabase Cloud is configured. Sign in to automatically sync your local data.</span>
             </div>
           </div>
         ) : null}
 
-        {/* Progress bar during migration */}
-        {isMigrating && progress && (
+        {/* Live Automatic Migration Progress */}
+        {isWorking && (
           <div className="flex flex-col gap-2 rounded-lg border border-amber-200 bg-amber-50/50 p-3.5 text-xs">
             <div className="flex items-center justify-between text-xs font-semibold text-amber-950">
               <span className="flex items-center gap-2">
                 <Loader2Icon className="size-4 animate-spin text-amber-600" />
-                Migrating: {progress.currentName}
+                {stageDisplay}
               </span>
-              <span>{progress.percent}%</span>
+              <span>{progress?.percent ?? 0}%</span>
             </div>
             <div className="h-2 w-full overflow-hidden rounded-full bg-amber-200/60">
               <div
                 className="h-full bg-amber-500 transition-all duration-300"
-                style={{ width: `${progress.percent}%` }}
+                style={{ width: `${progress?.percent ?? 0}%` }}
               />
             </div>
-            <span className="text-[11px] text-muted-foreground">
-              Step {progress.current} of {progress.total}
-            </span>
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>{progress?.currentName || "Synchronizing local workspace..."}</span>
+              <span>
+                {migratedItemCount} / {Math.max(migratedItemCount, totalItemCount)} items migrated
+              </span>
+            </div>
           </div>
         )}
 
-        {/* Migration result alert */}
-        {result && (
-          <div
-            className={`flex flex-col gap-2 rounded-lg border p-3.5 text-xs ${
-              result.success
-                ? "border-emerald-300 bg-emerald-50 text-emerald-950"
-                : "border-destructive/30 bg-destructive/10 text-destructive"
-            }`}
-          >
+        {/* Migration Success Result Alert */}
+        {status === "completed" && result && !isWorking && (
+          <div className="flex flex-col gap-2 rounded-lg border border-emerald-300 bg-emerald-50 p-3.5 text-xs text-emerald-950">
             <div className="flex items-center gap-2 font-semibold">
-              {result.success ? (
-                <>
-                  <CheckCircle2Icon className="size-4 text-emerald-600" />
-                  <span>Migration & Verification Successful!</span>
-                </>
-              ) : (
-                <>
-                  <AlertCircleIcon className="size-4 text-destructive" />
-                  <span>Migration completed with {result.failedItems.length} failure(s)</span>
-                </>
-              )}
+              <CheckCircle2Icon className="size-4 text-emerald-600" />
+              <span>Migration completed</span>
             </div>
 
             <div className="text-[11px] opacity-90">
               Migrated {result.migratedCounts.projects} project(s), {result.migratedCounts.floors} floor(s), {result.migratedCounts.fixtures} fixture(s), {result.migratedCounts.drawings} drawing file(s), and {result.migratedCounts.library} custom library item(s).
               {(result.skippedExistingCounts?.projects > 0 || result.skippedExistingCounts?.drawings > 0 || result.skippedExistingCounts?.library > 0) && (
-                <span className="block text-muted-foreground mt-0.5">
+                <span className="mt-0.5 block text-muted-foreground">
                   Preserved without overwriting: {result.skippedExistingCounts.projects} existing cloud project(s), {result.skippedExistingCounts.drawings} drawing(s), and {result.skippedExistingCounts.library} library item(s).
                 </span>
               )}
             </div>
+          </div>
+        )}
 
-            {result.failedItems.length > 0 && (
+        {/* Migration Completed with Failures */}
+        {(status === "completed-with-failures" || failedItems.length > 0) && !isWorking && (
+          <div className="flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-xs text-destructive">
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertCircleIcon className="size-4 text-destructive" />
+              <span>Migration completed with {failedItems.length} failure(s)</span>
+            </div>
+
+            {errorMessage && (
+              <div className="text-[11px] font-medium opacity-95">
+                {errorMessage}
+              </div>
+            )}
+
+            {result && (
+              <div className="text-[11px] opacity-90">
+                Migrated {result.migratedCounts.projects} project(s), {result.migratedCounts.floors} floor(s), {result.migratedCounts.fixtures} fixture(s), {result.migratedCounts.drawings} drawing file(s), and {result.migratedCounts.library} custom library item(s).
+              </div>
+            )}
+
+            {failedItems.length > 0 && (
               <div className="mt-2 flex flex-col gap-2 border-t border-destructive/20 pt-2">
                 <span className="font-semibold text-destructive">Failed Items:</span>
-                {result.failedItems.map((fail, idx) => (
+                {failedItems.map((fail, idx) => (
                   <div
                     key={idx}
                     className="flex flex-col gap-1 rounded border border-destructive/25 bg-destructive/5 p-2.5 text-[11px] text-destructive"
@@ -283,14 +268,6 @@ export function CloudMigrationCard() {
                     )}
                   </div>
                 ))}
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => handleStartMigration(result.failedItems.map((f) => f.id))}
-                  className="mt-1 h-7 w-fit gap-1 text-[11px]"
-                >
-                  <RefreshCwIcon className="size-3" /> Retry Failed Items
-                </Button>
               </div>
             )}
           </div>
@@ -302,26 +279,28 @@ export function CloudMigrationCard() {
           </div>
         )}
 
-        {/* Action buttons */}
+        {/* Action Controls */}
         <div className="flex flex-wrap items-center gap-3 border-t pt-2">
-          <Button
-            onClick={() => handleStartMigration()}
-            disabled={!isCloudConfigured || !user || isMigrating || !inventory?.hasData}
-            className="gap-2"
-          >
-            {isMigrating ? (
-              <Loader2Icon className="size-4 animate-spin" />
-            ) : (
-              <FolderSyncIcon className="size-4" />
-            )}
-            Migrate Local Workspace to Cloud
-          </Button>
+          {/* Manual Retry Failed Items button only when failures remain */}
+          {failedItems.length > 0 && !isWorking && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => retryFailedItems()}
+              className="gap-1.5 border-destructive/40 text-destructive hover:bg-destructive/10"
+            >
+              <RefreshCwIcon className="size-3.5" />
+              Retry Failed Items
+            </Button>
+          )}
 
-          {result?.success && !localCleared && (
+          {/* Optional Clear Local Browser Cache button when complete */}
+          {status === "completed" && !localCleared && !isWorking && (
             <>
               {!showClearConfirm ? (
                 <Button
                   variant="outline"
+                  size="sm"
                   onClick={() => setShowClearConfirm(true)}
                   className="gap-1.5 border-amber-300 text-amber-800 hover:bg-amber-50"
                 >

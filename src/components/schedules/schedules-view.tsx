@@ -224,14 +224,14 @@ export function SchedulesView() {
     <div className="flex flex-col gap-6">
       {/* ── Selection controls ────────────────────────────────────────── */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-lg border bg-card p-4 shadow-xs">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex flex-col gap-1">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-start sm:items-center gap-3 w-full sm:w-auto">
+          <div className="flex flex-col gap-1 w-full sm:w-auto">
             <span className="text-[11px] font-medium text-muted-foreground">Project</span>
             <Select value={selectedProjectId} onValueChange={(id) => {
               setSelectedProjectId(id);
               setSelectedFloorId("combined");
             }}>
-              <SelectTrigger size="sm" className="h-8 w-56 text-xs">
+              <SelectTrigger size="sm" className="h-8 w-full sm:w-56 text-xs">
                 <FolderKanbanIcon className="mr-1.5 size-3.5 text-muted-foreground" />
                 <SelectValue placeholder="Select project" />
               </SelectTrigger>
@@ -245,10 +245,10 @@ export function SchedulesView() {
             </Select>
           </div>
 
-          <div className="flex flex-col gap-1">
+          <div className="flex flex-col gap-1 w-full sm:w-auto">
             <span className="text-[11px] font-medium text-muted-foreground">Schedule Scope</span>
             <Select value={selectedFloorId} onValueChange={setSelectedFloorId}>
-              <SelectTrigger size="sm" className="h-8 w-52 text-xs">
+              <SelectTrigger size="sm" className="h-8 w-full sm:w-52 text-xs">
                 <LayersIcon className="mr-1.5 size-3.5 text-muted-foreground" />
                 <SelectValue placeholder="Combined project" />
               </SelectTrigger>
@@ -266,7 +266,7 @@ export function SchedulesView() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 self-end sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto pt-1 sm:pt-0">
           {currentProject && floors.length > 0 && (
             <Button asChild size="sm" variant="outline" className="text-xs">
               <Link href={`/projects/${currentProject.id}/floors/${floors[0].id}`}>
@@ -330,7 +330,7 @@ export function SchedulesView() {
       </div>
 
       {/* ── Breakdown Tabs ────────────────────────────────────────────── */}
-      <div className="flex items-center gap-2 border-b">
+      <div className="flex items-center gap-2 border-b overflow-x-auto scrollbar-none whitespace-nowrap">
         <button
           type="button"
           onClick={() => setActiveTab("variant")}
@@ -390,7 +390,7 @@ export function SchedulesView() {
         </div>
       ) : activeTab === "variant" ? (
         /* ── 10-Column Primary Schedule ──────────────────────────────── */
-        <div className="overflow-hidden rounded-lg border bg-card shadow-sm">
+        <div className="overflow-x-auto rounded-lg border bg-card shadow-sm">
           <Table>
             <TableHeader>
               <TableRow className="bg-muted/50 hover:bg-muted/50">
@@ -472,7 +472,7 @@ export function SchedulesView() {
         </div>
       ) : activeTab === "modelWattage" ? (
         /* ── Model & Wattage Breakdown ────────────────────────────────── */
-        <div className="overflow-hidden rounded-lg border bg-card shadow-sm">
+        <div className="overflow-x-auto rounded-lg border bg-card shadow-sm">
           <Table>
             <TableHeader>
               <TableRow className="bg-muted/50 hover:bg-muted/50">
@@ -516,7 +516,7 @@ export function SchedulesView() {
         </div>
       ) : activeTab === "finishCct" ? (
         /* ── Finish & CCT Breakdown ───────────────────────────────────── */
-        <div className="overflow-hidden rounded-lg border bg-card shadow-sm">
+        <div className="overflow-x-auto rounded-lg border bg-card shadow-sm">
           <Table>
             <TableHeader>
               <TableRow className="bg-muted/50 hover:bg-muted/50">
@@ -560,7 +560,7 @@ export function SchedulesView() {
         </div>
       ) : (
         /* ── Floor-by-Floor Comparison ───────────────────────────────── */
-        <div className="overflow-hidden rounded-lg border bg-card shadow-sm">
+        <div className="overflow-x-auto rounded-lg border bg-card shadow-sm">
           <Table>
             <TableHeader>
               <TableRow className="bg-muted/50 hover:bg-muted/50">

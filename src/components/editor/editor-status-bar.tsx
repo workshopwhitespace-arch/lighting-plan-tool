@@ -39,29 +39,29 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
   const percent = zoomPercent(viewport, containerSize.width);
 
   return (
-    <footer className="flex h-10 shrink-0 items-center gap-3 border-t bg-card px-3 text-[11px] text-muted-foreground">
+    <footer className="flex h-10 shrink-0 items-center gap-2 sm:gap-3 border-t bg-card px-2 sm:px-3 text-[11px] text-muted-foreground overflow-x-auto scrollbar-none">
       {/* Live quantities */}
-      <span className="font-medium tabular-nums text-foreground">
-        {quantities.count} {quantities.count === 1 ? "fixture" : "fixtures"}
+      <span className="font-medium tabular-nums text-foreground shrink-0">
+        {quantities.count} <span className="hidden xs:inline">{quantities.count === 1 ? "fixture" : "fixtures"}</span><span className="xs:hidden">fx</span>
       </span>
-      <Separator orientation="vertical" className="h-4" />
-      <span className="tabular-nums">
-        Connected load{" "}
+      <Separator orientation="vertical" className="h-4 shrink-0" />
+      <span className="tabular-nums shrink-0">
+        <span className="hidden md:inline">Connected load </span>
         <span className="font-semibold text-foreground">
           {formatWattage(quantities.wattage)}
         </span>
       </span>
       {selection.length > 0 && (
         <>
-          <Separator orientation="vertical" className="h-4" />
-          <span className="tabular-nums">
+          <Separator orientation="vertical" className="h-4 shrink-0 hidden sm:block" />
+          <span className="tabular-nums shrink-0 hidden sm:inline">
             {selection.length} selected
           </span>
         </>
       )}
 
       {/* Snap toggle control */}
-      <Separator orientation="vertical" className="h-4" />
+      <Separator orientation="vertical" className="h-4 shrink-0" />
       <Button
         type="button"
         size="xs"
@@ -77,8 +77,8 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
         aria-pressed={snapEnabled}
         className={
           snapEnabled
-            ? "h-6 px-2 text-[10px] gap-1 font-medium bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 border border-amber-500/30"
-            : "h-6 px-2 text-[10px] gap-1 text-muted-foreground hover:text-foreground"
+            ? "h-6 px-1.5 sm:px-2 text-[10px] gap-1 font-medium bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 border border-amber-500/30 shrink-0"
+            : "h-6 px-1.5 sm:px-2 text-[10px] gap-1 text-muted-foreground hover:text-foreground shrink-0"
         }
       >
         <MagnetIcon className="size-3" />
@@ -86,34 +86,34 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
       </Button>
 
       {/* Save state */}
-      <div className="ml-auto flex items-center gap-1.5" aria-live="polite">
+      <div className="ml-auto flex items-center gap-1.5 shrink-0" aria-live="polite">
         {saveStatus === "saving" ? (
           <>
             <Loader2Icon className="size-3.5 animate-spin" />
-            <span>Saving…</span>
+            <span className="hidden sm:inline">Saving…</span>
           </>
         ) : saveStatus === "unsaved" ? (
           <>
-            <SaveIcon className="size-3.5" />
-            <span>Unsaved changes…</span>
+            <SaveIcon className="size-3.5 text-amber-500" />
+            <span className="hidden sm:inline">Unsaved…</span>
           </>
         ) : saveStatus === "pending_sync" ? (
           <>
             <CheckCircle2Icon className="size-3.5 text-amber-500" />
-            <span>Saved locally (pending cloud sync)</span>
+            <span className="hidden sm:inline">Saved locally</span>
           </>
         ) : (
           <>
             <CheckCircle2Icon className="size-3.5 text-emerald-500" />
-            <span>Saved to this browser</span>
+            <span className="hidden sm:inline">Saved</span>
           </>
         )}
       </div>
 
-      <Separator orientation="vertical" className="h-4" />
+      <Separator orientation="vertical" className="h-4 shrink-0" />
 
       {/* Zoom controls */}
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
         <Button
           type="button"
           size="icon-xs"
@@ -121,10 +121,11 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
           onClick={zoomOut}
           title="Zoom out"
           aria-label="Zoom out"
+          className="size-7 p-0"
         >
-          <MinusIcon />
+          <MinusIcon className="size-3.5" />
         </Button>
-        <span className="w-10 text-center font-medium tabular-nums text-foreground">
+        <span className="w-9 sm:w-10 text-center font-medium tabular-nums text-foreground text-[10px] sm:text-[11px]">
           {percent}%
         </span>
         <Button
@@ -134,8 +135,9 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
           onClick={zoomIn}
           title="Zoom in"
           aria-label="Zoom in"
+          className="size-7 p-0"
         >
-          <PlusIcon />
+          <PlusIcon className="size-3.5" />
         </Button>
         <Button
           type="button"
@@ -144,8 +146,9 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
           onClick={fitToScreen}
           title="Fit to screen"
           aria-label="Fit to screen"
+          className="size-7 p-0"
         >
-          <MaximizeIcon />
+          <MaximizeIcon className="size-3.5" />
         </Button>
         <Button
           type="button"
@@ -154,8 +157,9 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
           onClick={resetView}
           title="Reset view (100%)"
           aria-label="Reset view"
+          className="size-7 p-0 hidden xs:inline-flex"
         >
-          <RotateCcwIcon />
+          <RotateCcwIcon className="size-3.5" />
         </Button>
       </div>
     </footer>
