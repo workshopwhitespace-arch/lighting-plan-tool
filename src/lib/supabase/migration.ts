@@ -3,7 +3,9 @@ import {
   CLEANUP_DELETED_MODELS,
   loadFixtureLibrary,
   DEFAULT_LIBRARY_FIXTURES,
+  toLegacyDatabaseSymbol,
   type FixtureLibraryEntry,
+  type SymbolType,
 } from "@/lib/fixtures/library";
 import { listAllDrawings, clearAllDrawings } from "@/lib/editor/idb";
 import { getFixtureImage } from "@/lib/fixtures/fixture-images";
@@ -32,7 +34,96 @@ export interface FailedItem {
   id: string;
   type: "project" | "floor" | "fixture" | "drawing" | "library";
   name: string;
+  operation?: string;
   error: string;
+  code?: string;
+  details?: string;
+  hint?: string;
+}
+
+/**
+ * Formats any Supabase / PostgREST / Storage / Network error into structured details,
+ * completely preventing "[object Object]" and ensuring operation, message, code, details,
+ * and hints are clearly exposed without leaking secrets or tokens.
+ */
+export function formatSupabaseError(
+  operation: string,
+  err: unknown,
+): {
+  error: string;
+  operation: string;
+  code?: string;
+  details?: string;
+  hint?: string;
+} {
+  let message = "Unknown error";
+  let code: string | undefined;
+  let details: string | undefined;
+  let hint: string | undefined;
+
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    if (typeof record.message === "string" && record.message.trim().length > 0) {
+      message = record.message.trim();
+    } else if (
+      typeof record.error_description === "string" &&
+      record.error_description.trim().length > 0
+    ) {
+      message = record.error_description.trim();
+    } else if (err instanceof Error && err.message) {
+      message = err.message;
+    }
+
+    if (typeof record.code === "string" && record.code.trim().length > 0) {
+      code = record.code.trim();
+    } else if (typeof record.code === "number") {
+      code = String(record.code);
+    } else if (
+      typeof record.statusCode === "string" ||
+      typeof record.statusCode === "number"
+    ) {
+      code = String(record.statusCode);
+    } else if (typeof record.status === "number") {
+      code = String(record.status);
+    }
+
+    if (typeof record.details === "string" && record.details.trim().length > 0) {
+      details = record.details.trim();
+    }
+
+    if (typeof record.hint === "string" && record.hint.trim().length > 0) {
+      hint = record.hint.trim();
+    }
+  } else if (typeof err === "string" && err.trim().length > 0) {
+    message = err.trim();
+  } else if (err !== null && err !== undefined) {
+    message = String(err);
+  }
+
+  // Construct a clear, descriptive summary string
+  const summaryParts: string[] = [`${operation} failed: ${message}`];
+  if (code) summaryParts.push(`(Code: ${code})`);
+  if (details && details !== "null") summaryParts.push(`- Details: ${details}`);
+  if (hint && hint !== "null") summaryParts.push(`- Hint: ${hint}`);
+
+  const formatted = summaryParts.join(" ");
+
+  // Preserve the original error object in developer logs for debugging (never logs secrets)
+  console.error(`[Migration Error] ${operation}:`, {
+    message,
+    code,
+    details,
+    hint,
+    raw: err,
+  });
+
+  return {
+    error: formatted,
+    operation,
+    code,
+    details: details && details !== "null" ? details : undefined,
+    hint: hint && hint !== "null" ? hint : undefined,
+  };
 }
 
 export interface MigrationProgress {
@@ -230,7 +321,13 @@ export async function migrateLocalDataToSupabase(
         console.warn(`Could not upload image for fixture ${item.model}:`, imgErr);
       }
 
-      const { error } = await supabase.from("fixtures").upsert(
+      const cctPayload = JSON.stringify({
+        wattages: item.wattages,
+        series: item.series,
+        symbol: item.symbol,
+      });
+
+      let { error } = await supabase.from("fixtures").upsert(
         {
           id: item.id,
           user_id: user.id,
@@ -239,7 +336,7 @@ export async function migrateLocalDataToSupabase(
           description: item.description || "",
           wattage: item.wattages[0] ?? 0,
           finish: "",
-          cct: JSON.stringify({ wattages: item.wattages, series: item.series }),
+          cct: cctPayload,
           color: "#F59E0B",
           symbol: item.symbol,
           image_url: cloudImageUrl,
@@ -250,14 +347,50 @@ export async function migrateLocalDataToSupabase(
         },
         { onConflict: "id" },
       );
+
+      // If rejected by database symbol check constraint, retry with legacy database symbol
+      if (
+        error &&
+        (error.code === "23514" ||
+          error.message?.includes("symbol_check") ||
+          error.message?.includes("check constraint"))
+      ) {
+        console.warn(
+          `[Migration] Fixture ${item.model} symbol "${item.symbol}" rejected by database check constraint. Retrying with legacy fallback symbol...`,
+        );
+        const legacySymbol = toLegacyDatabaseSymbol(item.symbol);
+        const retryRes = await supabase.from("fixtures").upsert(
+          {
+            id: item.id,
+            user_id: user.id,
+            family: item.series || item.family,
+            model: item.model,
+            description: item.description || "",
+            wattage: item.wattages[0] ?? 0,
+            finish: "",
+            cct: cctPayload,
+            color: "#F59E0B",
+            symbol: legacySymbol as SymbolType,
+            image_url: cloudImageUrl,
+            automation_eligible: false,
+            is_archived: Boolean(item.isArchived),
+            created_at: item.createdAt || new Date().toISOString(),
+            updated_at: item.updatedAt || new Date().toISOString(),
+          },
+          { onConflict: "id" },
+        );
+        error = retryRes.error;
+      }
+
       if (error) throw error;
       migratedCounts.library++;
     } catch (err) {
+      const formatted = formatSupabaseError("upsert public.fixtures", err);
       failedItems.push({
         id: item.id,
         type: "library",
         name: item.model,
-        error: err instanceof Error ? err.message : String(err),
+        ...formatted,
       });
     }
   }
@@ -290,11 +423,12 @@ export async function migrateLocalDataToSupabase(
         if (projErr) throw projErr;
         migratedCounts.projects++;
       } catch (err) {
+        const formatted = formatSupabaseError("upsert public.projects", err);
         failedItems.push({
           id: project.id,
           type: "project",
           name: project.name,
-          error: err instanceof Error ? err.message : String(err),
+          ...formatted,
         });
       }
     }
@@ -324,7 +458,7 @@ export async function migrateLocalDataToSupabase(
         for (const fix of fixtures) {
           updateProgress("instances", `Fixture ${fix.model} (${fix.id.slice(0, 8)})`);
           try {
-            const { error: fixErr } = await supabase.from("fixture_instances").upsert(
+            let { error: fixErr } = await supabase.from("fixture_instances").upsert(
               {
                 id: fix.id,
                 floor_id: floor.id,
@@ -343,23 +477,55 @@ export async function migrateLocalDataToSupabase(
               },
               { onConflict: "id" },
             );
+
+            if (
+              fixErr &&
+              (fixErr.code === "23514" ||
+                fixErr.message?.includes("symbol_check") ||
+                fixErr.message?.includes("check constraint"))
+            ) {
+              const legacySymbol = toLegacyDatabaseSymbol(fix.symbol);
+              const fallbackRes = await supabase.from("fixture_instances").upsert(
+                {
+                  id: fix.id,
+                  floor_id: floor.id,
+                  type_id: fix.typeId,
+                  model: fix.model,
+                  wattage: fix.wattage || 0,
+                  finish: fix.finish || "",
+                  cct: fix.cct || "",
+                  color: fix.color || "#F59E0B",
+                  symbol: legacySymbol as SymbolType,
+                  x: fix.x || 0,
+                  y: fix.y || 0,
+                  is_automated: Boolean(fix.isAutomated),
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                },
+                { onConflict: "id" },
+              );
+              fixErr = fallbackRes.error;
+            }
+
             if (fixErr) throw fixErr;
             migratedCounts.fixtures++;
           } catch (err) {
+            const formatted = formatSupabaseError("upsert public.fixture_instances", err);
             failedItems.push({
               id: fix.id,
               type: "fixture",
               name: `${fix.model} on ${floor.name}`,
-              error: err instanceof Error ? err.message : String(err),
+              ...formatted,
             });
           }
         }
       } catch (err) {
+        const formatted = formatSupabaseError("upsert public.floors", err);
         failedItems.push({
           id: floor.id,
           type: "floor",
           name: `${floor.name} (${project.name})`,
-          error: err instanceof Error ? err.message : String(err),
+          ...formatted,
         });
       }
     }
@@ -387,6 +553,7 @@ export async function migrateLocalDataToSupabase(
         id: item.floorId,
         type: "drawing",
         name: drawingName,
+        operation: "IndexedDB read blob",
         error: "Drawing file has 0 bytes or is corrupted in local IndexedDB.",
       });
       continue;
@@ -397,6 +564,7 @@ export async function migrateLocalDataToSupabase(
         id: item.floorId,
         type: "drawing",
         name: drawingName,
+        operation: "validate file size",
         error: `Drawing file size (${(item.blob.size / (1024 * 1024)).toFixed(1)} MB) exceeds 50 MB limit.`,
       });
       continue;
@@ -449,11 +617,12 @@ export async function migrateLocalDataToSupabase(
       if (dbErr) throw dbErr;
       migratedCounts.drawings++;
     } catch (err) {
+      const formatted = formatSupabaseError("upload drawing / upsert public.drawings", err);
       failedItems.push({
         id: item.floorId,
         type: "drawing",
         name: drawingName,
-        error: err instanceof Error ? err.message : String(err),
+        ...formatted,
       });
     }
   }
@@ -462,17 +631,30 @@ export async function migrateLocalDataToSupabase(
   updateProgress("verifying", "Verifying cloud records...");
   let verified = false;
   try {
+    let projectsOk = true;
+    let fixturesOk = true;
+
     if (migratedCounts.projects > 0 || skippedExistingCounts.projects > 0) {
       const { count, error } = await supabase
         .from("projects")
         .select("id", { count: "exact", head: true })
         .eq("user_id", user.id);
-      if (!error && (count ?? 0) >= (migratedCounts.projects + skippedExistingCounts.projects)) {
-        verified = true;
+      if (error || (count ?? 0) < (migratedCounts.projects + skippedExistingCounts.projects)) {
+        projectsOk = false;
       }
-    } else {
-      verified = true;
     }
+
+    if (migratedCounts.library > 0 || skippedExistingCounts.library > 0) {
+      const { count, error } = await supabase
+        .from("fixtures")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", user.id);
+      if (error || (count ?? 0) < (migratedCounts.library + skippedExistingCounts.library)) {
+        fixturesOk = false;
+      }
+    }
+
+    verified = projectsOk && fixturesOk;
   } catch (err) {
     console.warn("Verification pass query failed:", err);
   }

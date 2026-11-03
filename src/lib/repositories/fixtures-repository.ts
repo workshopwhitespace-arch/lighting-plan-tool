@@ -4,10 +4,14 @@ import {
   formatWattages,
   loadFixtureLibrary as loadLocalLibrary,
   normalizeSeries,
+  normalizeSymbolType,
   normalizeWattages,
   saveFixtureLibrary as saveLocalLibrary,
   STARTER_FIXTURE_IDS,
+  toLegacyDatabaseSymbol,
+  VALID_SYMBOLS,
   type FixtureLibraryEntry,
+  type SymbolType,
 } from "@/lib/fixtures/library";
 import { getFixtureImage, saveFixtureImage } from "@/lib/fixtures/fixture-images";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
@@ -97,6 +101,18 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
       }
     }
 
+    let canonicalSymbol: SymbolType = normalizeSymbolType(item.symbol);
+    if (typeof extended.cct === "string" && extended.cct.startsWith("{")) {
+      try {
+        const parsedCct = JSON.parse(extended.cct);
+        if (parsedCct.symbol && VALID_SYMBOLS.has(parsedCct.symbol)) {
+          canonicalSymbol = normalizeSymbolType(parsedCct.symbol);
+        }
+      } catch {
+        // Ignore JSON parse error
+      }
+    }
+
     entries.push({
       id: item.id,
       series: normalizeSeries(extended.series ?? item.family),
@@ -104,7 +120,7 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
       model: item.model,
       description: item.description || "",
       wattages: wattages.length > 0 ? wattages : [10],
-      symbol: item.symbol,
+      symbol: canonicalSymbol,
       imageUrl,
       isArchived: item.is_archived,
       createdAt: item.created_at,
@@ -158,7 +174,13 @@ export async function syncFixtureToCloud(
   const description =
     fixture.description || `${fixture.model} · ${formatWattages(wattages)}`;
 
-  const { error } = await supabase.from("fixtures").upsert(
+  const cctPayload = JSON.stringify({
+    wattages,
+    series: fixture.series,
+    symbol: fixture.symbol,
+  });
+
+  let { error } = await supabase.from("fixtures").upsert(
     {
       id: fixture.id,
       user_id: user.id,
@@ -167,7 +189,7 @@ export async function syncFixtureToCloud(
       description,
       wattage: primaryWattage,
       finish: "",
-      cct: JSON.stringify({ wattages, series: fixture.series }),
+      cct: cctPayload,
       color: "#F59E0B",
       symbol: fixture.symbol,
       image_url: finalImageUrl,
@@ -178,6 +200,37 @@ export async function syncFixtureToCloud(
     },
     { onConflict: "id" },
   );
+
+  // If rejected by database symbol check constraint, retry with legacy database symbol
+  if (
+    error &&
+    (error.code === "23514" ||
+      error.message?.includes("symbol_check") ||
+      error.message?.includes("check constraint"))
+  ) {
+    const legacySymbol = toLegacyDatabaseSymbol(fixture.symbol);
+    const retryRes = await supabase.from("fixtures").upsert(
+      {
+        id: fixture.id,
+        user_id: user.id,
+        family: fixture.series || fixture.family,
+        model: fixture.model,
+        description,
+        wattage: primaryWattage,
+        finish: "",
+        cct: cctPayload,
+        color: "#F59E0B",
+        symbol: legacySymbol as SymbolType,
+        image_url: finalImageUrl,
+        automation_eligible: false,
+        is_archived: fixture.isArchived,
+        created_at: fixture.createdAt,
+        updated_at: fixture.updatedAt || new Date().toISOString(),
+      },
+      { onConflict: "id" },
+    );
+    error = retryRes.error;
+  }
 
   if (error) {
     console.warn("Failed to sync fixture to cloud:", error);

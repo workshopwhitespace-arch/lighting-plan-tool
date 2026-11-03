@@ -20,6 +20,7 @@ import {
 } from "@/lib/editor/palette";
 import {
   addArea,
+  createAreaId,
   deleteArea,
   syncAreaColorsWithFixtures,
   updateArea,
@@ -76,6 +77,8 @@ export interface UseEditorOptions {
   initialFixtures: FixtureInstance[];
   /** Background metadata from the store (image/PDF bytes are NOT persisted). */
   initialBackground?: FloorBackground;
+  /** Initial floor plan opacity (0-100 or 0-1) */
+  initialBackgroundOpacity?: number;
   /** Custom area marking shapes (Phase 8E) */
   initialAreas?: AreaShape[];
   /** Floor-level model color assignments */
@@ -146,6 +149,28 @@ export interface UseEditorResult {
   updateArea: (id: string, patch: Partial<AreaShape>) => void;
   deleteArea: (id: string) => void;
 
+  /* Clipboard: Copy & Paste */
+  copySelected?: () => void;
+  pasteCopied?: () => void;
+  canCopy?: boolean;
+  canPaste?: boolean;
+
+  /* Line Tool Settings */
+  activeLineThickness?: number;
+  setActiveLineThickness?: (thickness: number) => void;
+
+  /* Corner Radius Active Defaults */
+  activeRectangleRadius?: number;
+  setActiveRectangleRadius?: (r: number) => void;
+  activeRectangleRadii?: { tl: number; tr: number; br: number; bl: number };
+  setActiveRectangleRadii?: (radii: { tl: number; tr: number; br: number; bl: number }) => void;
+  activeRectangleRadiusLinked?: boolean;
+  setActiveRectangleRadiusLinked?: (linked: boolean) => void;
+  activePolygonRadius?: number;
+  setActivePolygonRadius?: (r: number) => void;
+  activePolygonRadiusLinked?: boolean;
+  setActivePolygonRadiusLinked?: (linked: boolean) => void;
+
   /* Drawing Display Mode & Crop (Phase 8E) */
   drawingDisplayMode: DrawingDisplayMode;
   grayscaleIntensity: number;
@@ -169,6 +194,8 @@ export interface UseEditorResult {
   backgroundUrl: string | null;
   backgroundMeta: FloorBackground | null;
   backgroundRestorable: boolean;
+  backgroundOpacity?: number;
+  setBackgroundOpacity?: (opacity: number) => void;
   importError: string | null;
   importImage: (file: File) => Promise<void>;
   importPdf: (file: File, pageNumber?: number) => Promise<void>;
@@ -234,6 +261,9 @@ function persistFloor(
   };
   if (background) {
     next.background = background;
+    if (background.opacity !== undefined) {
+      next.backgroundOpacity = background.opacity;
+    }
   } else {
     delete next.background;
   }
@@ -260,10 +290,20 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     floorName,
     initialFixtures,
     initialBackground,
+    initialBackgroundOpacity,
     initialAreas,
     initialModelColors,
     initialDeletedFixtureIds,
   } = options;
+
+  const initialOpacity =
+    initialBackground?.opacity !== undefined
+      ? (initialBackground.opacity <= 1 ? Math.round(initialBackground.opacity * 100) : Math.round(initialBackground.opacity))
+      : (initialBackgroundOpacity !== undefined
+        ? (initialBackgroundOpacity <= 1 ? Math.round(initialBackgroundOpacity * 100) : Math.round(initialBackgroundOpacity))
+        : 100);
+
+  const [backgroundOpacity, setBackgroundOpacityState] = React.useState<number>(initialOpacity);
 
   const [history, setHistory] = React.useState<HistoryState<EditorDoc>>(() => {
     const floorDeleted = project?.floors?.find((f) => f.id === floorId)?.deletedFixtureIds ?? [];
@@ -381,7 +421,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     latestDocRef.current = liveDoc ?? history.present;
   }, [liveDoc, history.present]);
 
-  const flushSaveRef = React.useRef<(explicitDoc?: EditorDoc) => void>(() => {});
+  const flushSaveRef = React.useRef<(explicitDoc?: EditorDoc) => void>(() => { });
 
   const currentDoc = React.useCallback(
     (): EditorDoc => liveDocRef.current ?? latestDocRef.current,
@@ -644,6 +684,115 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     [commit, currentDoc],
   );
 
+  /* ── Line Tool Settings ──────────────────────────────────────────────── */
+  const [activeLineThickness, setActiveLineThickness] = React.useState<number>(3);
+
+  /* ── Corner Radius Active Defaults ───────────────────────────────────── */
+  const [activeRectangleRadius, setActiveRectangleRadius] = React.useState<number>(0);
+  const [activeRectangleRadii, setActiveRectangleRadii] = React.useState<{
+    tl: number;
+    tr: number;
+    br: number;
+    bl: number;
+  }>({ tl: 0, tr: 0, br: 0, bl: 0 });
+  const [activeRectangleRadiusLinked, setActiveRectangleRadiusLinked] =
+    React.useState<boolean>(true);
+  const [activePolygonRadius, setActivePolygonRadius] = React.useState<number>(0);
+  const [activePolygonRadiusLinked, setActivePolygonRadiusLinked] =
+    React.useState<boolean>(true);
+
+  /* ── Clipboard (Copy / Paste) ────────────────────────────────────────── */
+  const [clipboard, setClipboard] = React.useState<{
+    areas?: AreaShape[];
+    fixtures?: FixtureInstance[];
+  } | null>(null);
+
+  const canCopy = Boolean(selectedAreaId || selection.length > 0);
+  const canPaste = Boolean(
+    clipboard &&
+      ((clipboard.areas && clipboard.areas.length > 0) ||
+        (clipboard.fixtures && clipboard.fixtures.length > 0)),
+  );
+
+  const copySelected = React.useCallback(() => {
+    const toCopy: { areas?: AreaShape[]; fixtures?: FixtureInstance[] } = {};
+    const cDoc = currentDoc();
+    if (selectedAreaId) {
+      const area = (cDoc.areas ?? []).find((a) => a.id === selectedAreaId);
+      if (area) {
+        toCopy.areas = [JSON.parse(JSON.stringify(area))];
+      }
+    }
+    if (selection.length > 0) {
+      const fixtures = cDoc.fixtures.filter((f) => selection.includes(f.id));
+      if (fixtures.length > 0) {
+        toCopy.fixtures = JSON.parse(JSON.stringify(fixtures));
+      }
+    }
+    if (toCopy.areas?.length || toCopy.fixtures?.length) {
+      setClipboard(toCopy);
+    }
+  }, [selectedAreaId, selection, currentDoc]);
+
+  const pasteCopied = React.useCallback(() => {
+    if (!clipboard) return;
+    const cDoc = currentDoc();
+    const nextAreas = [...(cDoc.areas ?? [])];
+    const nextFixtures = [...cDoc.fixtures];
+    let pastedAreaId: string | null = null;
+    const pastedFixtureIds: string[] = [];
+
+    const offset = 25; // 25px offset so duplicated object is clearly visible
+
+    if (clipboard.areas && clipboard.areas.length > 0) {
+      for (const item of clipboard.areas) {
+        const newId = createAreaId();
+        pastedAreaId = newId;
+        const duplicated: AreaShape = {
+          ...JSON.parse(JSON.stringify(item)),
+          id: newId,
+          x: item.x + offset,
+          y: item.y + offset,
+          points: item.points
+            ? item.points.map((p: { x: number; y: number }) => ({ x: p.x + offset, y: p.y + offset }))
+            : undefined,
+        };
+        nextAreas.push(duplicated);
+      }
+    }
+
+    if (clipboard.fixtures && clipboard.fixtures.length > 0) {
+      for (const item of clipboard.fixtures) {
+        const newId = generateId("fx");
+        pastedFixtureIds.push(newId);
+        const duplicated: FixtureInstance = {
+          ...JSON.parse(JSON.stringify(item)),
+          id: newId,
+          x: item.x + offset,
+          y: item.y + offset,
+          creationIndex: nextFixtures.length + 1,
+        };
+        nextFixtures.push(duplicated);
+      }
+    }
+
+    const nextDoc: EditorDoc = {
+      ...cDoc,
+      areas: nextAreas,
+      fixtures: nextFixtures,
+    };
+
+    commit(nextDoc);
+
+    if (pastedAreaId) {
+      setSelectedAreaId(pastedAreaId);
+      setSelectionState([]);
+    } else if (pastedFixtureIds.length > 0) {
+      setSelectionState(pastedFixtureIds);
+      setSelectedAreaId(null);
+    }
+  }, [clipboard, currentDoc, commit]);
+
   /* ── Drawing Display Mode & Crop ─────────────────────────────────────── */
 
   const drawingDisplayMode: DrawingDisplayMode = backgroundMeta?.displayMode ?? "color";
@@ -760,6 +909,19 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   /* ── Background import (bytes live only in this tab) ─────────────────── */
 
+  const setBackgroundOpacity = React.useCallback((opacity: number) => {
+    const normalized = opacity > 1 ? opacity / 100 : Math.max(0, opacity);
+    const displayVal = opacity <= 1 ? Math.round(opacity * 100) : Math.round(opacity);
+    setBackgroundOpacityState(displayVal);
+    setBackgroundMeta((current) => {
+      if (!current) return null;
+      return {
+        ...current,
+        opacity: normalized,
+      };
+    });
+  }, []);
+
   const applyBackground = React.useCallback(
     (url: string, meta: FloorBackground, world: Size) => {
       if (backgroundUrlRef.current) {
@@ -767,14 +929,21 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       }
       backgroundUrlRef.current = url;
       setBackgroundUrl(url);
-      setBackgroundMeta(meta);
+      const metaOpacity =
+        meta.opacity !== undefined
+          ? (meta.opacity > 1 ? meta.opacity / 100 : meta.opacity)
+          : (backgroundOpacity / 100);
+      setBackgroundMeta({
+        ...meta,
+        opacity: metaOpacity,
+      });
       setImportError(null);
       const container = containerSizeRef.current;
       setViewportState(
         fitViewport(world, container.width > 0 ? container : DEFAULT_WORLD),
       );
     },
-    [],
+    [backgroundOpacity],
   );
 
   const importImage = React.useCallback(
@@ -1104,13 +1273,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           index >= 0
             ? persistFloor(floors[index], fixtures, areas, meta, modelColors, deletedFixtureIds)
             : persistFloor(
-                { id: floorId, name: floorName, fixtures: [], areas: [] },
-                fixtures,
-                areas,
-                meta,
-                modelColors,
-                deletedFixtureIds,
-              );
+              { id: floorId, name: floorName, fixtures: [], areas: [] },
+              fixtures,
+              areas,
+              meta,
+              modelColors,
+              deletedFixtureIds,
+            );
         const nextFloors = [...floors];
         nextFloors[index >= 0 ? index : nextFloors.length] = nextFloor;
         return {
@@ -1215,6 +1384,25 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     updateArea: updateAreaAction,
     deleteArea: deleteAreaAction,
 
+    copySelected,
+    pasteCopied,
+    canCopy,
+    canPaste,
+
+    activeLineThickness,
+    setActiveLineThickness,
+
+    activeRectangleRadius,
+    setActiveRectangleRadius,
+    activeRectangleRadii,
+    setActiveRectangleRadii,
+    activeRectangleRadiusLinked,
+    setActiveRectangleRadiusLinked,
+    activePolygonRadius,
+    setActivePolygonRadius,
+    activePolygonRadiusLinked,
+    setActivePolygonRadiusLinked,
+
     drawingDisplayMode,
     grayscaleIntensity,
     setDrawingDisplayMode,
@@ -1235,6 +1423,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     backgroundUrl,
     backgroundMeta,
     backgroundRestorable: backgroundMeta !== null && backgroundUrl === null,
+    backgroundOpacity,
+    setBackgroundOpacity,
     importError,
     importImage,
     importPdf,

@@ -1,3 +1,4 @@
+export type { SymbolType } from "@/lib/editor/types";
 import type { SymbolType } from "@/lib/editor/types";
 
 /**
@@ -220,6 +221,34 @@ export function normalizeSymbolType(raw: unknown): SymbolType {
     return LEGACY_SYMBOL_MAP[str];
   }
   return VALID_SYMBOLS.has(str as SymbolType) ? (str as SymbolType) : "downlight";
+}
+
+/**
+ * Maps modern canonical symbols to legacy symbols for backward compatibility with
+ * database check constraints: check (symbol in ('downlight', 'spot', 'batten', 'emergency', 'flood'))
+ */
+export const CANONICAL_TO_LEGACY_SYMBOL_MAP: Record<
+  SymbolType,
+  "downlight" | "spot" | "batten" | "emergency" | "flood"
+> = {
+  downlight: "downlight",
+  cob: "spot",
+  laser_blade: "batten",
+  surface: "emergency",
+  wall_washer: "flood",
+  magnetic_track: "spot",
+  trimless: "downlight",
+  spot: "spot",
+  batten: "batten",
+  emergency: "emergency",
+  flood: "flood",
+};
+
+export function toLegacyDatabaseSymbol(
+  symbol: SymbolType | string,
+): "downlight" | "spot" | "batten" | "emergency" | "flood" {
+  const normalized = normalizeSymbolType(symbol);
+  return CANONICAL_TO_LEGACY_SYMBOL_MAP[normalized] ?? "downlight";
 }
 
 /**

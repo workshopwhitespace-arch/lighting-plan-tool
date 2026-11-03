@@ -7,6 +7,7 @@ import {
 } from "@/lib/projects";
 import type { FixtureInstance } from "@/lib/editor/types";
 import { findPaletteColorByHex, DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
+import { normalizeSymbolType, toLegacyDatabaseSymbol, VALID_SYMBOLS, type SymbolType } from "@/lib/fixtures/library";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
 import type { Database } from "@/lib/supabase/types";
 
@@ -101,6 +102,17 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
     const list = fixturesByFloor.get(f.floor_id) || [];
     const color = f.color || DEFAULT_PALETTE_COLOR.hex;
     const match = findPaletteColorByHex(color);
+    let canonicalSymbol = normalizeSymbolType(f.symbol);
+    if (typeof f.cct === "string" && f.cct.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(f.cct);
+        if (parsed.symbol && VALID_SYMBOLS.has(parsed.symbol)) {
+          canonicalSymbol = normalizeSymbolType(parsed.symbol);
+        }
+      } catch {
+        // Ignore JSON parse error
+      }
+    }
     list.push({
       id: f.id,
       typeId: f.type_id,
@@ -109,7 +121,7 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
       finish: f.finish,
       cct: f.cct,
       color,
-      symbol: f.symbol,
+      symbol: canonicalSymbol,
       x: Number(f.x),
       y: Number(f.y),
       isAutomated: f.is_automated,
@@ -294,7 +306,7 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
       // Upsert current fixtures (strictly filtering out any tombstoned IDs)
       const validFixtures = fixtures.filter((f) => !tombstonedIds.has(f.id));
       for (const fix of validFixtures) {
-        const { error: upsertErr } = await supabase.from("fixture_instances").upsert(
+        let { error: upsertErr } = await supabase.from("fixture_instances").upsert(
           {
             id: fix.id,
             floor_id: floor.id,
@@ -312,6 +324,35 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
           },
           { onConflict: "id" },
         );
+
+        if (
+          upsertErr &&
+          (upsertErr.code === "23514" ||
+            upsertErr.message?.includes("symbol_check") ||
+            upsertErr.message?.includes("check constraint"))
+        ) {
+          const legacySymbol = toLegacyDatabaseSymbol(fix.symbol);
+          const retryRes = await supabase.from("fixture_instances").upsert(
+            {
+              id: fix.id,
+              floor_id: floor.id,
+              type_id: fix.typeId,
+              model: fix.model,
+              wattage: fix.wattage || 0,
+              finish: fix.finish || "",
+              cct: fix.cct || "",
+              color: fix.color || DEFAULT_PALETTE_COLOR.hex,
+              symbol: legacySymbol as SymbolType,
+              x: fix.x || 0,
+              y: fix.y || 0,
+              is_automated: Boolean(fix.isAutomated),
+              updated_at: updatedAt,
+            },
+            { onConflict: "id" },
+          );
+          upsertErr = retryRes.error;
+        }
+
         if (upsertErr) {
           throw new Error(`Failed to upsert fixture instance in cloud: ${upsertErr.message}`);
         }

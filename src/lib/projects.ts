@@ -1,5 +1,6 @@
 import type {
   AreaShape,
+  AreaShapeType,
   CropBox,
   DrawingDisplayMode,
   FixtureInstance,
@@ -68,6 +69,8 @@ export interface FloorBackground {
   crop?: CropBox | null;
   /** Whether white background conversion is enabled (converts dark CAD/blueprints to clean white background) */
   whiteBackground?: boolean;
+  /** Floor plan drawing opacity (0.0 to 1.0, default 1.0) */
+  opacity?: number;
 }
 
 export interface Floor {
@@ -75,6 +78,8 @@ export interface Floor {
   name: string;
   /** Background drawing metadata (bytes are session-only). */
   background?: FloorBackground;
+  /** Direct floor plan background opacity override (0.0 to 1.0) */
+  backgroundOpacity?: number;
   /** Fixture layout in plan units. */
   fixtures: FixtureInstance[];
   /** Custom area marking overlays (Phase 8E) */
@@ -197,6 +202,11 @@ function parseBackground(raw: unknown): FloorBackground | undefined {
   if (typeof raw.whiteBackground === "boolean") {
     background.whiteBackground = raw.whiteBackground;
   }
+  const rawOpacity = (raw as Record<string, unknown>).opacity ?? (raw as Record<string, unknown>).backgroundOpacity;
+  const opacity = asFiniteNumber(rawOpacity, -1);
+  if (opacity >= 0 && opacity <= 100) {
+    background.opacity = opacity > 1 ? opacity / 100 : opacity;
+  }
   return background;
 }
 
@@ -205,12 +215,16 @@ function parseArea(raw: unknown): AreaShape | null {
     return null;
   }
   const id = asTrimmedString(raw.id);
-  const type = raw.type === "polygon" ? "polygon" : "rectangle";
+  const type: AreaShapeType =
+    raw.type === "polygon" ? "polygon" : raw.type === "line" ? "line" : "rectangle";
   if (!id) {
     return null;
   }
   const color = asTrimmedString(raw.color) || "#2563EB";
-  const opacity = Math.min(0.4, Math.max(0.05, asFiniteNumber(raw.opacity, 0.18)));
+  const opacity =
+    type === "line"
+      ? Math.min(1.0, Math.max(0.05, asFiniteNumber(raw.opacity, 1.0)))
+      : Math.min(1.0, Math.max(0.01, asFiniteNumber(raw.opacity, 0.18)));
   const x = asFiniteNumber(raw.x);
   const y = asFiniteNumber(raw.y);
   const width = Math.max(0, asFiniteNumber(raw.width));
@@ -225,8 +239,8 @@ function parseArea(raw: unknown): AreaShape | null {
     y,
     width,
     height,
-    strokeWidth: asFiniteNumber(raw.strokeWidth, 1.5),
-    strokeOpacity: asFiniteNumber(raw.strokeOpacity, 0.7),
+    strokeWidth: asFiniteNumber(raw.strokeWidth, type === "line" ? 3 : 1.5),
+    strokeOpacity: asFiniteNumber(raw.strokeOpacity, type === "line" ? 1.0 : 0.7),
   };
 
   const name = asTrimmedString(raw.name);
@@ -234,7 +248,7 @@ function parseArea(raw: unknown): AreaShape | null {
     area.name = name;
   }
 
-  if (type === "polygon" && Array.isArray(raw.points)) {
+  if ((type === "polygon" || type === "line") && Array.isArray(raw.points)) {
     area.points = raw.points
       .filter(isRecord)
       .map((p) => ({ x: asFiniteNumber(p.x), y: asFiniteNumber(p.y) }));
@@ -242,6 +256,32 @@ function parseArea(raw: unknown): AreaShape | null {
 
   if (Array.isArray(raw.fixtureIds)) {
     area.fixtureIds = raw.fixtureIds.map(asTrimmedString).filter(Boolean);
+  }
+
+  // Corner radius properties
+  if (typeof raw.borderRadius === "number") {
+    area.borderRadius = Math.max(0, asFiniteNumber(raw.borderRadius));
+  }
+  if (typeof raw.radiusLinked === "boolean") {
+    area.radiusLinked = raw.radiusLinked;
+  }
+  if (isRecord(raw.cornerRadii)) {
+    area.cornerRadii = {
+      tl: Math.max(0, asFiniteNumber(raw.cornerRadii.tl)),
+      tr: Math.max(0, asFiniteNumber(raw.cornerRadii.tr)),
+      br: Math.max(0, asFiniteNumber(raw.cornerRadii.br)),
+      bl: Math.max(0, asFiniteNumber(raw.cornerRadii.bl)),
+    };
+  }
+
+  if (typeof raw.polygonRadius === "number") {
+    area.polygonRadius = Math.max(0, asFiniteNumber(raw.polygonRadius));
+  }
+  if (typeof raw.polygonRadiusLinked === "boolean") {
+    area.polygonRadiusLinked = raw.polygonRadiusLinked;
+  }
+  if (Array.isArray(raw.pointRadii)) {
+    area.pointRadii = raw.pointRadii.map((r) => Math.max(0, asFiniteNumber(r)));
   }
 
   return area;
@@ -281,6 +321,14 @@ function parseFloor(raw: unknown): Floor | null {
   const background = parseBackground(raw.background);
   if (background) {
     floor.background = background;
+  }
+  const rawBgOpacity = (raw as Record<string, unknown>).backgroundOpacity;
+  const bgOpacity = asFiniteNumber(rawBgOpacity, -1);
+  if (bgOpacity >= 0 && bgOpacity <= 100) {
+    floor.backgroundOpacity = bgOpacity > 1 ? bgOpacity / 100 : bgOpacity;
+  }
+  if (floor.background && floor.background.opacity === undefined && floor.backgroundOpacity !== undefined) {
+    floor.background.opacity = floor.backgroundOpacity;
   }
   if (isRecord(raw.modelColors)) {
     const modelColors: ModelColorMap = {};

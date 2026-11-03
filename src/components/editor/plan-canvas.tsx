@@ -25,7 +25,16 @@ import {
   snapPointToAreaShapes,
   snapPolygonMoveToAreaShapes,
 } from "@/lib/editor/area-snapping";
-import { computeSnapAndGuides, type AlignmentGuide } from "@/lib/editor/snapping";
+import {
+  computeSnapAndGuides,
+  type AlignmentGuide,
+} from "@/lib/editor/snapping";
+import {
+  getRectangleRadii,
+  getRoundedRectPath,
+  getPolygonRadii,
+  getRoundedPolygonPath,
+} from "@/lib/editor/corner-radius";
 import { getDrawingPreviewFilter } from "@/lib/editor/drawing-detection";
 import type {
   AreaPoint,
@@ -141,12 +150,38 @@ interface VertexPolygonDrag {
   moved: boolean;
 }
 
+interface DrawLineDrag {
+  kind: "draw-line";
+  startX: number;
+  startY: number;
+  startPlanX: number;
+  startPlanY: number;
+  rect: DOMRect;
+  currentX: number;
+  currentY: number;
+  moved: boolean;
+}
+
+interface LineHandleDrag {
+  kind: "line-handle";
+  areaId: string;
+  handleType: "start" | "end";
+  startX: number;
+  startY: number;
+  rect: DOMRect;
+  baseDoc: EditorDoc;
+  initialArea: AreaShape;
+  moved: boolean;
+}
+
 type Drag =
   | MoveDrag
   | MoveAreaDrag
   | ResizeAreaDrag
   | VertexPolygonDrag
   | DrawRectDrag
+  | DrawLineDrag
+  | LineHandleDrag
   | CropDrag
   | PanDrag
   | MarqueeDrag;
@@ -284,6 +319,32 @@ export function PlanCanvas({
   const [activeCropDraft, setActiveCropDraft] = React.useState<CropBox | null>(null);
   const activeCrop = activeCropDraft ?? crop;
   const [drawRectBox, setDrawRectBox] = React.useState<CropBox | null>(null);
+  const [drawLineData, setDrawLineData] = React.useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+
+  const { canCopy, canPaste, copySelected, pasteCopied } = editor;
+  React.useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (isEditableTarget(e.target)) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod) {
+        const key = e.key.toLowerCase();
+        if (key === "c" && canCopy) {
+          e.preventDefault();
+          copySelected?.();
+        } else if (key === "v" && canPaste) {
+          e.preventDefault();
+          pasteCopied?.();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, [canCopy, canPaste, copySelected, pasteCopied]);
 
   const finishPolygon = React.useCallback(() => {
     if (polyPoints.length < 3) return;
@@ -309,11 +370,25 @@ export function PlanCanvas({
       height: bounds.height,
       color: activeAreaColor,
       opacity: activeAreaOpacity,
+      polygonRadius: editor.activePolygonRadius,
+      polygonRadiusLinked: editor.activePolygonRadiusLinked,
+      pointRadii:
+        (editor.activePolygonRadius ?? 0) > 0
+          ? Array(closed.length).fill(editor.activePolygonRadius ?? 0)
+          : undefined,
     });
     setPolyPoints([]);
     setPolyCursor(null);
     setTool("select");
-  }, [addArea, activeAreaColor, activeAreaOpacity, polyPoints, setTool]);
+  }, [
+    addArea,
+    activeAreaColor,
+    activeAreaOpacity,
+    polyPoints,
+    setTool,
+    editor.activePolygonRadius,
+    editor.activePolygonRadiusLinked,
+  ]);
 
   const handleApplyCrop = React.useCallback(() => {
     if (activeCrop && activeCrop.width >= 10 && activeCrop.height >= 10) {
@@ -497,10 +572,10 @@ export function PlanCanvas({
       }
     }
 
-    // Resize handle click on an existing rectangle area takes top priority
+    // Resize handle click on an existing rectangle or line area takes top priority
     const handleTarget = (event.target as Element).closest("[data-handle]");
     if (handleTarget) {
-      const handle = handleTarget.getAttribute("data-handle") as ResizeHandle | null;
+      const handle = handleTarget.getAttribute("data-handle");
       const areaId = areaIdFromEvent(event.target);
       const foundArea = (doc.areas ?? []).find((a) => a.id === areaId);
       if (handle && foundArea && foundArea.type === "rectangle") {
@@ -509,13 +584,31 @@ export function PlanCanvas({
         beginInteraction();
         dragRef.current = {
           kind: "resize-area",
-          handle,
+          handle: handle as ResizeHandle,
           startX: event.clientX,
           startY: event.clientY,
           rect,
           areaId: foundArea.id,
           initialArea: { ...foundArea },
           baseDoc: doc,
+          moved: false,
+        };
+        tryCapture(svg, event.pointerId);
+        return;
+      }
+      if ((handle === "line-start" || handle === "line-end") && foundArea && foundArea.type === "line") {
+        setSelectedAreaId(foundArea.id);
+        clearSelection();
+        beginInteraction();
+        dragRef.current = {
+          kind: "line-handle",
+          areaId: foundArea.id,
+          handleType: handle === "line-start" ? "start" : "end",
+          startX: event.clientX,
+          startY: event.clientY,
+          rect,
+          baseDoc: doc,
+          initialArea: { ...foundArea },
           moved: false,
         };
         tryCapture(svg, event.pointerId);
@@ -580,6 +673,31 @@ export function PlanCanvas({
         }
       }
       setPolyPoints((prev) => [...prev, newPt]);
+      return;
+    }
+
+    // Line Tool
+    if (tool === "line") {
+      const startPlanX = point.x;
+      const startPlanY = point.y;
+      dragRef.current = {
+        kind: "draw-line",
+        startX: event.clientX,
+        startY: event.clientY,
+        startPlanX,
+        startPlanY,
+        rect,
+        currentX: event.clientX,
+        currentY: event.clientY,
+        moved: false,
+      };
+      setDrawLineData({
+        x1: startPlanX,
+        y1: startPlanY,
+        x2: startPlanX,
+        y2: startPlanY,
+      });
+      tryCapture(svg, event.pointerId);
       return;
     }
 
@@ -767,6 +885,20 @@ export function PlanCanvas({
         return;
       }
 
+      if (drag.kind === "draw-line") {
+        drag.currentX = clientX;
+        drag.currentY = clientY;
+        drag.moved = true;
+        const current = clientToPlan(clientX, clientY, drag.rect, viewport);
+        setDrawLineData({
+          x1: drag.startPlanX,
+          y1: drag.startPlanY,
+          x2: current.x,
+          y2: current.y,
+        });
+        return;
+      }
+
       if (drag.kind === "crop-drag") {
         drag.currentX = clientX;
         drag.currentY = clientY;
@@ -817,7 +949,43 @@ export function PlanCanvas({
             const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, { points: moved.points });
             previewInteraction(nextDoc);
             setActiveGuides(moved.guides);
+          } else if (drag.initialArea.type === "line" && drag.initialArea.points) {
+            const movedPoints = drag.initialArea.points.map((p) => ({
+              x: p.x + rawDx,
+              y: p.y + rawDy,
+            }));
+            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, { points: movedPoints });
+            previewInteraction(nextDoc);
           }
+        }
+        return;
+      }
+
+      if (drag.kind === "line-handle") {
+        const rawDx = ((clientX - drag.startX) / drag.rect.width) * viewport.width;
+        const rawDy = ((clientY - drag.startY) / drag.rect.height) * viewport.height;
+        if (Math.abs(rawDx) > 1 || Math.abs(rawDy) > 1) {
+          drag.moved = true;
+        }
+        if (drag.moved && drag.initialArea.points && drag.initialArea.points.length >= 2) {
+          const p0 = drag.initialArea.points[0];
+          const p1 = drag.initialArea.points[1];
+          const newPoints =
+            drag.handleType === "start"
+              ? [{ x: p0.x + rawDx, y: p0.y + rawDy }, p1]
+              : [p0, { x: p1.x + rawDx, y: p1.y + rawDy }];
+          const minX = Math.min(newPoints[0].x, newPoints[1].x);
+          const minY = Math.min(newPoints[0].y, newPoints[1].y);
+          const width = Math.abs(newPoints[0].x - newPoints[1].x);
+          const height = Math.abs(newPoints[0].y - newPoints[1].y);
+          const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, {
+            points: newPoints,
+            x: minX,
+            y: minY,
+            width,
+            height,
+          });
+          previewInteraction(nextDoc);
         }
         return;
       }
@@ -1120,8 +1288,73 @@ export function PlanCanvas({
             previewInteraction(nextDoc);
             commitInteraction();
           }
+        } else if (drag.initialArea.type === "line" && drag.initialArea.points) {
+          const movedPoints = drag.initialArea.points.map((p) => ({
+            x: p.x + rawDx,
+            y: p.y + rawDy,
+          }));
+          const minX = Math.min(movedPoints[0].x, movedPoints[1].x);
+          const minY = Math.min(movedPoints[0].y, movedPoints[1].y);
+          const width = Math.abs(movedPoints[0].x - movedPoints[1].x);
+          const height = Math.abs(movedPoints[0].y - movedPoints[1].y);
+          const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, {
+            points: movedPoints,
+            x: minX,
+            y: minY,
+            width,
+            height,
+          });
+          previewInteraction(nextDoc);
+          commitInteraction();
         } else {
           cancelInteraction();
+        }
+      }
+      return;
+    }
+
+    if (drag.kind === "line-handle") {
+      setActiveGuides([]);
+      if (cancelled || !drag.moved) {
+        cancelInteraction();
+      } else {
+        commitInteraction();
+      }
+      return;
+    }
+
+    if (drag.kind === "draw-line") {
+      setDrawLineData(null);
+      setActiveGuides([]);
+      if (!cancelled) {
+        const current = clientToPlan(event.clientX, event.clientY, drag.rect, viewport);
+        const dx = current.x - drag.startPlanX;
+        const dy = current.y - drag.startPlanY;
+        const length = Math.hypot(dx, dy);
+        if (length >= 5) {
+          const strokeW = editor.activeLineThickness ?? 3;
+          const minX = Math.min(drag.startPlanX, current.x);
+          const minY = Math.min(drag.startPlanY, current.y);
+          const newLineArea: AreaShape = {
+            id: createAreaId(),
+            type: "line",
+            x: minX,
+            y: minY,
+            width: Math.abs(dx),
+            height: Math.abs(dy),
+            points: [
+              { x: drag.startPlanX, y: drag.startPlanY },
+              { x: current.x, y: current.y },
+            ],
+            color: activeAreaColor,
+            opacity: activeAreaOpacity,
+            strokeWidth: strokeW,
+            strokeOpacity: activeAreaOpacity,
+            fixtureIds: [],
+          };
+          addArea(newLineArea);
+          setSelectedAreaId(newLineArea.id);
+          setTool("select");
         }
       }
       return;
@@ -1160,6 +1393,11 @@ export function PlanCanvas({
             strokeWidth: 0,
             strokeOpacity: 0,
             fixtureIds: [],
+            borderRadius: editor.activeRectangleRadius,
+            radiusLinked: editor.activeRectangleRadiusLinked,
+            cornerRadii: editor.activeRectangleRadii
+              ? { ...editor.activeRectangleRadii }
+              : undefined,
           };
           addArea(newArea);
           setSelectedAreaId(newArea.id);
@@ -1259,6 +1497,16 @@ export function PlanCanvas({
       if (key === "a") {
         event.preventDefault();
         setSelection(doc.fixtures.map((fixture) => fixture.id));
+        return;
+      }
+      if (key === "c") {
+        event.preventDefault();
+        editor.copySelected?.();
+        return;
+      }
+      if (key === "v") {
+        event.preventDefault();
+        editor.pasteCopied?.();
         return;
       }
     }
@@ -1487,23 +1735,44 @@ export function PlanCanvas({
                 { id: "w", x: area.x, y: area.y + area.height / 2, cursor: "ew-resize" },
               ];
 
+              const radii = getRectangleRadii(area);
+              const isUniform =
+                radii.tl === radii.tr && radii.tr === radii.br && radii.br === radii.bl;
+
               return (
                 <g key={area.id} data-area-id={area.id}>
-                  <rect
-                    data-testid={`area-rect-${area.id}`}
-                    x={area.x}
-                    y={area.y}
-                    width={area.width}
-                    height={area.height}
-                    fill={area.color}
-                    fillOpacity={area.opacity}
-                    stroke={isSelected ? "#F59E0B" : "none"}
-                    strokeWidth={isSelected ? 2 : 0}
-                    strokeOpacity={isSelected ? 1 : 0}
-                    strokeDasharray={isSelected ? "4 3" : undefined}
-                    vectorEffect="non-scaling-stroke"
-                    style={{ cursor: isSelected ? "move" : "pointer" }}
-                  />
+                  {isUniform ? (
+                    <rect
+                      data-testid={`area-rect-${area.id}`}
+                      x={area.x}
+                      y={area.y}
+                      width={area.width}
+                      height={area.height}
+                      rx={radii.tl > 0 ? radii.tl : undefined}
+                      ry={radii.tl > 0 ? radii.tl : undefined}
+                      fill={area.color}
+                      fillOpacity={area.opacity}
+                      stroke={isSelected ? "#F59E0B" : "none"}
+                      strokeWidth={isSelected ? 2 : 0}
+                      strokeOpacity={isSelected ? 1 : 0}
+                      strokeDasharray={isSelected ? "4 3" : undefined}
+                      vectorEffect="non-scaling-stroke"
+                      style={{ cursor: isSelected ? "move" : "pointer" }}
+                    />
+                  ) : (
+                    <path
+                      data-testid={`area-rect-${area.id}`}
+                      d={getRoundedRectPath(area.x, area.y, area.width, area.height, radii)}
+                      fill={area.color}
+                      fillOpacity={area.opacity}
+                      stroke={isSelected ? "#F59E0B" : "none"}
+                      strokeWidth={isSelected ? 2 : 0}
+                      strokeOpacity={isSelected ? 1 : 0}
+                      strokeDasharray={isSelected ? "4 3" : undefined}
+                      vectorEffect="non-scaling-stroke"
+                      style={{ cursor: isSelected ? "move" : "pointer" }}
+                    />
+                  )}
                   {isSelected && (
                     <>
                       {/* 8 Resizing Handles */}
@@ -1578,21 +1847,128 @@ export function PlanCanvas({
               );
             }
 
+            if (area.type === "line") {
+              const p1 = area.points?.[0] ?? { x: area.x, y: area.y };
+              const p2 = area.points?.[1] ?? { x: area.x + area.width, y: area.y + area.height };
+              const strokeW = area.strokeWidth || 3;
+              return (
+                <g key={area.id} data-area-id={area.id} className="cursor-pointer">
+                  {/* Expanded hit target for selection */}
+                  <line
+                    x1={p1.x}
+                    y1={p1.y}
+                    x2={p2.x}
+                    y2={p2.y}
+                    stroke="transparent"
+                    strokeWidth={Math.max(16, strokeW + 12)}
+                    strokeLinecap="round"
+                    style={{ cursor: isSelected ? "move" : "pointer" }}
+                  />
+                  <line
+                    data-testid={`area-line-${area.id}`}
+                    x1={p1.x}
+                    y1={p1.y}
+                    x2={p2.x}
+                    y2={p2.y}
+                    stroke={area.color}
+                    strokeWidth={strokeW}
+                    strokeOpacity={area.opacity}
+                    strokeLinecap="round"
+                    vectorEffect="non-scaling-stroke"
+                    style={{ cursor: isSelected ? "move" : "pointer" }}
+                  />
+                  {isSelected && (
+                    <>
+                      <line
+                        x1={p1.x}
+                        y1={p1.y}
+                        x2={p2.x}
+                        y2={p2.y}
+                        stroke="#F59E0B"
+                        strokeWidth={strokeW + 4}
+                        strokeOpacity={0.6}
+                        strokeDasharray="4 3"
+                        strokeLinecap="round"
+                        vectorEffect="non-scaling-stroke"
+                        pointerEvents="none"
+                      />
+                      <g data-handle="line-start" data-area-id={area.id} style={{ cursor: "crosshair" }}>
+                        <circle cx={p1.x} cy={p1.y} r={handleSize} fill="transparent" />
+                        <circle
+                          data-testid="line-handle-start"
+                          cx={p1.x}
+                          cy={p1.y}
+                          r={Math.max(3.5, 4 * zoomScale)}
+                          fill="#FFFFFF"
+                          stroke="#F59E0B"
+                          strokeWidth={1.5}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      </g>
+                      <g data-handle="line-end" data-area-id={area.id} style={{ cursor: "crosshair" }}>
+                        <circle cx={p2.x} cy={p2.y} r={handleSize} fill="transparent" />
+                        <circle
+                          data-testid="line-handle-end"
+                          cx={p2.x}
+                          cy={p2.y}
+                          r={Math.max(3.5, 4 * zoomScale)}
+                          fill="#FFFFFF"
+                          stroke="#F59E0B"
+                          strokeWidth={1.5}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      </g>
+                    </>
+                  )}
+                  {area.name && (
+                    <text
+                      x={Math.min(p1.x, p2.x) + 8}
+                      y={Math.min(p1.y, p2.y) - 6}
+                      fill={area.color}
+                      fontSize={11}
+                      fontWeight="bold"
+                      pointerEvents="none"
+                    >
+                      {area.name}
+                    </text>
+                  )}
+                </g>
+              );
+            }
+
             // Polygon
+            const polyRadii = getPolygonRadii(area);
+            const hasPolyRounding = polyRadii.some((r) => r > 0) && (area.points?.length ?? 0) >= 3;
+            const polyRoundedPath =
+              hasPolyRounding && area.points ? getRoundedPolygonPath(area.points, polyRadii) : "";
             const pointsStr = (area.points ?? []).map((p) => `${p.x},${p.y}`).join(" ");
             return (
               <g key={area.id} data-area-id={area.id} className="cursor-pointer">
-                <polygon
-                  data-testid={`area-polygon-${area.id}`}
-                  points={pointsStr}
-                  fill={area.color}
-                  fillOpacity={area.opacity}
-                  stroke={isSelected ? "#F59E0B" : "none"}
-                  strokeWidth={isSelected ? 2 : 0}
-                  strokeOpacity={isSelected ? 1 : 0}
-                  strokeDasharray={isSelected ? "4 3" : undefined}
-                  vectorEffect="non-scaling-stroke"
-                />
+                {hasPolyRounding ? (
+                  <path
+                    data-testid={`area-polygon-${area.id}`}
+                    d={polyRoundedPath}
+                    fill={area.color}
+                    fillOpacity={area.opacity}
+                    stroke={isSelected ? "#F59E0B" : "none"}
+                    strokeWidth={isSelected ? 2 : 0}
+                    strokeOpacity={isSelected ? 1 : 0}
+                    strokeDasharray={isSelected ? "4 3" : undefined}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                ) : (
+                  <polygon
+                    data-testid={`area-polygon-${area.id}`}
+                    points={pointsStr}
+                    fill={area.color}
+                    fillOpacity={area.opacity}
+                    stroke={isSelected ? "#F59E0B" : "none"}
+                    strokeWidth={isSelected ? 2 : 0}
+                    strokeOpacity={isSelected ? 1 : 0}
+                    strokeDasharray={isSelected ? "4 3" : undefined}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )}
                 {isSelected &&
                   (area.points ?? []).map((p, idx) => (
                     <g
@@ -1695,6 +2071,24 @@ export function PlanCanvas({
             stroke={activeAreaColor}
             strokeWidth={1.5}
             strokeDasharray="4 3"
+            vectorEffect="non-scaling-stroke"
+            pointerEvents="none"
+          />
+        )}
+
+        {/* Active line drawing preview */}
+        {drawLineData && (
+          <line
+            data-testid="drawing-line-preview"
+            x1={drawLineData.x1}
+            y1={drawLineData.y1}
+            x2={drawLineData.x2}
+            y2={drawLineData.y2}
+            stroke={activeAreaColor}
+            strokeWidth={editor.activeLineThickness ?? 3}
+            strokeOpacity={activeAreaOpacity}
+            strokeDasharray="4 3"
+            strokeLinecap="round"
             vectorEffect="non-scaling-stroke"
             pointerEvents="none"
           />

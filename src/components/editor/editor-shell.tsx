@@ -71,7 +71,53 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
     initialModelColors: floor.modelColors,
     initialDeletedFixtureIds: floor.deletedFixtureIds,
   });
-  const [backgroundOpacity, setBackgroundOpacity] = React.useState(100);
+  const savedOpacity = floor.background?.opacity ?? floor.backgroundOpacity;
+  const initialOpacity =
+    typeof savedOpacity === "number" && !Number.isNaN(savedOpacity)
+      ? (savedOpacity <= 1 ? Math.round(savedOpacity * 100) : Math.round(savedOpacity))
+      : 100;
+
+  const [prevFloorId, setPrevFloorId] = React.useState(floor.id);
+  const [backgroundOpacity, setBackgroundOpacity] = React.useState(initialOpacity);
+
+  if (prevFloorId !== floor.id) {
+    setPrevFloorId(floor.id);
+    setBackgroundOpacity(initialOpacity);
+  }
+
+  const handleBackgroundOpacityChange = React.useCallback(
+    (newOpacity: number) => {
+      setBackgroundOpacity(newOpacity);
+      if (editor.setBackgroundOpacity) {
+        editor.setBackgroundOpacity(newOpacity);
+      }
+      const normalized = newOpacity > 1 ? newOpacity / 100 : newOpacity;
+      updateProject(project.id, (current) => {
+        const floors = current.floors ?? [];
+        const index = floors.findIndex((f) => f.id === floor.id);
+        if (index < 0) return current;
+        const currentFloor = floors[index];
+        const nextBg = currentFloor.background
+          ? {
+            ...currentFloor.background,
+            opacity: normalized,
+          }
+          : undefined;
+        const nextFloors = [...floors];
+        nextFloors[index] = {
+          ...currentFloor,
+          background: nextBg,
+          backgroundOpacity: normalized,
+        };
+        return {
+          ...current,
+          updatedAt: new Date().toISOString(),
+          floors: nextFloors,
+        };
+      });
+    },
+    [editor, floor.id, project.id],
+  );
   const [activeAreaColor, setActiveAreaColor] = React.useState<string>("#2563EB");
   const [activeAreaOpacity, setActiveAreaOpacity] = React.useState<number>(0.18);
   const [leftSidebarOpen, setLeftSidebarOpen] = React.useState(true);
@@ -99,16 +145,16 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
       className="-mx-4 -my-6 flex flex-col overflow-y-auto border bg-background lg:-mx-8 lg:h-[calc(100svh-3.5rem)] lg:overflow-hidden"
     >
       {/* ── Editor header ──────────────────────────────────────────────── */}
-      <header className="sticky top-0 z-10 flex h-12 shrink-0 items-center gap-3 border-b bg-background/95 px-3 backdrop-blur lg:static">
-        <Button asChild variant="ghost" size="sm" title="Back to projects">
-          <Link href="/projects" onClick={() => editor.flushAutosave()}>
-            <ArrowLeftIcon />
-            Projects
-          </Link>
-        </Button>
+      <header className="sticky top-0 z-20 flex h-12 shrink-0 items-center justify-between border-b bg-background/95 px-3 backdrop-blur lg:static relative">
+        <div className="flex min-w-0 items-center gap-2 text-sm z-10">
+          <Button asChild variant="ghost" size="sm" title="Back to projects" className="h-7 px-2 text-xs gap-1">
+            <Link href="/projects" onClick={() => editor.flushAutosave()}>
+              <ArrowLeftIcon className="size-3.5" />
+              <span className="hidden sm:inline">Projects</span>
+            </Link>
+          </Button>
 
-        <div className="flex min-w-0 items-center gap-2 text-sm">
-          <span className="max-w-36 truncate font-semibold sm:max-w-56">
+          <span className="max-w-24 truncate font-semibold sm:max-w-40 md:max-w-52">
             {project.name}
           </span>
           <span className="text-muted-foreground">/</span>
@@ -122,7 +168,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
             >
               <SelectTrigger
                 size="sm"
-                className="h-7 min-w-32 gap-1 text-xs font-medium"
+                className="h-7 min-w-24 sm:min-w-28 md:min-w-32 gap-1 text-xs font-medium"
                 aria-label="Switch floor"
               >
                 <LayersIcon className="size-3.5 text-muted-foreground" />
@@ -144,7 +190,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           )}
 
           {/* Floor actions: Rename, Add Floor, Delete Floor */}
-          <div className="flex items-center gap-0.5 ml-1">
+          <div className="flex items-center gap-0.5 ml-0.5">
             <Button
               type="button"
               size="icon-xs"
@@ -185,20 +231,27 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
               <Trash2Icon className="size-3" aria-hidden />
             </Button>
           </div>
+        </div>
 
-          {/* Drawing Toolbar positioned directly to the right of the Delete icon */}
-          <div className="ml-1 sm:ml-2 flex items-center shrink-0">
+        {/* Center: Drawing Editor Toolbar horizontally centered across the ENTIRE editor page/header */}
+        <div
+          data-testid="header-centered-toolbar-container"
+          className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 flex items-center justify-center max-w-[calc(100%-200px)] sm:max-w-[calc(100%-280px)] md:max-w-[calc(100%-380px)]"
+        >
+          <div className="pointer-events-auto flex items-center">
             <DrawingToolsBar
               editor={editor}
               activeAreaColor={activeAreaColor}
               onActiveAreaColorChange={setActiveAreaColor}
               activeAreaOpacity={activeAreaOpacity}
               onActiveAreaOpacityChange={setActiveAreaOpacity}
+              backgroundOpacity={backgroundOpacity}
+              onBackgroundOpacityChange={handleBackgroundOpacityChange}
             />
           </div>
         </div>
 
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex items-center gap-2 z-10 shrink-0">
           <ExportCenterDialog
             project={currentProject}
             defaultFloorId={floor.id}
@@ -228,17 +281,16 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
       {/* ── Panels ─────────────────────────────────────────────────────── */}
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <aside
-          className={`shrink-0 bg-card transition-all duration-300 ease-in-out ${
-            leftSidebarOpen
+          className={`shrink-0 bg-card transition-all duration-300 ease-in-out ${leftSidebarOpen
               ? "w-full border-b opacity-100 lg:h-full lg:w-64 lg:overflow-y-auto lg:border-b-0 lg:border-r"
               : "max-h-0 w-full overflow-hidden border-0 p-0 opacity-0 pointer-events-none lg:max-h-none lg:h-full lg:w-0"
-          }`}
+            }`}
         >
           <div className="w-full lg:w-64">
             <FixturePalette
               editor={editor}
               backgroundOpacity={backgroundOpacity}
-              onBackgroundOpacityChange={setBackgroundOpacity}
+              onBackgroundOpacityChange={handleBackgroundOpacityChange}
               onCloseSidebar={() => setLeftSidebarOpen(false)}
             />
           </div>
@@ -262,6 +314,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
               <PanelLeftOpenIcon className="size-3.5" />
             </Button>
           )}
+
           <PlanCanvas
             editor={editor}
             activeEntry={activeEntry}

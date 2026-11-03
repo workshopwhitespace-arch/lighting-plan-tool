@@ -104,6 +104,20 @@ describe("DrawingToolsBar (Phase 8E)", () => {
     expect(html).toContain('data-testid="area-palette-btn"');
   });
 
+  it("renders toolbar directly without white container, card background, outer border, or drop shadow", () => {
+    const editor = createMockEditor();
+    const html = renderToString(<DrawingToolsBar editor={editor} />);
+
+    // Container should NOT have white/card background, border, or shadow styling
+    const barMatch = html.match(/data-testid="drawing-tools-bar"[^>]*class="([^"]*)"/);
+    expect(barMatch).toBeTruthy();
+    const classList = barMatch![1];
+    expect(classList).not.toContain("bg-card");
+    expect(classList).not.toContain("bg-white");
+    expect(classList).not.toContain("shadow-md");
+    expect(classList).not.toContain("border ");
+  });
+
   it("indicates active crop state and shows Reset Crop button when a crop is applied", () => {
     const editor = createMockEditor({
       crop: { x: 50, y: 50, width: 400, height: 300 },
@@ -200,7 +214,118 @@ describe("DrawingToolsBar (Phase 8E)", () => {
 
     expect(html).not.toContain('data-testid="drawing-white-bg-btn"');
     expect(html).not.toContain("White BG");
+    expect(html).not.toContain("Background");
     expect(html).toContain('data-testid="drawing-mode-color"');
     expect(html).toContain('data-testid="drawing-mode-bw"');
+  });
+
+  it("shows Corner Radius icon when Rectangle Area tool is active", () => {
+    const editor = createMockEditor({ tool: "area-rect", selectedAreaId: null });
+    const html = renderToString(<DrawingToolsBar editor={editor} />);
+
+    expect(html).toContain('data-testid="area-radius-btn"');
+    expect(html).toContain("Rectangle corner radius");
+  });
+
+  it("shows Corner Radius icon when a rectangle is selected", () => {
+    const editor = createMockEditor({
+      tool: "select",
+      selectedAreaId: "rect-1",
+      doc: {
+        fixtures: [],
+        areas: [
+          {
+            id: "rect-1",
+            type: "rectangle",
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            color: "#2563EB",
+            opacity: 0.2,
+          },
+        ],
+      },
+    });
+    const html = renderToString(<DrawingToolsBar editor={editor} />);
+
+    expect(html).toContain('data-testid="area-radius-btn"');
+  });
+
+  it("shows Corner Radius icon when Polygon Area tool is active", () => {
+    const editor = createMockEditor({ tool: "area-polygon", selectedAreaId: null });
+    const html = renderToString(<DrawingToolsBar editor={editor} />);
+
+    expect(html).toContain('data-testid="polygon-radius-btn"');
+    expect(html).toContain("Polygon corner radius");
+  });
+
+  it("shows Corner Radius icon when a polygon is selected", () => {
+    const editor = createMockEditor({
+      tool: "select",
+      selectedAreaId: "poly-1",
+      doc: {
+        fixtures: [],
+        areas: [
+          {
+            id: "poly-1",
+            type: "polygon",
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            points: [
+              { x: 0, y: 0 },
+              { x: 100, y: 0 },
+              { x: 50, y: 100 },
+            ],
+            color: "#10B981",
+            opacity: 0.2,
+          },
+        ],
+      },
+    });
+    const html = renderToString(<DrawingToolsBar editor={editor} />);
+
+    expect(html).toContain('data-testid="polygon-radius-btn"');
+  });
+
+  it("does NOT show Corner Radius icon for unrelated tools with nothing selected", () => {
+    const editor = createMockEditor({ tool: "select", selectedAreaId: null });
+    const html = renderToString(<DrawingToolsBar editor={editor} />);
+
+    expect(html).not.toContain('data-testid="area-radius-btn"');
+    expect(html).not.toContain('data-testid="polygon-radius-btn"');
+    expect(html).not.toContain('data-testid="line-thickness-btn"');
+  });
+
+  it("shows Line Thickness icon when Line tool is active or a line is selected", () => {
+    const editorActive = createMockEditor({ tool: "line", selectedAreaId: null });
+    const htmlActive = renderToString(<DrawingToolsBar editor={editorActive} />);
+    expect(htmlActive).toContain('data-testid="line-thickness-btn"');
+
+    const editorSelected = createMockEditor({
+      tool: "select",
+      selectedAreaId: "line-1",
+      doc: {
+        fixtures: [],
+        areas: [
+          {
+            id: "line-1",
+            type: "line",
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 50,
+            points: [{ x: 0, y: 0 }, { x: 100, y: 50 }],
+            strokeWidth: 4,
+            color: "#6366F1",
+            opacity: 1.0,
+          },
+        ],
+      },
+    });
+    const htmlSelected = renderToString(<DrawingToolsBar editor={editorSelected} />);
+    expect(htmlSelected).toContain('data-testid="line-thickness-btn"');
   });
 });

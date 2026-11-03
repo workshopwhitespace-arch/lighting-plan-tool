@@ -76,6 +76,7 @@ export type EditorTool =
   | "pan"
   | "crop"
   | "area-rect"
-  | "area-polygon";
+  | "area-polygon"
+  | "line";
 
 export const EMPTY_DOC: EditorDoc = { fixtures: [], areas: [] };

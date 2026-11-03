@@ -15,6 +15,7 @@ import {
   getLegendRectOpacity,
   createExportRenderContext,
 } from "@/lib/export/drawing-render";
+import { getRectangleRadii } from "@/lib/editor/corner-radius";
 import {
   buildExportFilename,
   getProjectExportSettings,
@@ -196,9 +197,29 @@ export async function exportToPdf(
 
         // Render architectural underlay image
         if (raster) {
+          const rawOpacity = floor.background?.opacity ?? floor.backgroundOpacity;
+          const bgOpacity =
+            typeof rawOpacity === "number" && !Number.isNaN(rawOpacity)
+              ? (rawOpacity > 1 ? rawOpacity / 100 : rawOpacity)
+              : 1.0;
+          const clampedOpacity = Math.max(0.0, Math.min(1.0, bgOpacity));
+
           const imgFormat = raster.dataUrl.startsWith("data:image/jpeg") ? "JPEG" : "PNG";
           const rasterAlias = `floor_raster_${floor.id}`;
-          doc.addImage(raster.dataUrl, imgFormat, fit.x, fit.y, fit.width, fit.height, rasterAlias);
+
+          if (clampedOpacity < 1.0) {
+            // White underlay matching the editor's plan canvas white background surface
+            doc.setFillColor(255, 255, 255);
+            doc.rect(fit.x, fit.y, fit.width, fit.height, "F");
+
+            doc.saveGraphicsState();
+            doc.setGState(getGState(clampedOpacity));
+            doc.addImage(raster.dataUrl, imgFormat, fit.x, fit.y, fit.width, fit.height, rasterAlias);
+            doc.restoreGraphicsState();
+            doc.setGState(getGState(1.0));
+          } else {
+            doc.addImage(raster.dataUrl, imgFormat, fit.x, fit.y, fit.width, fit.height, rasterAlias);
+          }
         } else {
           doc.setFillColor(250, 250, 250);
           doc.setDrawColor(209, 213, 219);
@@ -237,10 +258,33 @@ export async function exportToPdf(
             const aw = area.width * fit.scale;
             const ah = area.height * fit.scale;
 
+            const radii = getRectangleRadii(area);
+            const maxRadius = Math.max(radii.tl, radii.tr, radii.br, radii.bl);
+
             doc.saveGraphicsState();
             doc.setGState(gState);
             doc.setFillColor(r, g, b);
-            doc.rect(ax, ay, aw, ah, "F");
+            if (maxRadius > 0) {
+              const scaledR = Math.min(aw / 2, ah / 2, maxRadius * fit.scale);
+              doc.roundedRect(ax, ay, aw, ah, scaledR, scaledR, "F");
+            } else {
+              doc.rect(ax, ay, aw, ah, "F");
+            }
+            doc.restoreGraphicsState();
+          } else if (area.type === "line") {
+            const p1 = area.points?.[0] ?? { x: area.x, y: area.y };
+            const p2 = area.points?.[1] ?? { x: area.x + area.width, y: area.y + area.height };
+            const lx1 = fit.x + (p1.x - cropX) * fit.scale;
+            const ly1 = fit.y + (p1.y - cropY) * fit.scale;
+            const lx2 = fit.x + (p2.x - cropX) * fit.scale;
+            const ly2 = fit.y + (p2.y - cropY) * fit.scale;
+            const strokeW = Math.max(0.5, (area.strokeWidth || 3) * fit.scale);
+
+            doc.saveGraphicsState();
+            doc.setGState(gState);
+            doc.setDrawColor(r, g, b);
+            doc.setLineWidth(strokeW);
+            doc.line(lx1, ly1, lx2, ly2);
             doc.restoreGraphicsState();
           } else if (area.type === "polygon" && area.points && area.points.length >= 3) {
             const areaPoints = area.points;

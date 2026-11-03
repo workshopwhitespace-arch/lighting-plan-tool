@@ -2,11 +2,18 @@
  * Area marking, drawing crop, and display mode types.
  */
 
-export type AreaShapeType = "rectangle" | "polygon";
+export type AreaShapeType = "rectangle" | "polygon" | "line";
 
 export interface AreaPoint {
   x: number;
   y: number;
+}
+
+export interface CornerRadii {
+  tl: number;
+  tr: number;
+  br: number;
+  bl: number;
 }
 
 export interface AreaShape {
@@ -21,18 +28,30 @@ export interface AreaShape {
   width: number;
   /** Height in plan units */
   height: number;
-  /** Vertices for custom polygon areas (in plan coordinates) */
+  /** Vertices for custom polygon areas or endpoints for lines (in plan coordinates) */
   points?: AreaPoint[];
   /** Fill and outline color (HEX) */
   color: string;
   /** Fill opacity (0.05 to 1.00, default approx 0.18) */
   opacity: number;
-  /** Stroke outline width in plan units (default 1.5) */
+  /** Stroke outline width in plan units (default 1.5 for areas, customizable for lines) */
   strokeWidth?: number;
   /** Stroke outline opacity (default 0.7) */
   strokeOpacity?: number;
   /** Associated fixture IDs (if linked to a fixture or fixture group) */
   fixtureIds?: string[];
+  /** Uniform corner radius for rectangle (in plan units) */
+  borderRadius?: number;
+  /** Independent corner radii for rectangle */
+  cornerRadii?: CornerRadii;
+  /** Whether rectangle corner radii are linked together (default true) */
+  radiusLinked?: boolean;
+  /** Uniform corner radius for polygon vertices (in plan units) */
+  polygonRadius?: number;
+  /** Independent per-vertex radii for polygon (matching points array) */
+  pointRadii?: number[];
+  /** Whether polygon vertex radii are linked together (default true) */
+  polygonRadiusLinked?: boolean;
 }
 
 export interface CropBox {

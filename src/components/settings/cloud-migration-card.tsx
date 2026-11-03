@@ -14,6 +14,7 @@ import {
   inspectLocalData,
   migrateLocalDataToSupabase,
   clearLocalDataAfterMigration,
+  formatSupabaseError,
   type LocalDataInventory,
   type MigrationProgress,
   type MigrationResult,
@@ -75,6 +76,7 @@ export function CloudMigrationCard() {
       setResult(res);
       await scanInventory();
     } catch (err) {
+      const formatted = formatSupabaseError("migration pipeline", err);
       setResult({
         success: false,
         migratedCounts: { projects: 0, floors: 0, fixtures: 0, drawings: 0, library: 0 },
@@ -84,7 +86,7 @@ export function CloudMigrationCard() {
             id: "system",
             type: "project",
             name: "Migration Execution",
-            error: err instanceof Error ? err.message : String(err),
+            ...formatted,
           },
         ],
         verified: false,
@@ -246,18 +248,46 @@ export function CloudMigrationCard() {
             </div>
 
             {result.failedItems.length > 0 && (
-              <div className="mt-2 flex flex-col gap-1.5 border-t border-destructive/20 pt-2">
+              <div className="mt-2 flex flex-col gap-2 border-t border-destructive/20 pt-2">
                 <span className="font-semibold text-destructive">Failed Items:</span>
                 {result.failedItems.map((fail, idx) => (
-                  <div key={idx} className="text-[11px] text-destructive/90">
-                    • <strong>{fail.name}</strong> ({fail.type}): {fail.error}
+                  <div
+                    key={idx}
+                    className="flex flex-col gap-1 rounded border border-destructive/25 bg-destructive/5 p-2.5 text-[11px] text-destructive"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                      <span>• <strong>{fail.name}</strong> ({fail.type})</span>
+                      {fail.operation && (
+                        <span className="rounded bg-destructive/15 px-1.5 py-0.5 font-mono text-[10px]">
+                          {fail.operation}
+                        </span>
+                      )}
+                      {fail.code && (
+                        <span className="rounded bg-destructive/15 px-1.5 py-0.5 font-mono text-[10px]">
+                          Code: {fail.code}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] opacity-95">
+                      {fail.error}
+                    </div>
+                    {fail.details && (
+                      <div className="text-[10px] opacity-80">
+                        Details: {fail.details}
+                      </div>
+                    )}
+                    {fail.hint && (
+                      <div className="text-[10px] opacity-80">
+                        Hint: {fail.hint}
+                      </div>
+                    )}
                   </div>
                 ))}
                 <Button
                   variant="outline"
                   size="sm"
                   onClick={() => handleStartMigration(result.failedItems.map((f) => f.id))}
-                  className="mt-2 h-7 w-fit gap-1 text-[11px]"
+                  className="mt-1 h-7 w-fit gap-1 text-[11px]"
                 >
                   <RefreshCwIcon className="size-3" /> Retry Failed Items
                 </Button>
