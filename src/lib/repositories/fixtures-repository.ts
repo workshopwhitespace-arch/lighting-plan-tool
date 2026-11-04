@@ -13,13 +13,30 @@ import {
   type FixtureLibraryEntry,
   type SymbolType,
 } from "@/lib/fixtures/library";
-import { getFixtureImage, saveFixtureImage } from "@/lib/fixtures/fixture-images";
+import {
+  getFixtureImage,
+  saveFixtureImage,
+  listFixtureImages,
+  importFixtureImagesPackage,
+  type FixtureImagesPackage,
+} from "@/lib/fixtures/fixture-images";
+import { refreshFixtureImages } from "@/hooks/use-fixture-images";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
 import {
   uploadFixtureImageToCloud,
   getSignedFixtureImageUrl,
   downloadDrawingFromCloud,
+  normalizeFixtureStoragePath,
 } from "@/lib/supabase/storage";
+
+export interface FixtureImageAuditReport {
+  totalAudited: number;
+  validCloud: number;
+  localOnlyUploaded: number;
+  missingImages: number;
+  repairedStoragePaths: number;
+  errors: Array<{ id: string; model: string; error: string }>;
+}
 
 export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntry[] | null> {
   if (!isCloudConfigured()) {
@@ -78,26 +95,71 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
       wattages = normalizeWattages(item.wattage ?? 10);
     }
 
-    let imageUrl =
-      item.image_url && !item.image_url.startsWith("blob:")
-        ? item.image_url
-        : undefined;
+    let imageUrl: string | undefined = undefined;
+    const cleanStoragePath = normalizeFixtureStoragePath(item.image_url);
 
-    if (imageUrl && !imageUrl.startsWith("http") && !imageUrl.startsWith("data:")) {
+    if (cleanStoragePath) {
+      // If the database stored a temporary signed URL or bucket-prefixed URL,
+      // update the record in the background with the permanent storage path.
+      if (item.image_url !== cleanStoragePath) {
+        void supabase
+          .from("fixtures")
+          .update({ image_url: cleanStoragePath })
+          .eq("id", item.id);
+      }
+
+      // Check whether local IndexedDB already has this fixture image
       try {
-        const signed = await getSignedFixtureImageUrl(imageUrl);
-        if (signed) {
-          downloadDrawingFromCloud(imageUrl)
+        const localBlob = await getFixtureImage(item.id);
+        if (!localBlob) {
+          // PC B / new device: fetch a fresh signed URL for instant display
+          const signed = await getSignedFixtureImageUrl(cleanStoragePath);
+          if (signed) {
+            imageUrl = signed;
+          }
+          // Asynchronously download and cache the blob into IndexedDB
+          void downloadDrawingFromCloud(cleanStoragePath)
             .then(async (blob) => {
               if (blob) {
                 await saveFixtureImage(item.id, blob, blob.type, item.model);
+                await refreshFixtureImages();
               }
             })
-            .catch(() => {});
-          imageUrl = signed;
+            .catch((err) => {
+              console.warn(`Could not cache cloud image for ${item.model}:`, err);
+            });
+        } else {
+          // Local blob is already cached; we can keep cleanStoragePath or generate signed
+          imageUrl = cleanStoragePath;
         }
       } catch {
-        // Fallback to storing path
+        imageUrl = cleanStoragePath;
+      }
+    } else if (
+      item.image_url &&
+      !item.image_url.startsWith("blob:") &&
+      (item.image_url.startsWith("data:") || item.image_url.startsWith("http"))
+    ) {
+      imageUrl = item.image_url;
+    } else {
+      // Cloud database has no image_url: check if local IndexedDB has a blob (PC A)
+      try {
+        const localBlob =
+          (await getFixtureImage(item.id)) ||
+          (item.model ? await getFixtureImage(item.model) : null);
+        if (localBlob) {
+          // Upload to Supabase Storage and repair the database record in background
+          void uploadFixtureImageToCloud(item.id, localBlob).then(async (uploadRes) => {
+            if (uploadRes?.storagePath) {
+              await supabase
+                .from("fixtures")
+                .update({ image_url: uploadRes.storagePath })
+                .eq("id", item.id);
+            }
+          });
+        }
+      } catch {
+        // Ignore background upload errors
       }
     }
 
@@ -151,22 +213,27 @@ export async function syncFixtureToCloud(
     return false;
   }
 
-  // Upload image to Supabase Storage if an IndexedDB blob is available and image_url is not already a persistent storage path
-  let finalImageUrl: string | null =
-    fixture.imageUrl && !fixture.imageUrl.startsWith("blob:")
-      ? fixture.imageUrl
-      : null;
+  // Upload image to Supabase Storage if an IndexedDB blob is available
+  let finalImageUrl: string | null = null;
 
   try {
-    const localBlob = await getFixtureImage(fixture.id);
+    const localBlob =
+      (await getFixtureImage(fixture.id)) ||
+      (fixture.model ? await getFixtureImage(fixture.model) : null);
+
     if (localBlob) {
       const uploadRes = await uploadFixtureImageToCloud(fixture.id, localBlob);
       if (uploadRes?.storagePath) {
         finalImageUrl = uploadRes.storagePath;
       }
+    } else if (fixture.imageUrl) {
+      finalImageUrl = normalizeFixtureStoragePath(fixture.imageUrl) || fixture.imageUrl;
     }
   } catch (err) {
     console.warn(`Could not upload fixture image for ${fixture.id} to cloud:`, err);
+    if (fixture.imageUrl) {
+      finalImageUrl = normalizeFixtureStoragePath(fixture.imageUrl) || fixture.imageUrl;
+    }
   }
 
   const wattages = normalizeWattages(fixture.wattages);
@@ -326,4 +393,264 @@ export async function getFixtureLibrary(): Promise<{
   }
 
   return { entries: loadLocalLibrary(), source: "local" };
+}
+
+/**
+ * Comprehensive cross-device audit and repair engine for fixture library images.
+ * Idempotently reconciles:
+ * 1. PC A local-only images (IndexedDB -> Supabase Storage upload -> DB update).
+ * 2. Unclean database image paths (expired signed URLs / bucket prefixes -> clean storage path).
+ * 3. PC B missing images (Supabase Storage -> download -> cache into IndexedDB).
+ * 4. Refreshes application-wide reactive image cache upon completion.
+ */
+export async function repairAndSyncAllFixtureImages(): Promise<FixtureImageAuditReport> {
+  const report: FixtureImageAuditReport = {
+    totalAudited: 0,
+    validCloud: 0,
+    localOnlyUploaded: 0,
+    missingImages: 0,
+    repairedStoragePaths: 0,
+    errors: [],
+  };
+
+  if (!isCloudConfigured()) {
+    return report;
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    return report;
+  }
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return report;
+  }
+
+  const { data: fixtures, error } = await supabase
+    .from("fixtures")
+    .select("id, model, image_url")
+    .eq("user_id", user.id);
+
+  if (error || !fixtures) {
+    return report;
+  }
+
+  report.totalAudited = fixtures.length;
+
+  for (const f of fixtures) {
+    try {
+      const cleanPath = normalizeFixtureStoragePath(f.image_url);
+
+      // Check IndexedDB
+      const localBlob =
+        (await getFixtureImage(f.id)) ||
+        (f.model ? await getFixtureImage(f.model) : null);
+
+      if (cleanPath) {
+        report.validCloud++;
+
+        // 1. Repair DB path if it held an expired signed URL or dirty prefix
+        if (f.image_url !== cleanPath) {
+          const { error: updateErr } = await supabase
+            .from("fixtures")
+            .update({ image_url: cleanPath })
+            .eq("id", f.id);
+          if (!updateErr) {
+            report.repairedStoragePaths++;
+          }
+        }
+
+        // 2. If local device is missing the blob, download and cache it locally
+        if (!localBlob) {
+          try {
+            const blob = await downloadDrawingFromCloud(cleanPath);
+            if (blob) {
+              await saveFixtureImage(f.id, blob, blob.type, f.model);
+            }
+          } catch (downloadErr) {
+            console.warn(`Could not cache cloud image for ${f.model}:`, downloadErr);
+          }
+        }
+      } else if (localBlob) {
+        // 3. Image exists only locally in IndexedDB: upload to Supabase Storage
+        const uploadRes = await uploadFixtureImageToCloud(f.id, localBlob);
+        if (uploadRes?.storagePath) {
+          await supabase
+            .from("fixtures")
+            .update({ image_url: uploadRes.storagePath })
+            .eq("id", f.id);
+          report.localOnlyUploaded++;
+          report.validCloud++;
+        }
+      } else {
+        // 4. Truly missing image (never uploaded locally or in cloud)
+        report.missingImages++;
+      }
+    } catch (err) {
+      report.errors.push({
+        id: f.id,
+        model: f.model,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Notify UI of updated image cache
+  await refreshFixtureImages();
+
+  return report;
+}
+
+export interface LocalCloudSyncReport {
+  totalScannedLocal: number;
+  uploadedCount: number;
+  updatedDbRows: number;
+  alreadyInCloud: number;
+  errors: Array<{ id: string; model?: string; error: string }>;
+}
+
+/**
+ * Pushes every single local fixture image in IndexedDB to Supabase Storage,
+ * and updates corresponding fixtures table rows with permanent storage paths.
+ * Can be run directly on PC A or on PC B after importing an image backup package.
+ */
+export async function syncAllLocalImagesToCloud(): Promise<LocalCloudSyncReport> {
+  const report: LocalCloudSyncReport = {
+    totalScannedLocal: 0,
+    uploadedCount: 0,
+    updatedDbRows: 0,
+    alreadyInCloud: 0,
+    errors: [],
+  };
+
+  if (!isCloudConfigured()) {
+    report.errors.push({ id: "all", error: "Supabase Cloud is not configured." });
+    return report;
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    report.errors.push({ id: "all", error: "Supabase client unavailable." });
+    return report;
+  }
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    report.errors.push({
+      id: "all",
+      error: "You must be signed in to synchronize images to Supabase.",
+    });
+    return report;
+  }
+
+  const localImages = await listFixtureImages();
+  report.totalScannedLocal = localImages.length;
+
+  if (localImages.length === 0) {
+    return report;
+  }
+
+  // Fetch all cloud fixtures for this user
+  const { data: cloudFixtures, error: fixErr } = await supabase
+    .from("fixtures")
+    .select("id, model, image_url")
+    .eq("user_id", user.id);
+
+  if (fixErr) {
+    report.errors.push({
+      id: "all",
+      error: `Failed to query cloud fixtures: ${fixErr.message}`,
+    });
+    return report;
+  }
+
+  const fixturesList = cloudFixtures || [];
+  const fixtureById = new Map<string, (typeof fixturesList)[0]>();
+  const fixturesByModel = new Map<string, Array<(typeof fixturesList)[0]>>();
+
+  for (const f of fixturesList) {
+    fixtureById.set(f.id, f);
+    if (f.model) {
+      const key = f.model.trim().toLowerCase();
+      const existing = fixturesByModel.get(key) || [];
+      existing.push(f);
+      fixturesByModel.set(key, existing);
+    }
+  }
+
+  for (const record of localImages) {
+    if (!record.blob || record.blob.size === 0) continue;
+    try {
+      // 1. Upload to Supabase Storage under user-scoped path
+      const uploadRes = await uploadFixtureImageToCloud(record.fixtureId, record.blob);
+      if (!uploadRes?.storagePath) {
+        throw new Error("Upload did not return storage path");
+      }
+      report.uploadedCount++;
+      const storagePath = uploadRes.storagePath;
+
+      // 2. Identify all database fixtures that should receive this image
+      const targetIds = new Set<string>();
+      if (fixtureById.has(record.fixtureId)) {
+        targetIds.add(record.fixtureId);
+      }
+      if (record.model) {
+        const matching = fixturesByModel.get(record.model.trim().toLowerCase()) || [];
+        for (const m of matching) {
+          targetIds.add(m.id);
+        }
+      }
+
+      // 3. Update database rows with permanent relative path
+      for (const id of targetIds) {
+        const { error: updateErr } = await supabase
+          .from("fixtures")
+          .update({ image_url: storagePath })
+          .eq("id", id)
+          .eq("user_id", user.id);
+
+        if (!updateErr) {
+          report.updatedDbRows++;
+        }
+      }
+    } catch (err) {
+      report.errors.push({
+        id: record.fixtureId,
+        model: record.model,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  await refreshFixtureImages();
+  return report;
+}
+
+/**
+ * High-level recovery: imports an exported package from PC A into local IndexedDB
+ * and immediately synchronizes all restored images to Supabase Cloud.
+ */
+export async function importAndUploadImagesPackage(
+  bundleOrJson: string | FixtureImagesPackage,
+): Promise<{
+  importedCount: number;
+  syncReport: LocalCloudSyncReport;
+  errors: string[];
+}> {
+  const importRes = await importFixtureImagesPackage(bundleOrJson);
+  const syncReport = await syncAllLocalImagesToCloud();
+  return {
+    importedCount: importRes.importedCount,
+    syncReport,
+    errors: importRes.errors.concat(
+      syncReport.errors.map((e) => `${e.model || e.id}: ${e.error}`),
+    ),
+  };
 }

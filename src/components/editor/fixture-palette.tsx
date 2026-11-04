@@ -22,6 +22,7 @@ import {
 import { formatWattages, FIXTURE_SERIES } from "@/lib/fixtures/library";
 import { useFixtureLibrary } from "@/hooks/use-fixture-library";
 import {
+  handleFixtureImageError,
   resolveFixtureImageUrl,
   useFixtureImages,
 } from "@/hooks/use-fixture-images";
@@ -64,7 +65,7 @@ function SymbolPreview({
   return (
     <svg
       viewBox="-18 -18 36 36"
-      className="size-9 shrink-0 rounded-md border bg-white p-0.5"
+      className="size-6.5 shrink-0 rounded-md border bg-white p-0.5"
       aria-hidden="true"
     >
       <FixtureSymbol fixture={fixture} selected={false} />
@@ -199,11 +200,11 @@ export function FixturePalette({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-5 overflow-y-auto p-4">
+    <div className="flex h-full min-h-0 flex-col gap-3.5 overflow-y-auto p-3">
       {/* ── Tools ─────────────────────────────────────────────────────── */}
       <section>
         <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
             Tools
           </h3>
           {onCloseSidebar && (
@@ -214,13 +215,13 @@ export function FixturePalette({
               onClick={onCloseSidebar}
               title="Hide sidebar"
               aria-label="Hide sidebar"
-              className="text-muted-foreground hover:text-foreground"
+              className="size-6 text-muted-foreground hover:text-foreground"
             >
               <PanelLeftCloseIcon className="size-3.5" />
             </Button>
           )}
         </div>
-        <div className="mt-2 grid grid-cols-2 gap-2">
+        <div className="mt-1.5 grid grid-cols-2 gap-1.5">
           <Button
             type="button"
             size="sm"
@@ -228,8 +229,9 @@ export function FixturePalette({
             aria-pressed={tool === "select"}
             onClick={() => setTool("select")}
             title="Select / move (V)"
+            className="h-8 text-xs"
           >
-            <MousePointer2Icon /> Select
+            <MousePointer2Icon className="size-3.5" /> Select
           </Button>
           <Button
             type="button"
@@ -238,39 +240,40 @@ export function FixturePalette({
             aria-pressed={tool === "pan"}
             onClick={() => setTool("pan")}
             title="Pan canvas (H, or hold Space)"
+            className="h-8 text-xs"
           >
-            <HandIcon /> Pan
+            <HandIcon className="size-3.5" /> Pan
           </Button>
         </div>
-        <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
-          Hold <kbd className="rounded border bg-muted px-1 font-mono text-[10px]">Space</kbd>{" "}
-          to pan anywhere · scroll to zoom at cursor.
+        <p className="mt-1 text-[10.5px] leading-snug text-muted-foreground">
+          Hold <kbd className="rounded border bg-muted px-1 font-mono text-[9.5px]">Space</kbd>{" "}
+          to pan · scroll to zoom.
         </p>
       </section>
 
       {/* ── Fixture palette ───────────────────────────────────────────── */}
-      <section>
+      <section className="flex flex-col min-h-0">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
             Fixtures
           </h3>
           <Link
             href="/fixtures"
             target="_blank"
-            className="flex items-center gap-1 text-[11px] font-medium text-amber-600 hover:text-amber-500"
+            className="flex items-center gap-1 text-[10.5px] font-medium text-amber-600 hover:text-amber-500"
             title="Manage fixture library in a new tab"
           >
             Library <ExternalLinkIcon className="size-3" />
           </Link>
         </div>
-        <p className="mt-1 text-[11px] text-muted-foreground">
-          Select a fixture, choose wattage if available, then click canvas to place.
+        <p className="mt-0.5 text-[9.5px] leading-tight text-muted-foreground">
+          Select fixture, choose wattage, click canvas to place.
         </p>
 
-        <div className="mt-2 space-y-1.5">
+        <div className="mt-1 space-y-1">
           <Select value={seriesFilter} onValueChange={setSeriesFilter}>
             <SelectTrigger
-              className="h-7 text-xs font-medium"
+              className="h-6 text-[10.5px] font-medium"
               aria-label="Filter by series"
             >
               <SelectValue placeholder="All Series" />
@@ -288,23 +291,23 @@ export function FixturePalette({
           </Select>
 
           <div className="relative">
-            <SearchIcon className="absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
+            <SearchIcon className="absolute left-2 top-1.5 size-3 text-muted-foreground" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search model, series, wattage..."
-              className="h-7 w-full rounded-md border bg-background pl-8 pr-2 text-xs outline-none focus:border-primary"
+              className="h-6 w-full rounded-md border bg-background pl-6.5 pr-2 text-[10.5px] outline-none focus:border-primary"
             />
           </div>
         </div>
 
         {displayedFixtures.length === 0 ? (
-          <div className="mt-3 rounded-lg border border-dashed p-3 text-center text-xs text-muted-foreground">
+          <div className="mt-1.5 rounded-lg border border-dashed p-2 text-center text-[10.5px] text-muted-foreground">
             No fixtures match &ldquo;{search}&rdquo;.
           </div>
         ) : (
-          <ul className="mt-2 max-h-96 space-y-1.5 overflow-y-auto pr-0.5">
+          <ul className="mt-1 max-h-40 md:max-h-44 min-h-16 space-y-0.5 overflow-y-auto pr-0.5">
             {displayedFixtures.map((entry) => {
               const active = tool === "place" && activeTypeId === entry.id;
               const wattage = wattageFor(entry);
@@ -327,7 +330,7 @@ export function FixturePalette({
                 >
                   <div
                     className={[
-                      "flex flex-col rounded-lg border transition-colors",
+                      "flex flex-col rounded-md border transition-colors",
                       active
                         ? "border-primary bg-primary/10 shadow-xs"
                         : "border-border bg-card hover:bg-muted/70",
@@ -337,18 +340,25 @@ export function FixturePalette({
                       type="button"
                       aria-pressed={active}
                       onClick={() => chooseEntry(entry)}
-                      className="flex min-w-0 w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex min-w-0 w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       {imageSrc ? (
                         <FixtureImage
                           src={imageSrc}
                           alt={entry.model}
-                          className="size-8 shrink-0 rounded-md border bg-white p-0.5 object-contain"
+                          className="size-6.5 shrink-0 rounded border bg-white p-0.5 object-contain"
+                          onError={() =>
+                            handleFixtureImageError(
+                              entry.id,
+                              entry.imageUrl,
+                              entry.model,
+                            )
+                          }
                         />
                       ) : (
                         <SymbolPreview entry={entry} wattage={wattage} />
                       )}
-                      <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground">
+                      <span className="min-w-0 flex-1 truncate text-[10.5px] font-semibold text-foreground">
                         {entry.model}
                       </span>
                     </button>
@@ -356,12 +366,12 @@ export function FixturePalette({
                     {/* Active wattage selector for multi-wattage fixtures */}
                     {active && entry.wattages.length > 1 && (
                       <div
-                        className="flex flex-wrap items-center gap-1 border-t border-primary/20 px-2 py-1.5"
+                        className="flex flex-wrap items-center gap-0.5 border-t border-primary/20 px-1 py-0.5"
                         onClick={(e) => e.stopPropagation()}
                         onMouseDown={(e) => e.stopPropagation()}
                       >
-                        <span className="text-[10px] font-medium text-muted-foreground mr-0.5">
-                          Wattage:
+                        <span className="text-[9.5px] font-medium text-muted-foreground mr-0.5">
+                          W:
                         </span>
                         {entry.wattages.map((val) => {
                           const isSelected = wattage === val;
@@ -374,13 +384,13 @@ export function FixturePalette({
                                 changeWattage(entry, String(val));
                               }}
                               className={[
-                                "h-5 px-1.5 rounded text-[10.5px] font-medium transition-colors cursor-pointer",
+                                "h-4.5 px-1 rounded text-[9.5px] font-medium transition-colors cursor-pointer",
                                 isSelected
                                   ? "bg-primary text-primary-foreground font-semibold shadow-xs"
                                   : "bg-background border border-border text-foreground hover:bg-muted",
                               ].join(" ")}
                             >
-                              {val} W
+                              {val}W
                             </button>
                           );
                         })}
@@ -396,19 +406,20 @@ export function FixturePalette({
 
       {/* ── Drawing import ────────────────────────────────────────────── */}
       <section>
-        <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
           Drawing background
         </h3>
 
-        <div className="mt-2 grid gap-2">
+        <div className="mt-1.5 grid gap-1.5">
           <Button
             type="button"
             size="sm"
             variant="outline"
             onClick={() => imageInputRef.current?.click()}
             disabled={importing}
+            className="h-8 text-xs"
           >
-            <UploadIcon /> Import image (JPG/PNG)
+            <UploadIcon className="size-3.5" /> Import image (JPG/PNG)
           </Button>
           <Button
             type="button"
@@ -416,8 +427,9 @@ export function FixturePalette({
             variant="outline"
             onClick={() => pdfInputRef.current?.click()}
             disabled={importing}
+            className="h-8 text-xs"
           >
-            <FileTextIcon /> {importing ? "Processing PDF…" : "Import PDF"}
+            <FileTextIcon className="size-3.5" /> {importing ? "Processing PDF…" : "Import PDF"}
           </Button>
         </div>
         <input

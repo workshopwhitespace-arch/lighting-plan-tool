@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import type { UseEditorResult } from "@/hooks/use-editor";
 import { zoomPercent } from "@/lib/editor/geometry";
+import { describeCalibration, PLAN_UNITS_PER_MM } from "@/lib/editor/sheet";
 import { formatWattage } from "@/lib/editor/quantities";
 import {
   CheckCircle2Icon,
@@ -34,6 +35,11 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
     selection,
     snapEnabled,
     toggleSnap,
+    sheetOrientation,
+    sheetSize,
+    planScale,
+    calibration,
+    backgroundUrl,
   } = editor;
 
   const percent = zoomPercent(viewport, containerSize.width);
@@ -59,6 +65,30 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
           </span>
         </>
       )}
+
+      {/* Sheet + plan scale readout */}
+      <Separator orientation="vertical" className="h-4 shrink-0" />
+      <span
+        className="tabular-nums shrink-0 hidden sm:inline"
+        title="Fixed A3 sheet size and floor-plan scale"
+        data-testid="sheet-scale-readout"
+      >
+        A3 {Math.round(sheetSize.width / PLAN_UNITS_PER_MM)}×
+        {Math.round(sheetSize.height / PLAN_UNITS_PER_MM)}
+        {sheetOrientation === "portrait" ? " portrait" : " landscape"}
+        {backgroundUrl ? ` · Plan ${Math.round(planScale)}%` : ""}
+      </span>
+      <span
+        className="tabular-nums shrink-0 hidden md:inline"
+        title={
+          calibration
+            ? "Real-world drawing scale from your calibration"
+            : "Calibrate the plan to enable real-world dimensions"
+        }
+        data-testid="calibration-readout"
+      >
+        {describeCalibration(calibration)}
+      </span>
 
       {/* Snap toggle control */}
       <Separator orientation="vertical" className="h-4 shrink-0" />

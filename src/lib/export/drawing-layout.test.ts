@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { exportToPowerPoint } from "@/lib/export/pptx-export";
+import { exportToPowerPoint, getPptxLayout } from "@/lib/export/pptx-export";
 import { exportToPdf } from "@/lib/export/pdf-export";
 import type { Project } from "@/lib/projects";
 import { DEFAULT_LIBRARY_FIXTURES, type FixtureLibraryEntry } from "@/lib/fixtures/library";
@@ -355,6 +355,7 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
           ...baseDrawingOptions,
           format: "pptx",
         };
+        const layout = getPptxLayout(pptxOptions.orientation);
 
         const result = await exportToPowerPoint(project, libraryMap, pptxOptions);
         expect(result.success).toBe(true);
@@ -372,8 +373,8 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
         const outerContainer = shapeCalls.find(
           (s) =>
             s.shape === "rect" &&
-            s.options?.w === 2.33 &&
-            s.options?.h === 5.8 &&
+            Math.abs((s.options?.w ?? 0) - 2.33 * layout.scale) < 1e-6 &&
+            Math.abs((s.options?.h ?? 0) - 5.8 * layout.scale) < 1e-6 &&
             s.options?.line?.color === "E5E7EB",
         );
         expect(outerContainer).toBeDefined();
@@ -382,8 +383,8 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
         const legendRects = shapeCalls.filter(
           (s) =>
             s.shape === "rect" &&
-            s.options?.w === 0.40 &&
-            s.options?.h === 0.20 &&
+            Math.abs((s.options?.w ?? 0) - 0.40 * layout.scale) < 1e-6 &&
+            Math.abs((s.options?.h ?? 0) - 0.20 * layout.scale) < 1e-6 &&
             s.options?.fill?.transparency === expectedTransparency,
         );
         expect(legendRects.length).toBe(3);
@@ -404,14 +405,15 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
           const rh = rect.options?.h ?? 0;
           const cx = rx + rw / 2;
           const cy = ry + rh / 2;
+          const circleD = 0.11 * layout.scale;
 
           const centeredCircle = shapeCalls.find(
             (s) =>
               s.shape === "ellipse" &&
-              s.options?.w === 0.11 &&
-              s.options?.h === 0.11 &&
-              Math.abs((s.options?.x ?? 0) + 0.11 / 2 - cx) < 0.05 &&
-              Math.abs((s.options?.y ?? 0) + 0.11 / 2 - cy) < 0.05,
+              Math.abs((s.options?.w ?? 0) - circleD) < 1e-6 &&
+              Math.abs((s.options?.h ?? 0) - circleD) < 1e-6 &&
+              Math.abs((s.options?.x ?? 0) + circleD / 2 - cx) < 0.05 &&
+              Math.abs((s.options?.y ?? 0) + circleD / 2 - cy) < 0.05,
           );
           expect(centeredCircle).toBeDefined();
         });
@@ -421,8 +423,9 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
           ["DL-7W", "SP-12W", "LN-18W"].includes(String(tc.text)),
         );
         expect(legendTexts.length).toBe(3);
+        const legendRightEdge = layout.offsetX + (10.65 + 0.40) * layout.scale;
         legendTexts.forEach((lt) => {
-          expect(lt.options?.x).toBeGreaterThan(10.65 + 0.40);
+          expect(lt.options?.x).toBeGreaterThan(legendRightEdge);
         });
 
         // 4. AREA ZONES section is absent
@@ -559,11 +562,13 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
         expect(allPptTexts).not.toContain("Ocean View Residences — LIGHTING FIXTURE DETAIL");
         expect(allPptTexts.some((t) => t.includes("Luminaire Schedule of Record"))).toBe(false);
 
+        const layout = getPptxLayout(multiOptions.orientation);
+
         // Verify NO filled grey header boxes on any slide
         const greyHeaderBoxes = shapeCalls.filter(
           (s) =>
             s.shape === "rect" &&
-            s.options?.w === 12.333 &&
+            Math.abs((s.options?.w ?? 0) - 12.333 * layout.scale) < 1e-6 &&
             (s.options as { fill?: { color?: string } })?.fill?.color === "F3F4F6",
         );
         expect(greyHeaderBoxes.length).toBe(0);
@@ -572,15 +577,18 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
         const dividerLines = shapeCalls.filter(
           (s) =>
             s.shape === "line" &&
-            (s.options as { x?: number; y?: number; w?: number })?.x === 0.5 &&
-            (s.options as { x?: number; y?: number; w?: number })?.y === 0.85 &&
-            (s.options as { x?: number; y?: number; w?: number })?.w === 12.333,
+            Math.abs(((s.options as { x?: number })?.x ?? 0) - (layout.offsetX + 0.5 * layout.scale)) < 1e-6 &&
+            Math.abs(((s.options as { y?: number })?.y ?? 0) - (layout.offsetY + 0.85 * layout.scale)) < 1e-6 &&
+            Math.abs(((s.options as { w?: number })?.w ?? 0) - 12.333 * layout.scale) < 1e-6,
         );
         expect(dividerLines.length).toBe(3);
 
         // Verify outer legend container is sharp (ShapeType.rect)
         const outerBoxes = shapeCalls.filter(
-          (s) => s.shape === "rect" && s.options?.w === 2.33 && s.options?.h === 5.8,
+          (s) =>
+            s.shape === "rect" &&
+            Math.abs((s.options?.w ?? 0) - 2.33 * layout.scale) < 1e-6 &&
+            Math.abs((s.options?.h ?? 0) - 5.8 * layout.scale) < 1e-6,
         );
         expect(outerBoxes.length).toBe(2);
       } finally {

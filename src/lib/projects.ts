@@ -7,6 +7,8 @@ import type {
   ModelColorMap,
 } from "@/lib/editor/types";
 import type { ProjectExportSettings } from "@/lib/export/types";
+import type { PlanCalibration, PlanLayout, SheetOrientation } from "@/lib/editor/sheet";
+import { parseCalibration, parsePlanLayout } from "@/lib/editor/sheet";
 import { DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
 import { normalizeSymbolType } from "@/lib/fixtures/library";
 
@@ -71,6 +73,16 @@ export interface FloorBackground {
   whiteBackground?: boolean;
   /** Floor plan drawing opacity (0.0 to 1.0, default 1.0) */
   opacity?: number;
+  /**
+   * Placement of the drawing inside the fixed A3 sheet (fit/fill, scale,
+   * offset). Absent on legacy floors, which keep their original 1:1
+   * placement so existing fixture positions stay aligned.
+   */
+  plan?: PlanLayout;
+  /** Optional real-world scale calibration captured by the user. */
+  calibration?: PlanCalibration;
+  /** Whether the floor plan is locked to prevent moving, resizing, or cropping */
+  locked?: boolean;
 }
 
 export interface Floor {
@@ -78,6 +90,8 @@ export interface Floor {
   name: string;
   /** Background drawing metadata (bytes are session-only). */
   background?: FloorBackground;
+  /** Fixed A3 sheet orientation for this floor (default landscape). */
+  sheetOrientation?: SheetOrientation;
   /** Direct floor plan background opacity override (0.0 to 1.0) */
   backgroundOpacity?: number;
   /** Fixture layout in plan units. */
@@ -207,6 +221,17 @@ function parseBackground(raw: unknown): FloorBackground | undefined {
   if (opacity >= 0 && opacity <= 100) {
     background.opacity = opacity > 1 ? opacity / 100 : opacity;
   }
+  const plan = parsePlanLayout(raw.plan);
+  if (plan) {
+    background.plan = plan;
+  }
+  const calibration = parseCalibration(raw.calibration);
+  if (calibration) {
+    background.calibration = calibration;
+  }
+  if (typeof raw.locked === "boolean") {
+    background.locked = raw.locked;
+  }
   return background;
 }
 
@@ -321,6 +346,9 @@ function parseFloor(raw: unknown): Floor | null {
   const background = parseBackground(raw.background);
   if (background) {
     floor.background = background;
+  }
+  if (raw.sheetOrientation === "portrait" || raw.sheetOrientation === "landscape") {
+    floor.sheetOrientation = raw.sheetOrientation;
   }
   const rawBgOpacity = (raw as Record<string, unknown>).backgroundOpacity;
   const bgOpacity = asFiniteNumber(rawBgOpacity, -1);

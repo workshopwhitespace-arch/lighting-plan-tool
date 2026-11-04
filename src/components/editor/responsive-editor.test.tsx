@@ -113,6 +113,11 @@ describe("Complete Responsive Design Audit & Layouts", () => {
       selection: [],
       snapEnabled: true,
       toggleSnap: vi.fn(),
+      sheetOrientation: "landscape",
+      sheetSize: { width: 1680, height: 1188 },
+      planScale: 100,
+      calibration: undefined,
+      backgroundUrl: null,
     } as unknown as UseEditorResult;
 
     const html = renderToString(<EditorStatusBar editor={mockEditor} />);
@@ -143,6 +148,25 @@ describe("Complete Responsive Design Audit & Layouts", () => {
       pasteCopied: vi.fn(),
       canCopy: false,
       canPaste: false,
+      sheetOrientation: "landscape",
+      setSheetOrientation: vi.fn(),
+      sheetSize: { width: 1680, height: 1188 },
+      planRect: null,
+      planScale: 100,
+      planFit: "fit",
+      setPlanFit: vi.fn(),
+      setPlanScale: vi.fn(),
+      nudgePlanBy: vi.fn(),
+      centerPlanOnSheet: vi.fn(),
+      resetPlanScale: vi.fn(),
+      calibration: undefined,
+      calibrating: false,
+      calibrationPoints: [],
+      startCalibration: vi.fn(),
+      cancelCalibration: vi.fn(),
+      addCalibrationPoint: vi.fn(),
+      applyCalibration: vi.fn(() => true),
+      clearCalibration: vi.fn(),
     } as unknown as UseEditorResult;
 
     const html = renderToString(<DrawingToolsBar editor={mockEditor} />);

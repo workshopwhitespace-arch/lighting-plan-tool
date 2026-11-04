@@ -30,6 +30,7 @@ import {
   LayersIcon,
   Link2Icon,
   Link2OffIcon,
+  LockIcon,
   MinusIcon,
   MoonIcon,
   PenToolIcon,
@@ -38,6 +39,7 @@ import {
   SquareIcon,
   SunIcon,
   Trash2Icon,
+  UnlockIcon,
 } from "lucide-react";
 
 export interface DrawingToolsBarProps {
@@ -60,6 +62,8 @@ export function DrawingToolsBar({
   onBackgroundOpacityChange,
 }: DrawingToolsBarProps) {
   const {
+    planLocked,
+    togglePlanLock,
     tool,
     setTool,
     drawingDisplayMode,
@@ -216,62 +220,101 @@ export function DrawingToolsBar({
 
         <Separator orientation="vertical" className="h-4 mx-0.5" />
 
-        {/* ── 2. Crop Tool ──────────────────────────────────────────────────── */}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              size="icon-xs"
-              variant={tool === "crop" ? "secondary" : "ghost"}
-              onClick={() => setTool(tool === "crop" ? "select" : "crop")}
-              disabled={!backgroundUrl}
-              title={
-                crop
-                  ? "Crop mode (crop currently active; click to adjust)"
-                  : "Crop drawing (draw or resize rectangle to crop)"
-              }
-              aria-label="Drawing crop tool"
-              data-testid="tool-crop"
-              className={`size-7 p-0 relative ${
-                crop
-                  ? "border border-amber-500/40 text-amber-700 dark:text-amber-400"
-                  : ""
-              }`}
-            >
-              <CropIcon className="size-3.5" />
-              {crop && (
-                <span className="absolute top-1 right-1 size-1.5 rounded-full bg-amber-500" />
-              )}
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" sideOffset={6}>
-            {crop ? "Adjust crop" : "Crop drawing"}
-          </TooltipContent>
-        </Tooltip>
-
-        {crop && tool !== "crop" && (
+        {/* ── 2. Crop & Plan Lock Tools ────────────────────────────────────────── */}
+        <div className="flex items-center gap-0.5">
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 type="button"
                 size="icon-xs"
-                variant="ghost"
-                onClick={resetCrop}
-                title="Reset crop to full original drawing"
-                aria-label="Reset crop"
-                data-testid="reset-crop-btn"
-                className="size-7 p-0 text-muted-foreground hover:text-foreground"
+                variant={planLocked ? "secondary" : "ghost"}
+                onClick={togglePlanLock}
+                disabled={!backgroundUrl}
+                title={
+                  planLocked
+                    ? "Floor plan is locked (click to unlock for moving/resizing/cropping)"
+                    : "Floor plan is unlocked (click to lock position and prevent accidental changes)"
+                }
+                aria-label={planLocked ? "Unlock floor plan" : "Lock floor plan"}
+                data-testid="plan-lock-btn"
+                className={`size-7 p-0 ${
+                  planLocked
+                    ? "text-amber-600 dark:text-amber-400 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
               >
-                <RotateCcwIcon className="size-3.5" />
+                {planLocked ? (
+                  <LockIcon className="size-3.5" />
+                ) : (
+                  <UnlockIcon className="size-3.5" />
+                )}
               </Button>
             </TooltipTrigger>
             <TooltipContent side="bottom" sideOffset={6}>
-              Reset crop to full original drawing
+              {planLocked ? "Unlock Floor Plan" : "Lock Floor Plan"}
             </TooltipContent>
           </Tooltip>
-        )}
 
-        <Separator orientation="vertical" className="h-4 mx-0.5" />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant={tool === "crop" ? "secondary" : "ghost"}
+                onClick={() => setTool(tool === "crop" ? "select" : "crop")}
+                disabled={!backgroundUrl || planLocked}
+                title={
+                  planLocked
+                    ? "Unlock floor plan to crop"
+                    : crop
+                    ? "Crop mode (crop currently active; click to adjust)"
+                    : "Crop drawing (draw or resize rectangle to crop)"
+                }
+                aria-label="Drawing crop tool"
+                data-testid="tool-crop"
+                className={`size-7 p-0 relative ${
+                  crop
+                    ? "border border-amber-500/40 text-amber-700 dark:text-amber-400"
+                    : ""
+                }`}
+              >
+                <CropIcon className="size-3.5" />
+                {crop && (
+                  <span className="absolute top-1 right-1 size-1.5 rounded-full bg-amber-500" />
+                )}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" sideOffset={6}>
+              {planLocked
+                ? "Unlock floor plan to crop"
+                : crop
+                ? "Adjust crop"
+                : "Crop drawing"}
+            </TooltipContent>
+          </Tooltip>
+
+          {crop && tool !== "crop" && !planLocked && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  onClick={resetCrop}
+                  title="Reset crop to full original drawing"
+                  aria-label="Reset crop"
+                  data-testid="reset-crop-btn"
+                  className="size-7 p-0 text-muted-foreground hover:text-foreground"
+                >
+                  <RotateCcwIcon className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" sideOffset={6}>
+                Reset crop to full original drawing
+              </TooltipContent>
+            </Tooltip>
+          )}
+        </div>
 
         {/* ── 3. Drawing Tools: Rectangle / Polygon / Line ─────────────────── */}
         <div className="flex items-center gap-0.5">

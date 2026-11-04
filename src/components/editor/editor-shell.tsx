@@ -82,6 +82,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
     floorName: floor.name,
     initialFixtures: floor.fixtures,
     initialBackground: floor.background,
+    initialSheetOrientation: floor.sheetOrientation,
     initialAreas: floor.areas ?? [],
     initialModelColors: floor.modelColors,
     initialDeletedFixtureIds: floor.deletedFixtureIds,
@@ -416,6 +417,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
 
           <PlanCanvas
             editor={editor}
+            floorName={floor.name}
             activeEntry={activeEntry}
             backgroundOpacity={backgroundOpacity}
             activeAreaColor={activeAreaColor}

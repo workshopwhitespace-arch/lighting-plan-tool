@@ -35,8 +35,10 @@ import {
 } from "@/components/ui/table";
 import { FixtureSymbol } from "@/components/editor/fixture-symbol";
 import { FixtureImage } from "@/components/fixtures/fixture-image";
+import { FixtureRecoveryDialog } from "@/components/fixtures/fixture-recovery-dialog";
 import { useFixtureLibrary } from "@/hooks/use-fixture-library";
 import {
+  handleFixtureImageError,
   resolveFixtureImageUrl,
   useFixtureImages,
 } from "@/hooks/use-fixture-images";
@@ -54,11 +56,14 @@ import {
   saveFixtureImage,
   validateFixtureImageFile,
 } from "@/lib/fixtures/fixture-images";
+import { syncFixtureToCloud } from "@/lib/repositories/fixtures-repository";
+import { deleteFixtureImageFromCloud } from "@/lib/supabase/storage";
 import type { FixtureInstance, SymbolType } from "@/lib/editor/types";
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
   ChevronDownIcon,
+  CloudUploadIcon,
   CopyIcon,
   EditIcon,
   FilterIcon,
@@ -132,6 +137,17 @@ export function FixturesView() {
   } = useFixtureLibrary();
   const { images, refresh: refreshImages } = useFixtureImages();
 
+  React.useEffect(() => {
+    if (typeof window !== "undefined") {
+      (window as unknown as { __runFixtureImageSync?: () => Promise<unknown> }).__runFixtureImageSync = async () => {
+        const { repairAndSyncAllFixtureImages } = await import(
+          "@/lib/repositories/fixtures-repository"
+        );
+        return await repairAndSyncAllFixtureImages();
+      };
+    }
+  }, []);
+
   // Filters
   const [search, setSearch] = React.useState("");
   const [seriesFilter, setSeriesFilter] = React.useState<string>("all");
@@ -146,6 +162,7 @@ export function FixturesView() {
   >({});
 
   // Dialog states
+  const [syncDialogOpen, setSyncDialogOpen] = React.useState(false);
   const [addDialogOpen, setAddDialogOpen] = React.useState(false);
   const [editFixture, setEditFixture] = React.useState<FixtureLibraryEntry | null>(
     null,
@@ -301,6 +318,8 @@ export function FixturesView() {
         try {
           await saveFixtureImage(created.id, imageFile, imageFile.type, form.model.trim());
           await refreshImages();
+          // Immediately sync with Supabase Cloud now that the local image is stored
+          await syncFixtureToCloud(created);
         } catch (error) {
           setImageError(
             error instanceof Error
@@ -351,19 +370,16 @@ export function FixturesView() {
     setIsFormSaving(true);
     setFormError(null);
     try {
-      const updated = await updateFixture(editFixture.id, patch);
-      if (!updated) {
-        setFormError("Could not update fixture. Please try again.");
-        setIsFormSaving(false);
-        return;
-      }
-
+      // Save or remove image first so cloud sync sees the updated local image
       try {
         if (imageFile) {
           await saveFixtureImage(editFixture.id, imageFile, imageFile.type, form.model.trim());
           await refreshImages();
         } else if (imageRemoved) {
           await deleteFixtureImage(editFixture.id);
+          if (editFixture.imageUrl) {
+            await deleteFixtureImageFromCloud(editFixture.imageUrl);
+          }
           await refreshImages();
         }
       } catch (error) {
@@ -372,6 +388,13 @@ export function FixturesView() {
             ? error.message
             : "The image change could not be saved locally.",
         );
+        setIsFormSaving(false);
+        return;
+      }
+
+      const updated = await updateFixture(editFixture.id, patch);
+      if (!updated) {
+        setFormError("Could not update fixture. Please try again.");
         setIsFormSaving(false);
         return;
       }
@@ -394,10 +417,13 @@ export function FixturesView() {
       return;
     }
     try {
-      const blob = await getFixtureImage(entry.id);
+      const blob =
+        (await getFixtureImage(entry.id)) ||
+        (entry.model ? await getFixtureImage(entry.model) : null);
       if (blob) {
         await saveFixtureImage(duplicated.id, blob, blob.type, duplicated.model);
         await refreshImages();
+        await syncFixtureToCloud(duplicated);
       }
     } catch (error) {
       console.warn("Could not copy fixture image:", error);
@@ -547,7 +573,17 @@ export function FixturesView() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setSyncDialogOpen(true)}
+            className="text-xs w-full sm:w-auto gap-1.5"
+          >
+            <CloudUploadIcon className="size-3.5 text-primary" />
+            Sync & Recover Images
+          </Button>
           <Button type="button" size="sm" onClick={openAdd} className="text-xs w-full sm:w-auto">
             <PlusIcon className="size-4" /> Add Fixture
           </Button>
@@ -610,6 +646,13 @@ export function FixturesView() {
                               src={imageSrc}
                               alt={fixture.model}
                               className="size-10 rounded-md border bg-white p-0.5"
+                              onError={() =>
+                                handleFixtureImageError(
+                                  fixture.id,
+                                  fixture.imageUrl,
+                                  fixture.model,
+                                )
+                              }
                             />
                           </div>
                         </TableCell>
@@ -1063,6 +1106,13 @@ export function FixturesView() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* ── Cross-Device Image Recovery Dialog ──────────────────────── */}
+      <FixtureRecoveryDialog
+        open={syncDialogOpen}
+        onOpenChange={setSyncDialogOpen}
+        onSuccess={refreshImages}
+      />
     </div>
   );
 }

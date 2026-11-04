@@ -10,6 +10,8 @@ export interface FixtureImageProps {
   className?: string;
   /** Extra classes for the neutral placeholder icon. */
   iconClassName?: string;
+  /** Callback when the image fails to load (e.g. expired signed URL). */
+  onError?: () => void;
 }
 
 /**
@@ -24,9 +26,10 @@ export function FixtureImage({
   alt,
   className,
   iconClassName,
+  onError,
 }: FixtureImageProps) {
-  const [errorSrc, setErrorSrc] = React.useState<string | null>(null);
-  const hasError = src ? errorSrc === src : false;
+  const [failedSrc, setFailedSrc] = React.useState<string | null>(null);
+  const hasError = src ? failedSrc === src : false;
 
   if (src && !hasError) {
     return (
@@ -37,7 +40,10 @@ export function FixtureImage({
         src={src}
         alt={alt}
         loading="lazy"
-        onError={() => setErrorSrc(src)}
+        onError={() => {
+          setFailedSrc(src);
+          onError?.();
+        }}
         className={cn("object-contain", className)}
       />
     );

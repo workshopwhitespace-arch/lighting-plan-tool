@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import PptxGenJS from "pptxgenjs";
 import type { UserOptions } from "jspdf-autotable";
-import { exportToPowerPoint } from "@/lib/export/pptx-export";
+import { exportToPowerPoint, getPptxLayout } from "@/lib/export/pptx-export";
 import { exportToPdf } from "@/lib/export/pdf-export";
 import type { Project, Floor } from "@/lib/projects";
 import { DEFAULT_LIBRARY_FIXTURES, type FixtureLibraryEntry } from "@/lib/fixtures/library";
@@ -746,31 +746,38 @@ describe("Combined Luminaire Schedule of Record Export", () => {
         "Quantity",
       ]);
 
-      // Verify header typography has been increased proportionally to 12.5pt
+      // Verify header typography scales from the 12.5pt design size onto the A3 slide
+      const layout = getPptxLayout(options.orientation);
       const typedRows = tableRows as Array<Array<{ text: string; options?: Record<string, unknown> }>>;
-      expect(typedRows[0][0].options?.fontSize).toBe(12.5);
-      expect(typedRows[0][3].options?.fontSize).toBe(12.5);
+      expect(typedRows[0][0].options?.fontSize).toBeCloseTo(12.5 * layout.scale, 6);
+      expect(typedRows[0][3].options?.fontSize).toBeCloseTo(12.5 * layout.scale, 6);
 
       // Verify Model column has increased font size (12pt) and left padding (~12-16px / 0.18in)
       const modelCell = typedRows[1][3];
-      expect(modelCell.options?.fontSize).toBe(12);
+      expect(modelCell.options?.fontSize).toBeCloseTo(12 * layout.scale, 6);
       expect(modelCell.options?.valign).toBe("middle");
       expect(modelCell.options?.margin).toEqual([0.04, 0.08, 0.04, 0.18]);
 
       // Verify other columns have enlarged font sizes (~2-3pt increase)
-      expect(typedRows[1][0].options?.fontSize).toBe(12); // Sr.
-      expect(typedRows[1][4].options?.fontSize).toBe(12); // Wattage
-      expect(typedRows[1][7].options?.fontSize).toBe(12.5); // Quantity
+      expect(typedRows[1][0].options?.fontSize).toBeCloseTo(12 * layout.scale, 6); // Sr.
+      expect(typedRows[1][4].options?.fontSize).toBeCloseTo(12 * layout.scale, 6); // Wattage
+      expect(typedRows[1][7].options?.fontSize).toBeCloseTo(12.5 * layout.scale, 6); // Quantity
 
       // Verify light-tinted rectangular color swatches were added for each variant row
       const swatchRects = slide._slideObjects?.filter(
-        (el) => el.shape === "rect" && el.options?.w === 0.40 && el.options?.h === 0.20,
+        (el) =>
+          el.shape === "rect" &&
+          Math.abs(Number(el.options?.w ?? 0) - 0.40 * layout.scale) < 1e-6 &&
+          Math.abs(Number(el.options?.h ?? 0) - 0.20 * layout.scale) < 1e-6,
       );
       expect(swatchRects?.length).toBe(3);
 
       // Verify centered solid colored circles inside the rectangles with no stroke/border
       const swatchCircles = slide._slideObjects?.filter(
-        (el) => el.shape === "ellipse" && el.options?.w === 0.11 && el.options?.h === 0.11,
+        (el) =>
+          el.shape === "ellipse" &&
+          Math.abs(Number(el.options?.w ?? 0) - 0.11 * layout.scale) < 1e-6 &&
+          Math.abs(Number(el.options?.h ?? 0) - 0.11 * layout.scale) < 1e-6,
       );
       expect(swatchCircles?.length).toBe(3);
     });

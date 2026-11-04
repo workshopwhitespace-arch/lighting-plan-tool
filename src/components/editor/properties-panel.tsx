@@ -35,13 +35,18 @@ import {
 import {
   CopyIcon,
   CrosshairIcon,
+  FileTextIcon,
   LayersIcon,
+  LockIcon,
   MousePointerClickIcon,
   PanelRightCloseIcon,
   RotateCcwIcon,
+  RulerIcon,
   SquareIcon,
   Trash2Icon,
+  UnlockIcon,
 } from "lucide-react";
+import { describeCalibration, A3_WIDTH_MM, A3_HEIGHT_MM } from "@/lib/editor/sheet";
 
 
 
@@ -260,14 +265,101 @@ export function PropertiesPanel({
       </div>
 
       {nothingSelected && !selectedArea && (
-        <div className="rounded-lg border border-dashed bg-card/60 p-4 text-center">
-          <MousePointerClickIcon className="mx-auto size-4 text-muted-foreground" />
-          <p className="mt-2 text-xs font-medium">Nothing selected</p>
-          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            Click a fixture to inspect it, drag on empty space to marquee-select,
-            or click an area overlay to inspect its properties.
-          </p>
-        </div>
+        <>
+          <div className="rounded-lg border border-dashed bg-card/60 p-4 text-center">
+            <MousePointerClickIcon className="mx-auto size-4 text-muted-foreground" />
+            <p className="mt-2 text-xs font-medium">Nothing selected</p>
+            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+              Click a fixture to inspect it, drag on empty space to marquee-select,
+              or click an area overlay to inspect its properties.
+            </p>
+          </div>
+
+          {/* ── Fixed A3 Sheet & Plan Scale Status ───────────────────────── */}
+          <div className="rounded-lg border bg-card p-3 space-y-2.5">
+            <div className="flex items-center gap-2">
+              <FileTextIcon className="size-3.5 text-muted-foreground" />
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                A3 Drawing Sheet
+              </p>
+            </div>
+            <dl className="space-y-1.5 text-[11px]">
+              <div className="flex justify-between items-center gap-2">
+                <dt className="text-muted-foreground">Size</dt>
+                <dd className="font-mono text-foreground font-medium">
+                  {editor.sheetOrientation === "landscape"
+                    ? `${A3_WIDTH_MM} × ${A3_HEIGHT_MM} mm`
+                    : `${A3_HEIGHT_MM} × ${A3_WIDTH_MM} mm`}
+                </dd>
+              </div>
+              <div className="flex justify-between items-center gap-2">
+                <dt className="text-muted-foreground">Orientation</dt>
+                <dd className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={editor.sheetOrientation === "landscape" ? "default" : "outline"}
+                    onClick={() => editor.setSheetOrientation("landscape")}
+                    className="h-5 px-1.5 text-[10px]"
+                  >
+                    Landscape
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={editor.sheetOrientation === "portrait" ? "default" : "outline"}
+                    onClick={() => editor.setSheetOrientation("portrait")}
+                    className="h-5 px-1.5 text-[10px]"
+                  >
+                    Portrait
+                  </Button>
+                </dd>
+              </div>
+              {editor.backgroundMeta && (
+                <>
+                  <div className="flex justify-between items-center gap-2">
+                    <dt className="text-muted-foreground">Plan lock</dt>
+                    <dd className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={editor.planLocked ? "secondary" : "outline"}
+                        onClick={editor.togglePlanLock}
+                        data-testid="panel-plan-lock-btn"
+                        className="h-5 px-1.5 text-[10px] gap-1"
+                      >
+                        {editor.planLocked ? (
+                          <>
+                            <LockIcon className="size-2.5 text-amber-500" />
+                            <span>Locked</span>
+                          </>
+                        ) : (
+                          <>
+                            <UnlockIcon className="size-2.5 text-muted-foreground" />
+                            <span>Unlocked</span>
+                          </>
+                        )}
+                      </Button>
+                    </dd>
+                  </div>
+                  <div className="flex justify-between items-center gap-2">
+                    <dt className="text-muted-foreground">Plan fit</dt>
+                    <dd className="font-medium capitalize text-foreground">
+                      {editor.planFit === "fill" ? "Fill A3" : "Fit to A3"} ({editor.planScale}%)
+                    </dd>
+                  </div>
+                  <div className="flex justify-between items-center gap-2">
+                    <dt className="text-muted-foreground">Drawing scale</dt>
+                    <dd className="flex items-center gap-1 font-medium">
+                      <RulerIcon className="size-3 text-muted-foreground" />
+                      <span>{describeCalibration(editor.calibration)}</span>
+                    </dd>
+                  </div>
+                </>
+              )}
+            </dl>
+          </div>
+        </>
       )}
 
       {/* ── Area Shape Properties (Phase 8E) ───────────────────────────── */}

@@ -119,10 +119,12 @@ function ensureLoaded(): void {
               // Local is newer or equal: preserve local wattages and modifications!
               const mergedWattages =
                 local.wattages && local.wattages.length > 0 ? local.wattages : c.wattages;
+              const mergedImageUrl = c.imageUrl || local.imageUrl;
               map.set(c.id, {
                 ...c,
                 ...local,
                 wattages: mergedWattages,
+                imageUrl: mergedImageUrl,
               });
             } else {
               // Cloud is strictly newer

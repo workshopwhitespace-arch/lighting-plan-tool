@@ -15,6 +15,7 @@ import {
   sanitizeStorageName,
   MAX_DRAWING_BYTES,
   uploadFixtureImageToCloud,
+  normalizeFixtureStoragePath,
 } from "./storage";
 
 export interface LocalDataInventory {
@@ -464,6 +465,39 @@ export async function migrateLocalDataToSupabase(
 
       // Protect existing cloud fixtures unless explicitly retrying
       if (!retrySet && existingFixtureIds.has(item.id)) {
+        // Even if existing in cloud, check if local device has an image blob
+        // that hasn't been uploaded to Supabase Storage yet!
+        try {
+          const localImageBlob =
+            (await getFixtureImage(item.id)) ||
+            (item.model ? await getFixtureImage(item.model) : null);
+          if (localImageBlob) {
+            const { data: cloudRow } = await supabase
+              .from("fixtures")
+              .select("image_url")
+              .eq("id", item.id)
+              .maybeSingle();
+
+            if (!cloudRow?.image_url) {
+              const uploadRes = await withRetry(() =>
+                uploadFixtureImageToCloud(item.id, localImageBlob),
+              );
+              if (uploadRes?.storagePath) {
+                await supabase
+                  .from("fixtures")
+                  .update({ image_url: uploadRes.storagePath })
+                  .eq("id", item.id);
+                updateProgress(
+                  "migrating-library",
+                  `Uploaded image for existing fixture: ${item.model}`,
+                );
+              }
+            }
+          }
+        } catch {
+          // Ignore background upload error for existing fixture
+        }
+
         skippedExistingCounts.library++;
         updateProgress("migrating-library", `Skipped existing fixture: ${item.model}`);
         continue;
@@ -472,9 +506,12 @@ export async function migrateLocalDataToSupabase(
       updateProgress("migrating-library", `Fixture: ${item.model}`);
       try {
         let cloudImageUrl: string | null =
-          item.imageUrl && !item.imageUrl.startsWith("blob:") ? item.imageUrl : null;
+          normalizeFixtureStoragePath(item.imageUrl) ||
+          (item.imageUrl && !item.imageUrl.startsWith("blob:") ? item.imageUrl : null);
         try {
-          const localImageBlob = await getFixtureImage(item.id);
+          const localImageBlob =
+            (await getFixtureImage(item.id)) ||
+            (item.model ? await getFixtureImage(item.model) : null);
           if (localImageBlob) {
             const uploadRes = await withRetry(() =>
               uploadFixtureImageToCloud(item.id, localImageBlob),

@@ -17,6 +17,10 @@ import {
 } from "@/lib/export/drawing-render";
 import { getRectangleRadii } from "@/lib/editor/corner-radius";
 import {
+  normalizeSheetOrientation,
+  resolveExportDrawing,
+} from "@/lib/editor/sheet";
+import {
   buildExportFilename,
   getProjectExportSettings,
   type ExportOptions,
@@ -189,14 +193,23 @@ export async function exportToPdf(
         // Load raster from IndexedDB with shared caching across floors
         const raster = await loadFloorDrawingRaster(floor, renderContext);
 
-        const contentSize = raster
-          ? { width: raster.width, height: raster.height }
-          : { width: 1200, height: 800 };
-
+        // The fixed A3 sheet (new floors) or the legacy raster space (old floors)
+        // is mapped uniformly into the drawing box, so the sheet layout and the
+        // plan's position/scale on it are preserved in the PDF.
+        const geometry = resolveExportDrawing(
+          raster ? { width: raster.width, height: raster.height } : null,
+          floor.background?.plan,
+          normalizeSheetOrientation(floor.sheetOrientation),
+        );
+        const contentSize = geometry.worldSize;
         const fit = aspectFit(contentSize, drawBox);
+        const planRect = geometry.imageRect;
+        const crop = floor.background?.crop;
+        const cropX = geometry.usesSheet || !crop ? 0 : crop.x;
+        const cropY = geometry.usesSheet || !crop ? 0 : crop.y;
 
         // Render architectural underlay image
-        if (raster) {
+        if (raster && planRect) {
           const rawOpacity = floor.background?.opacity ?? floor.backgroundOpacity;
           const bgOpacity =
             typeof rawOpacity === "number" && !Number.isNaN(rawOpacity)
@@ -206,19 +219,23 @@ export async function exportToPdf(
 
           const imgFormat = raster.dataUrl.startsWith("data:image/jpeg") ? "JPEG" : "PNG";
           const rasterAlias = `floor_raster_${floor.id}`;
+          const imageX = fit.x + planRect.x * fit.scale;
+          const imageY = fit.y + planRect.y * fit.scale;
+          const imageW = planRect.width * fit.scale;
+          const imageH = planRect.height * fit.scale;
 
           if (clampedOpacity < 1.0) {
             // White underlay matching the editor's plan canvas white background surface
             doc.setFillColor(255, 255, 255);
-            doc.rect(fit.x, fit.y, fit.width, fit.height, "F");
+            doc.rect(imageX, imageY, imageW, imageH, "F");
 
             doc.saveGraphicsState();
             doc.setGState(getGState(clampedOpacity));
-            doc.addImage(raster.dataUrl, imgFormat, fit.x, fit.y, fit.width, fit.height, rasterAlias);
+            doc.addImage(raster.dataUrl, imgFormat, imageX, imageY, imageW, imageH, rasterAlias);
             doc.restoreGraphicsState();
             doc.setGState(getGState(1.0));
           } else {
-            doc.addImage(raster.dataUrl, imgFormat, fit.x, fit.y, fit.width, fit.height, rasterAlias);
+            doc.addImage(raster.dataUrl, imgFormat, imageX, imageY, imageW, imageH, rasterAlias);
           }
         } else {
           doc.setFillColor(250, 250, 250);
@@ -227,10 +244,6 @@ export async function exportToPdf(
         }
 
         // RENDER AREA MARKING OVERLAYS (Above underlay, beneath fixtures — using exact configured opacity)
-        const crop = floor.background?.crop;
-        const cropX = crop ? crop.x : 0;
-        const cropY = crop ? crop.y : 0;
-
         const areas = floor.areas ?? [];
         areas.forEach((area) => {
           const [r, g, b] = hexToRgb(area.color);
@@ -242,7 +255,7 @@ export async function exportToPdf(
           const gState = getGState(fillOpacity);
 
           if (area.type === "rectangle") {
-            if (crop) {
+            if (crop && !geometry.usesSheet) {
               if (
                 area.x + area.width < crop.x ||
                 area.x > crop.x + crop.width ||
@@ -316,7 +329,7 @@ export async function exportToPdf(
         const symbolRadius = 2.2; // mm
 
         fixtures.forEach((f) => {
-          if (crop) {
+          if (crop && !geometry.usesSheet) {
             if (
               f.x < crop.x ||
               f.x > crop.x + crop.width ||

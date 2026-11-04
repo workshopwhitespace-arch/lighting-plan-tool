@@ -82,6 +82,26 @@ function createMockEditor(overrides?: Partial<UseEditorResult>): UseEditorResult
     importPdf: vi.fn(),
     importMultiplePdfPages: vi.fn(),
     clearBackground: vi.fn(),
+    sheetOrientation: "landscape",
+    setSheetOrientation: vi.fn(),
+    sheetSize: { width: 1680, height: 1188 },
+    planRect: null,
+    planLayout: undefined,
+    planScale: 100,
+    planFit: "fit",
+    setPlanFit: vi.fn(),
+    setPlanScale: vi.fn(),
+    nudgePlanBy: vi.fn(),
+    centerPlanOnSheet: vi.fn(),
+    resetPlanScale: vi.fn(),
+    calibration: undefined,
+    calibrating: false,
+    calibrationPoints: [],
+    startCalibration: vi.fn(),
+    cancelCalibration: vi.fn(),
+    addCalibrationPoint: vi.fn(),
+    applyCalibration: vi.fn(() => true),
+    clearCalibration: vi.fn(),
     saveStatus: "saved",
     flushAutosave: vi.fn(),
     snapEnabled: true,
@@ -99,6 +119,12 @@ function createMockEditor(overrides?: Partial<UseEditorResult>): UseEditorResult
     applyCrop: vi.fn(),
     resetCrop: vi.fn(),
     resetFixtureColorToAuto: vi.fn(),
+    planSelected: false,
+    setPlanSelected: vi.fn(),
+    planLocked: false,
+    setPlanLocked: vi.fn(),
+    togglePlanLock: vi.fn(),
+    updatePlanRect: vi.fn(),
     ...overrides,
   };
 }
@@ -138,6 +164,174 @@ describe("PlanCanvas — Resizable Rectangle Handles (Feature 2)", () => {
 
     expect(html).toContain('data-testid="drawing-canvas-white-backing"');
     expect(html).toContain('fill="#FFFFFF"');
+  });
+
+  it("renders a fixed A3 sheet with a distinct outside area and size label", () => {
+    const editor = createMockEditor({
+      sheetOrientation: "landscape",
+      sheetSize: { width: 1680, height: 1188 },
+      contentSize: { width: 1680, height: 1188 },
+    });
+    const html = renderToString(<PlanCanvas editor={editor} activeEntry={null} />);
+
+    expect(html).toContain('data-testid="drawing-canvas-outside"');
+    expect(html).toContain('data-testid="a3-sheet-border"');
+    expect(html).toContain('data-testid="a3-sheet-label"');
+    expect(html).toContain("A3 · 420 × 297 mm");
+    expect(html).toContain('width="1680"');
+    expect(html).toContain('height="1188"');
+  });
+
+  it("labels a portrait A3 sheet with its real dimensions", () => {
+    const editor = createMockEditor({
+      sheetOrientation: "portrait",
+      sheetSize: { width: 1188, height: 1680 },
+      contentSize: { width: 1188, height: 1680 },
+    });
+    const html = renderToString(<PlanCanvas editor={editor} activeEntry={null} />);
+
+    expect(html).toContain("A3 · 297 × 420 mm");
+    expect(html).toContain('width="1188"');
+    expect(html).toContain('height="1680"');
+  });
+
+  it("places the plan image at its resolved A3 rectangle, not the sheet size", () => {
+    const editor = createMockEditor({
+      backgroundUrl: "blob:plan",
+      planRect: { x: 48, y: 100, width: 1584, height: 988 },
+    });
+    const html = renderToString(<PlanCanvas editor={editor} activeEntry={null} />);
+
+    expect(html).toContain('data-testid="drawing-plan-frame"');
+    expect(html).toContain('x="48"');
+    expect(html).toContain('width="1584"');
+  });
+
+  it("renders the two calibration points and dashed line while calibrating", () => {
+    const editor = createMockEditor({
+      calibrating: true,
+      calibrationPoints: [
+        { x: 100, y: 200 },
+        { x: 500, y: 200 },
+      ],
+    });
+    const html = renderToString(<PlanCanvas editor={editor} activeEntry={null} />);
+
+    expect(html).toContain('data-testid="calibration-overlay"');
+    expect(html).toContain('data-testid="calibration-line"');
+    expect(html).toContain('data-testid="calibration-point-0"');
+    expect(html).toContain('data-testid="calibration-point-1"');
+  });
+
+  it("renders the A3 page title, divider line and reserved fixture legend", () => {
+    const editor = createMockEditor({
+      doc: {
+        fixtures: [
+          {
+            id: "f1",
+            typeId: "t1",
+            symbol: "downlight",
+            model: "Model Alpha",
+            color: "#EF4444",
+            wattage: 10,
+            finish: "White",
+            cct: "3000K",
+            x: 200,
+            y: 200,
+          },
+        ],
+        areas: [],
+      },
+    });
+    const html = renderToString(
+      <PlanCanvas editor={editor} floorName="Ground Floor" activeEntry={null} />,
+    );
+
+    expect(html).toContain('data-testid="a3-page-header"');
+    expect(html).toContain("LIGHTING LAYOUT PLAN – GROUND FLOOR");
+    expect(html).toContain('data-testid="reserved-fixture-legend"');
+    expect(html).toContain("FIXTURE LEGEND");
+    expect(html).toContain("Model Alpha");
+  });
+
+  it("renders plan selection handles when plan is selected in Select mode", () => {
+    const editor = createMockEditor({
+      tool: "select",
+      planSelected: true,
+      planRect: { x: 100, y: 150, width: 800, height: 600 },
+    });
+    const html = renderToString(<PlanCanvas editor={editor} activeEntry={null} />);
+
+    expect(html).toContain('data-testid="plan-selection-handles"');
+    expect(html).toContain('data-testid="plan-handle-nw"');
+    expect(html).toContain('data-testid="plan-handle-ne"');
+    expect(html).toContain('data-testid="plan-handle-se"');
+    expect(html).toContain('data-testid="plan-handle-sw"');
+    expect(html).toContain('data-testid="plan-handle-n"');
+    expect(html).toContain('data-testid="plan-handle-e"');
+    expect(html).toContain('data-testid="plan-handle-s"');
+    expect(html).toContain('data-testid="plan-handle-w"');
+    expect(html).toContain("800 × 600");
+  });
+
+  it("does not render plan selection handles when plan is not selected", () => {
+    const editor = createMockEditor({
+      tool: "select",
+      planSelected: false,
+      planRect: { x: 100, y: 150, width: 800, height: 600 },
+    });
+    const html = renderToString(<PlanCanvas editor={editor} activeEntry={null} />);
+
+    expect(html).not.toContain('data-testid="plan-selection-handles"');
+    expect(html).not.toContain('data-testid="plan-handle-nw"');
+  });
+
+  it("does not render plan selection handles when plan is locked even if planSelected is true", () => {
+    const editor = createMockEditor({
+      tool: "select",
+      planSelected: true,
+      planLocked: true,
+      planRect: { x: 100, y: 150, width: 800, height: 600 },
+      backgroundUrl: "blob:test",
+      backgroundMeta: {
+        kind: "image",
+        name: "plan.png",
+        mime: "image/png",
+        sizeBytes: 1024,
+        width: 800,
+        height: 600,
+        importedAt: "2026-01-01T00:00:00.000Z",
+        locked: true,
+      },
+    });
+    const html = renderToString(<PlanCanvas editor={editor} activeEntry={null} />);
+
+    expect(html).not.toContain('data-testid="plan-selection-handles"');
+    expect(html).toContain('data-testid="plan-locked-indicator"');
+  });
+
+  it("does not render active-crop-overlay after crop is applied (when tool is not crop or draft is null)", () => {
+    const editor = createMockEditor({
+      tool: "select",
+      crop: { x: 50, y: 50, width: 400, height: 300 },
+      planRect: { x: 100, y: 150, width: 400, height: 300 },
+      backgroundUrl: "blob:test",
+      backgroundMeta: {
+        kind: "image",
+        name: "plan.png",
+        mime: "image/png",
+        sizeBytes: 1024,
+        width: 800,
+        height: 600,
+        importedAt: "2026-01-01T00:00:00.000Z",
+        crop: { x: 50, y: 50, width: 400, height: 300 },
+      },
+    });
+    const html = renderToString(<PlanCanvas editor={editor} activeEntry={null} />);
+
+    // No lingering crop overlay or crop mask
+    expect(html).not.toContain('data-testid="active-crop-overlay"');
+    expect(html).not.toContain('data-testid="crop-floating-bar"');
   });
 });
 

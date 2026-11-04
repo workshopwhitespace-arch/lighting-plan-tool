@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import jsPDF from "jspdf";
 import PptxGenJS from "pptxgenjs";
-import { exportToPowerPoint } from "@/lib/export/pptx-export";
+import { exportToPowerPoint, getPptxLayout } from "@/lib/export/pptx-export";
 import { exportToPdf } from "@/lib/export/pdf-export";
 import type { Project, Floor } from "@/lib/projects";
 import { DEFAULT_LIBRARY_FIXTURES, type FixtureLibraryEntry } from "@/lib/fixtures/library";
@@ -331,8 +331,10 @@ describe("KRIPTON Project Cover Sheet & Removal of Combined Summary", () => {
         const result = await exportToPowerPoint(testProject, libraryMap, options);
         expect(result.success).toBe(true);
 
-        const slideWidth = 13.333;
-        const slideCenterAxis = slideWidth / 2; // 6.6665
+        const layout = getPptxLayout(options.orientation);
+        const slideWidth = layout.width;
+        const slideCenterAxis = slideWidth / 2;
+        const designWidth = 13.333 * layout.scale;
         const slideObjects: SlideElement[] = (capturedSlide as SlideWithObjects | undefined)?._slideObjects ?? [];
 
         // Logo
@@ -346,8 +348,8 @@ describe("KRIPTON Project Cover Sheet & Removal of Combined Summary", () => {
         const textItems = slideObjects.filter((el: SlideElement) => el.type === "text" || Boolean(el.text));
         for (const item of textItems) {
           expect(item.options.align).toBe("center");
-          expect(item.options.x).toBe(0);
-          expect(item.options.w).toBe(slideWidth);
+          expect(item.options.x).toBeCloseTo(layout.offsetX, 6);
+          expect(item.options.w).toBeCloseTo(designWidth, 6);
           expect(item.options.margin).toBe(0);
         }
 

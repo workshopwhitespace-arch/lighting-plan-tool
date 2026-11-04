@@ -204,6 +204,148 @@ export async function listFixtureImages(): Promise<FixtureImageRecord[]> {
   });
 }
 
+export interface FixtureImagePackageItem {
+  fixtureId: string;
+  model?: string;
+  mime: string;
+  size: number;
+  dataUrl: string;
+}
+
+export interface FixtureImagesPackage {
+  version: "1.0";
+  exportedAt: string;
+  count: number;
+  items: FixtureImagePackageItem[];
+}
+
+/** Helper to convert a Blob to base64 Data URL */
+export function blobToDataUrl(blob: Blob): Promise<string> {
+  if (typeof FileReader !== "undefined") {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === "string") {
+          resolve(reader.result);
+        } else {
+          reject(new Error("Failed to convert image to data URL"));
+        }
+      };
+      reader.onerror = () => reject(reader.error || new Error("FileReader error"));
+      reader.readAsDataURL(blob);
+    });
+  }
+  return Promise.resolve("");
+}
+
+/** Helper to convert base64 Data URL back into a binary Blob */
+export function dataUrlToBlob(dataUrl: string): Blob {
+  const parts = dataUrl.split(",");
+  const mimeMatch = parts[0]?.match(/:(.*?);/);
+  const mime = mimeMatch ? mimeMatch[1] : "image/webp";
+  const bstr = atob(parts[1] || "");
+  let n = bstr.length;
+  const u8arr = new Uint8Array(n);
+  while (n--) {
+    u8arr[n] = bstr.charCodeAt(n);
+  }
+  return new Blob([u8arr], { type: mime });
+}
+
+/**
+ * Exports all local fixture images from IndexedDB into a portable package.
+ * Run on PC A to create the transfer recovery bundle.
+ */
+export async function exportFixtureImagesPackage(): Promise<FixtureImagesPackage> {
+  const records = await listFixtureImages();
+  const items: FixtureImagePackageItem[] = [];
+
+  for (const record of records) {
+    if (!record.blob) continue;
+    try {
+      const dataUrl = await blobToDataUrl(record.blob);
+      if (dataUrl) {
+        items.push({
+          fixtureId: record.fixtureId,
+          model: record.model,
+          mime: record.mime || record.blob.type || "image/webp",
+          size: record.blob.size,
+          dataUrl,
+        });
+      }
+    } catch (err) {
+      console.warn(`Could not serialize image for ${record.fixtureId}:`, err);
+    }
+  }
+
+  return {
+    version: "1.0",
+    exportedAt: new Date().toISOString(),
+    count: items.length,
+    items,
+  };
+}
+
+/**
+ * Generates and triggers browser download of the portable image backup package.
+ */
+export async function downloadFixtureImagesPackageFile(): Promise<number> {
+  const pkg = await exportFixtureImagesPackage();
+  const jsonStr = JSON.stringify(pkg, null, 2);
+  const blob = new Blob([jsonStr], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `lumen-fixture-images-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  return pkg.count;
+}
+
+/**
+ * Restores product images from an exported package into local IndexedDB.
+ * Works on PC B to restore images in Local Mode and prepare them for Supabase sync.
+ */
+export async function importFixtureImagesPackage(
+  bundleOrJson: string | FixtureImagesPackage,
+): Promise<{ importedCount: number; errors: string[] }> {
+  let pkg: FixtureImagesPackage;
+  if (typeof bundleOrJson === "string") {
+    try {
+      pkg = JSON.parse(bundleOrJson) as FixtureImagesPackage;
+    } catch {
+      return { importedCount: 0, errors: ["Invalid JSON format in backup file."] };
+    }
+  } else {
+    pkg = bundleOrJson;
+  }
+
+  if (!pkg || !Array.isArray(pkg.items)) {
+    return { importedCount: 0, errors: ["File does not contain valid fixture image records."] };
+  }
+
+  let importedCount = 0;
+  const errors: string[] = [];
+
+  for (const item of pkg.items) {
+    if (!item.fixtureId || !item.dataUrl) continue;
+    try {
+      const blob = dataUrlToBlob(item.dataUrl);
+      if (blob.size <= 0) continue;
+      await saveFixtureImage(item.fixtureId, blob, item.mime || blob.type, item.model);
+      importedCount++;
+    } catch (err) {
+      errors.push(
+        `Failed to import image for ${item.model || item.fixtureId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return { importedCount, errors };
+}
+
 /** Test helper: clears the in-memory fallback. */
 export function resetFixtureImageStoreForTesting(): void {
   memoryStore.clear();

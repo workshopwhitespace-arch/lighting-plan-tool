@@ -22,6 +22,54 @@ export interface UploadResult {
   sizeBytes: number;
 }
 
+/**
+ * Normalizes a full signed URL, public URL, or raw storage path into a clean,
+ * relative Supabase Storage path:
+ * e.g. "b9a69b9d-4fa4-4f82-860a-e89997126365/fixtures/fix_mw0bdbth_c86z4t.webp"
+ */
+export function normalizeFixtureStoragePath(
+  urlOrPath: string | null | undefined,
+): string | null {
+  if (!urlOrPath || typeof urlOrPath !== "string") {
+    return null;
+  }
+  const clean = urlOrPath.trim();
+  if (
+    !clean ||
+    clean.startsWith("data:") ||
+    clean.startsWith("blob:") ||
+    clean === "null" ||
+    clean === "undefined"
+  ) {
+    return null;
+  }
+
+  // 1. Full Supabase Storage URL containing /drawings/...
+  // (matches both signed and public URLs with or without query tokens)
+  const drawingsMatch = clean.match(/\/drawings\/([^?#]+)/);
+  if (drawingsMatch && drawingsMatch[1]) {
+    return decodeURIComponent(drawingsMatch[1]);
+  }
+
+  // 2. Prefixed with bucket name e.g. "drawings/userId/fixtures/..."
+  if (clean.startsWith(`${DRAWINGS_BUCKET}/`)) {
+    const withoutBucket = clean
+      .slice(`${DRAWINGS_BUCKET}/`.length)
+      .split("?")[0]
+      .split("#")[0];
+    return decodeURIComponent(withoutBucket);
+  }
+
+  // 3. Other third-party external HTTP URLs (not Supabase storage)
+  if (clean.startsWith("http://") || clean.startsWith("https://")) {
+    return null;
+  }
+
+  // 4. Clean relative path e.g. "userId/fixtures/filename.png"
+  const stripped = clean.split("?")[0].split("#")[0];
+  return decodeURIComponent(stripped);
+}
+
 /** Sanitize path tokens to prevent directory traversal */
 export function sanitizeStorageName(name: string): string {
   // Strip path traversal attempts and keep safe characters only
@@ -253,12 +301,13 @@ export async function uploadFixtureImageToCloud(
 
 /**
  * Resolves a signed URL for a private fixture image stored in Supabase Storage.
+ * Accepts either a clean relative storage path, a legacy signed URL, or a bucket-prefixed path.
  */
 export async function getSignedFixtureImageUrl(
-  storagePath: string,
+  storagePathOrUrl: string,
   expiresInSeconds = 86400 * 7,
 ): Promise<string | null> {
-  if (!isCloudConfigured() || !storagePath) {
+  if (!isCloudConfigured() || !storagePathOrUrl) {
     return null;
   }
 
@@ -267,13 +316,42 @@ export async function getSignedFixtureImageUrl(
     return null;
   }
 
+  const cleanPath = normalizeFixtureStoragePath(storagePathOrUrl) || storagePathOrUrl;
   const { data, error } = await supabase.storage
     .from(DRAWINGS_BUCKET)
-    .createSignedUrl(storagePath, expiresInSeconds);
+    .createSignedUrl(cleanPath, expiresInSeconds);
 
   if (error || !data?.signedUrl) {
     return null;
   }
 
   return data.signedUrl;
+}
+
+/**
+ * Deletes a fixture image from the private Supabase storage bucket.
+ */
+export async function deleteFixtureImageFromCloud(
+  storagePathOrUrl: string,
+): Promise<boolean> {
+  if (!isCloudConfigured() || !storagePathOrUrl) {
+    return true;
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    return true;
+  }
+
+  const cleanPath = normalizeFixtureStoragePath(storagePathOrUrl) || storagePathOrUrl;
+  const { error } = await supabase.storage
+    .from(DRAWINGS_BUCKET)
+    .remove([cleanPath]);
+
+  if (error) {
+    console.warn(`Could not delete fixture image from cloud (${cleanPath}):`, error);
+    return false;
+  }
+
+  return true;
 }

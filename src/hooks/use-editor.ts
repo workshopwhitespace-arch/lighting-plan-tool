@@ -62,6 +62,27 @@ import type {
   ModelColorMap,
 } from "@/lib/editor/types";
 import type { FixtureCatalogEntry } from "@/lib/fixtures/catalog";
+import {
+  DEFAULT_PLAN_LAYOUT,
+  a3SheetSize,
+  autoPlanRect,
+  centerPlan,
+  createCalibration,
+  nudgePlan,
+  normalizeSheetOrientation,
+  planScalePercent,
+  resetPlanScale as resetPlanScaleLayout,
+  resolvePlanRect,
+  transformAreasForPlanRectChange,
+  transformFixturesForPlanRectChange,
+  withPlanFit,
+  withPlanScale,
+  type PlanCalibration,
+  type PlanFitMode,
+  type PlanLayout,
+  type SheetOrientation,
+  type Rect,
+} from "@/lib/editor/sheet";
 import { generateId, type Floor, type FloorBackground, type Project } from "@/lib/projects";
 
 /** How long an edit must sit idle before it is written to local storage. */
@@ -77,6 +98,8 @@ export interface UseEditorOptions {
   initialFixtures: FixtureInstance[];
   /** Background metadata from the store (image/PDF bytes are NOT persisted). */
   initialBackground?: FloorBackground;
+  /** Fixed A3 sheet orientation for this floor. */
+  initialSheetOrientation?: SheetOrientation;
   /** Initial floor plan opacity (0-100 or 0-1) */
   initialBackgroundOpacity?: number;
   /** Custom area marking shapes (Phase 8E) */
@@ -176,8 +199,11 @@ export interface UseEditorResult {
   grayscaleIntensity: number;
   setDrawingDisplayMode: (mode: DrawingDisplayMode, intensity?: number) => void;
   crop: CropBox | null;
-  applyCrop: (crop: CropBox) => void;
+  applyCrop: (crop: CropBox, cropRect?: Rect) => void;
   resetCrop: () => void;
+  planLocked: boolean;
+  setPlanLocked: (locked: boolean) => void;
+  togglePlanLock: () => void;
 
   /* Viewport */
   viewport: Viewport;
@@ -205,6 +231,35 @@ export interface UseEditorResult {
     onProgress?: (current: number, total: number, pageNumber: number) => void,
   ) => Promise<void>;
   clearBackground: () => void;
+
+  /* A3 sheet, plan placement & real-world scale */
+  sheetOrientation: SheetOrientation;
+  setSheetOrientation: (orientation: SheetOrientation) => void;
+  sheetSize: Size;
+  /** Plan rectangle inside the sheet (null when no drawing is loaded). */
+  planRect: { x: number; y: number; width: number; height: number } | null;
+  planSelected: boolean;
+  setPlanSelected: (selected: boolean) => void;
+  updatePlanRect: (
+    newRect: { x: number; y: number; width: number; height: number },
+    opts?: { baseDoc?: EditorDoc; fromRect?: Rect },
+  ) => void;
+  planLayout: PlanLayout | undefined;
+  planScale: number;
+  planFit: PlanFitMode;
+  setPlanFit: (fit: PlanFitMode) => void;
+  setPlanScale: (percent: number) => void;
+  nudgePlanBy: (dx: number, dy: number) => void;
+  centerPlanOnSheet: () => void;
+  resetPlanScale: () => void;
+  calibration: PlanCalibration | undefined;
+  calibrating: boolean;
+  calibrationPoints: { x: number; y: number }[];
+  startCalibration: () => void;
+  cancelCalibration: () => void;
+  addCalibrationPoint: (point: { x: number; y: number }) => void;
+  applyCalibration: (value: number, unit: import("@/lib/editor/sheet").DistanceUnit) => boolean;
+  clearCalibration: () => void;
 
   /* Snapping & Guides */
   snapEnabled: boolean;
@@ -294,6 +349,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     initialAreas,
     initialModelColors,
     initialDeletedFixtureIds,
+    initialSheetOrientation,
   } = options;
 
   const initialOpacity =
@@ -322,6 +378,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const [liveDoc, setLiveDoc] = React.useState<EditorDoc | null>(null);
   const [selection, setSelectionState] = React.useState<FixtureId[]>([]);
   const [selectedAreaId, setSelectedAreaId] = React.useState<string | null>(null);
+  const [planSelected, setPlanSelectedState] = React.useState(false);
   const [tool, setTool] = React.useState<EditorTool>("select");
   const [activeTypeId, setActiveTypeIdState] = React.useState<string | null>(null);
   const [activeWattage, setActiveWattageState] = React.useState<number | null>(null);
@@ -333,7 +390,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     height: 800,
   });
   const [viewport, setViewportState] = React.useState<Viewport>(() =>
-    fitViewport(DEFAULT_WORLD, { width: 1200, height: 800 }),
+    fitViewport(
+      a3SheetSize(normalizeSheetOrientation(initialSheetOrientation)),
+      { width: 1200, height: 800 },
+    ),
   );
   const initialFitRef = React.useRef(false);
   const containerSizeRef = React.useRef<Size>({ width: 1200, height: 800 });
@@ -343,8 +403,20 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const [backgroundMeta, setBackgroundMeta] = React.useState<FloorBackground | null>(
     initialBackground ?? null,
   );
+  const backgroundMetaRef = React.useRef<FloorBackground | null>(backgroundMeta);
+  React.useEffect(() => {
+    backgroundMetaRef.current = backgroundMeta;
+  }, [backgroundMeta]);
   const [importError, setImportError] = React.useState<string | null>(null);
   const backgroundUrlRef = React.useRef<string | null>(null);
+
+  const [sheetOrientation, setSheetOrientationState] = React.useState<SheetOrientation>(() =>
+    normalizeSheetOrientation(initialSheetOrientation),
+  );
+  const [calibrating, setCalibrating] = React.useState(false);
+  const [calibrationPoints, setCalibrationPoints] = React.useState<
+    { x: number; y: number }[]
+  >([]);
 
   const [saveStatus, setSaveStatus] = React.useState<SaveStatus>("saved");
   const [snapEnabled, setSnapEnabled] = React.useState(true);
@@ -365,20 +437,119 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     return doc.fixtures.filter((fixture) => ids.has(fixture.id));
   }, [doc, selection]);
 
-  const contentSize: Size = React.useMemo(
-    () =>
-      backgroundMeta && backgroundMeta.width > 0 && backgroundMeta.height > 0
-        ? { width: backgroundMeta.width, height: backgroundMeta.height }
-        : DEFAULT_WORLD,
-    [backgroundMeta],
+  const contentSize: Size = React.useMemo(() => a3SheetSize(sheetOrientation), [sheetOrientation]);
+
+  /* ── A3 sheet & plan placement ───────────────────────────────────────── */
+
+  const planLayout = backgroundMeta?.plan;
+  const planImage: Size | null = React.useMemo(() => {
+    if (!backgroundMeta || backgroundMeta.width <= 0 || backgroundMeta.height <= 0) {
+      return null;
+    }
+    if (backgroundMeta.crop && backgroundMeta.crop.width > 0 && backgroundMeta.crop.height > 0) {
+      return { width: backgroundMeta.crop.width, height: backgroundMeta.crop.height };
+    }
+    return { width: backgroundMeta.width, height: backgroundMeta.height };
+  }, [backgroundMeta]);
+  const planRect = React.useMemo(
+    () => resolvePlanRect(planImage, planLayout, sheetOrientation),
+    [planImage, planLayout, sheetOrientation],
+  );
+  const planScale = planScalePercent(planLayout);
+  const planFit: PlanFitMode = planLayout?.fit ?? "fit";
+  const calibration = backgroundMeta?.calibration;
+
+  const planLocked: boolean = Boolean(backgroundMeta?.locked);
+
+  const setPlanLocked = React.useCallback(
+    (locked: boolean) => {
+      setBackgroundMeta((current) => {
+        if (!current) return null;
+        return {
+          ...current,
+          locked,
+        };
+      });
+      if (locked) {
+        setPlanSelectedState(false);
+      }
+    },
+    [],
   );
 
+  const togglePlanLock = React.useCallback(() => {
+    setPlanLocked(!planLocked);
+  }, [planLocked, setPlanLocked]);
+
+  /* ── Real-world scale calibration ────────────────────────────────────── */
+
+  const startCalibration = React.useCallback(() => {
+    setCalibrating(true);
+    setCalibrationPoints([]);
+  }, []);
+
+  const cancelCalibration = React.useCallback(() => {
+    setCalibrating(false);
+    setCalibrationPoints([]);
+  }, []);
+
+  const addCalibrationPoint = React.useCallback((point: { x: number; y: number }) => {
+    setCalibrationPoints((current) => {
+      if (current.length >= 2) {
+        return [point];
+      }
+      return [...current, point];
+    });
+  }, []);
+
+  const applyCalibration = React.useCallback(
+    (value: number, unit: import("@/lib/editor/sheet").DistanceUnit): boolean => {
+      if (calibrationPoints.length !== 2) {
+        return false;
+      }
+      const result = createCalibration(
+        calibrationPoints[0],
+        calibrationPoints[1],
+        value,
+        unit,
+      );
+      if (!result) {
+        return false;
+      }
+      setBackgroundMeta((current) => (current ? { ...current, calibration: result } : current));
+      setCalibrating(false);
+      setCalibrationPoints([]);
+      return true;
+    },
+    [calibrationPoints],
+  );
+
+  const clearCalibration = React.useCallback(() => {
+    setBackgroundMeta((current) => {
+      if (!current) {
+        return current;
+      }
+      const next = { ...current };
+      delete next.calibration;
+      return next;
+    });
+  }, []);
+
   /* ── Selection ───────────────────────────────────────────────────────── */
+
+  const setPlanSelected = React.useCallback((selected: boolean) => {
+    setPlanSelectedState(selected);
+    if (selected) {
+      setSelectionState([]);
+      setSelectedAreaId(null);
+    }
+  }, []);
 
   const setSelection = React.useCallback((ids: readonly FixtureId[]) => {
     setSelectionState([...ids]);
     if (ids.length > 0) {
       setSelectedAreaId(null);
+      setPlanSelectedState(false);
     }
   }, []);
 
@@ -392,6 +563,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         : [...current, id];
     });
     setSelectedAreaId(null);
+    setPlanSelectedState(false);
   }, []);
 
   const clearSelection = React.useCallback(() => {
@@ -417,8 +589,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   });
 
   const latestDocRef = React.useRef<EditorDoc>(history.present);
+  const historyPresentRef = React.useRef<EditorDoc>(history.present);
   React.useEffect(() => {
     latestDocRef.current = liveDoc ?? history.present;
+    historyPresentRef.current = history.present;
   }, [liveDoc, history.present]);
 
   const flushSaveRef = React.useRef<(explicitDoc?: EditorDoc) => void>(() => { });
@@ -431,11 +605,236 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const commit = React.useCallback(
     (next: EditorDoc, opts?: { coalesceKey?: string }) => {
       latestDocRef.current = next;
+      historyPresentRef.current = next;
       setLiveDoc(null);
       liveDocRef.current = null;
       setHistory((current) => commitHistory(current, next, opts));
     },
     [],
+  );
+
+  const updatePlanLayout = React.useCallback(
+    (updater: (layout: PlanLayout) => PlanLayout) => {
+      const current = backgroundMetaRef.current;
+      if (!current) {
+        return;
+      }
+      const prevLayout = current.plan ?? DEFAULT_PLAN_LAYOUT;
+      const nextLayout = updater(prevLayout);
+      if (
+        prevLayout.fit === nextLayout.fit &&
+        prevLayout.scale === nextLayout.scale &&
+        prevLayout.offsetX === nextLayout.offsetX &&
+        prevLayout.offsetY === nextLayout.offsetY
+      ) {
+        return;
+      }
+
+      if (current.width > 0 && current.height > 0) {
+        const fromRect = resolvePlanRect(
+          { width: current.width, height: current.height },
+          prevLayout,
+          sheetOrientation,
+        );
+        const toRect = resolvePlanRect(
+          { width: current.width, height: current.height },
+          nextLayout,
+          sheetOrientation,
+        );
+        if (
+          fromRect &&
+          toRect &&
+          (fromRect.x !== toRect.x ||
+            fromRect.y !== toRect.y ||
+            fromRect.width !== toRect.width ||
+            fromRect.height !== toRect.height)
+        ) {
+          const activeDoc = currentDoc();
+          if (activeDoc.fixtures.length > 0 || (activeDoc.areas && activeDoc.areas.length > 0)) {
+            const updatedFixtures = transformFixturesForPlanRectChange(
+              activeDoc.fixtures,
+              fromRect,
+              toRect,
+            );
+            const updatedAreas = transformAreasForPlanRectChange(
+              activeDoc.areas ?? [],
+              fromRect,
+              toRect,
+            );
+            commit({
+              ...activeDoc,
+              fixtures: updatedFixtures,
+              areas: updatedAreas,
+            });
+          }
+        }
+      }
+
+      setBackgroundMeta({ ...current, plan: nextLayout });
+    },
+    [commit, currentDoc, sheetOrientation],
+  );
+
+  const setPlanFit = React.useCallback(
+    (fit: PlanFitMode) => {
+      updatePlanLayout((layout) => withPlanFit(layout, fit));
+    },
+    [updatePlanLayout],
+  );
+
+  const setPlanScale = React.useCallback(
+    (percent: number) => {
+      updatePlanLayout((layout) => withPlanScale(layout, percent));
+    },
+    [updatePlanLayout],
+  );
+
+  const nudgePlanBy = React.useCallback(
+    (dx: number, dy: number) => {
+      updatePlanLayout((layout) => nudgePlan(layout, dx, dy));
+    },
+    [updatePlanLayout],
+  );
+
+  const centerPlanOnSheet = React.useCallback(() => {
+    updatePlanLayout((layout) => centerPlan(layout));
+  }, [updatePlanLayout]);
+
+  const resetPlanScale = React.useCallback(() => {
+    updatePlanLayout((layout) => resetPlanScaleLayout(layout));
+  }, [updatePlanLayout]);
+
+  const updatePlanRect = React.useCallback(
+    (
+      toRect: { x: number; y: number; width: number; height: number },
+      opts?: { baseDoc?: EditorDoc; fromRect?: Rect },
+    ) => {
+      const current = backgroundMetaRef.current;
+      if (!current || !current.width || !current.height) return;
+      const currentLayout = current.plan ?? DEFAULT_PLAN_LAYOUT;
+      const imageSize =
+        current.crop && current.crop.width > 0 && current.crop.height > 0
+          ? { width: current.crop.width, height: current.crop.height }
+          : { width: current.width, height: current.height };
+      const auto = autoPlanRect(
+        imageSize,
+        currentLayout.fit,
+        sheetOrientation,
+      );
+      if (auto.width <= 0 || auto.height <= 0) return;
+
+      const fromRect = opts?.fromRect ?? resolvePlanRect(imageSize, currentLayout, sheetOrientation);
+      const baseDoc = opts?.baseDoc ?? historyPresentRef.current;
+
+      if (
+        fromRect &&
+        (fromRect.x !== toRect.x ||
+          fromRect.y !== toRect.y ||
+          fromRect.width !== toRect.width ||
+          fromRect.height !== toRect.height)
+      ) {
+        if (baseDoc.fixtures.length > 0 || (baseDoc.areas && baseDoc.areas.length > 0)) {
+          const updatedFixtures = transformFixturesForPlanRectChange(
+            baseDoc.fixtures,
+            fromRect,
+            toRect,
+          );
+          const updatedAreas = transformAreasForPlanRectChange(
+            baseDoc.areas ?? [],
+            fromRect,
+            toRect,
+          );
+          commit({
+            ...baseDoc,
+            fixtures: updatedFixtures,
+            areas: updatedAreas,
+          });
+        }
+      }
+
+      const newScale = (toRect.width / auto.width) * 100;
+      const newOffsetX = (toRect.x + toRect.width / 2) - (auto.x + auto.width / 2);
+      const newOffsetY = (toRect.y + toRect.height / 2) - (auto.y + auto.height / 2);
+
+      setBackgroundMeta({
+        ...current,
+        plan: {
+          ...currentLayout,
+          scale: Math.round(newScale * 100) / 100,
+          offsetX: Math.round(newOffsetX * 100) / 100,
+          offsetY: Math.round(newOffsetY * 100) / 100,
+        },
+      });
+    },
+    [commit, sheetOrientation],
+  );
+
+  const setSheetOrientation = React.useCallback(
+    (orientation: SheetOrientation) => {
+      const next = normalizeSheetOrientation(orientation);
+      if (next === sheetOrientation) {
+        return;
+      }
+      const current = backgroundMetaRef.current;
+      if (current && current.width > 0 && current.height > 0) {
+        const fromRect = resolvePlanRect(
+          { width: current.width, height: current.height },
+          current.plan,
+          sheetOrientation,
+        );
+        const toRect = resolvePlanRect(
+          { width: current.width, height: current.height },
+          current.plan,
+          next,
+        );
+        if (
+          fromRect &&
+          toRect &&
+          (fromRect.x !== toRect.x ||
+            fromRect.y !== toRect.y ||
+            fromRect.width !== toRect.width ||
+            fromRect.height !== toRect.height)
+        ) {
+          const activeDoc = currentDoc();
+          if (activeDoc.fixtures.length > 0 || (activeDoc.areas && activeDoc.areas.length > 0)) {
+            const updatedFixtures = transformFixturesForPlanRectChange(
+              activeDoc.fixtures,
+              fromRect,
+              toRect,
+            );
+            const updatedAreas = transformAreasForPlanRectChange(
+              activeDoc.areas ?? [],
+              fromRect,
+              toRect,
+            );
+            commit({
+              ...activeDoc,
+              fixtures: updatedFixtures,
+              areas: updatedAreas,
+            });
+          }
+        }
+      }
+      setSheetOrientationState(next);
+      const container = containerSizeRef.current;
+      setViewportState(
+        fitViewport(
+          a3SheetSize(next),
+          container.width > 0 ? container : { width: 1200, height: 800 },
+        ),
+      );
+      updateProject(project.id, (currentProj) => {
+        const floors = currentProj.floors ?? [];
+        const index = floors.findIndex((floor) => floor.id === floorId);
+        if (index < 0) {
+          return currentProj;
+        }
+        const nextFloors = [...floors];
+        nextFloors[index] = { ...floors[index], sheetOrientation: next };
+        return { ...currentProj, updatedAt: new Date().toISOString(), floors: nextFloors };
+      });
+    },
+    [commit, currentDoc, floorId, project.id, sheetOrientation],
   );
 
   const placeFixture = React.useCallback(
@@ -522,6 +921,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   const cancelInteraction = React.useCallback(() => {
     liveDocRef.current = null;
+    latestDocRef.current = historyPresentRef.current;
     setLiveDoc(null);
   }, []);
 
@@ -815,15 +1215,38 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   const crop: CropBox | null = backgroundMeta?.crop ?? null;
 
-  const applyCrop = React.useCallback((nextCrop: CropBox) => {
-    setBackgroundMeta((current) => {
-      if (!current) return null;
-      return {
-        ...current,
-        crop: nextCrop,
-      };
-    });
-  }, []);
+  const applyCrop = React.useCallback(
+    (nextCrop: CropBox, cropRect?: Rect) => {
+      setBackgroundMeta((current) => {
+        if (!current) return null;
+        let nextPlan = current.plan ?? DEFAULT_PLAN_LAYOUT;
+        if (cropRect && cropRect.width > 0 && cropRect.height > 0) {
+          const auto = autoPlanRect(
+            { width: nextCrop.width, height: nextCrop.height },
+            nextPlan.fit,
+            sheetOrientation,
+          );
+          if (auto.width > 0 && auto.height > 0) {
+            const newScale = (cropRect.width / auto.width) * 100;
+            const newOffsetX = (cropRect.x + cropRect.width / 2) - (auto.x + auto.width / 2);
+            const newOffsetY = (cropRect.y + cropRect.height / 2) - (auto.y + auto.height / 2);
+            nextPlan = {
+              ...nextPlan,
+              scale: Math.round(newScale * 100) / 100,
+              offsetX: Math.round(newOffsetX * 100) / 100,
+              offsetY: Math.round(newOffsetY * 100) / 100,
+            };
+          }
+        }
+        return {
+          ...current,
+          crop: nextCrop,
+          plan: nextPlan,
+        };
+      });
+    },
+    [sheetOrientation],
+  );
 
   const resetCrop = React.useCallback(() => {
     setBackgroundMeta((current) => {
@@ -831,6 +1254,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       return {
         ...current,
         crop: null,
+        plan: { ...DEFAULT_PLAN_LAYOUT },
       };
     });
   }, []);
@@ -923,7 +1347,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   }, []);
 
   const applyBackground = React.useCallback(
-    (url: string, meta: FloorBackground, world: Size) => {
+    (url: string, meta: FloorBackground) => {
       if (backgroundUrlRef.current) {
         URL.revokeObjectURL(backgroundUrlRef.current);
       }
@@ -940,10 +1364,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       setImportError(null);
       const container = containerSizeRef.current;
       setViewportState(
-        fitViewport(world, container.width > 0 ? container : DEFAULT_WORLD),
+        fitViewport(a3SheetSize(sheetOrientation), container.width > 0 ? container : DEFAULT_WORLD),
       );
     },
-    [backgroundOpacity],
+    [backgroundOpacity, sheetOrientation],
   );
 
   const importImage = React.useCallback(
@@ -965,9 +1389,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             width: size.width,
             height: size.height,
             importedAt: new Date().toISOString(),
+            plan: { ...DEFAULT_PLAN_LAYOUT },
             ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
           },
-          size,
         );
       } catch (error) {
         URL.revokeObjectURL(url);
@@ -1001,9 +1425,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             pageCount: result.pageCount,
             page: result.page,
             importedAt: new Date().toISOString(),
+            plan: { ...DEFAULT_PLAN_LAYOUT },
             ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
           },
-          world,
         );
       } catch (error) {
         setImportError(
@@ -1061,9 +1485,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               pageCount: result.pageCount,
               page: result.page,
               importedAt: new Date().toISOString(),
+              plan: { ...DEFAULT_PLAN_LAYOUT },
               ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
             },
-            world,
           );
         }
 
@@ -1099,6 +1523,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
                 pageCount: result.pageCount,
                 page: result.page,
                 importedAt: new Date().toISOString(),
+                plan: { ...DEFAULT_PLAN_LAYOUT },
                 ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
               },
             };
@@ -1156,10 +1581,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               const rendered = await renderPdfPage(blob, pageToLoad);
               if (!cancelled) {
                 const url = URL.createObjectURL(rendered.blob);
-                applyBackground(url, initialBackground, {
-                  width: rendered.width,
-                  height: rendered.height,
-                });
+                applyBackground(url, initialBackground);
               }
             } catch (err) {
               console.warn("Failed to render PDF drawing on restore:", err);
@@ -1184,7 +1606,6 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
                 sameBackgroundMeta(initialBackground, corrected)
                   ? initialBackground
                   : corrected,
-                size,
               );
             }
           }
@@ -1430,6 +1851,33 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     importPdf,
     importMultiplePdfPages,
     clearBackground,
+
+    sheetOrientation,
+    setSheetOrientation,
+    sheetSize: contentSize,
+    planRect,
+    planSelected,
+    setPlanSelected,
+    planLocked,
+    setPlanLocked,
+    togglePlanLock,
+    updatePlanRect,
+    planLayout,
+    planScale,
+    planFit,
+    setPlanFit,
+    setPlanScale,
+    nudgePlanBy,
+    centerPlanOnSheet,
+    resetPlanScale,
+    calibration,
+    calibrating,
+    calibrationPoints,
+    startCalibration,
+    cancelCalibration,
+    addCalibrationPoint,
+    applyCalibration,
+    clearCalibration,
 
     snapEnabled,
     setSnapEnabled,

@@ -67,6 +67,26 @@ function createMockEditor(overrides?: Partial<UseEditorResult>): UseEditorResult
     importPdf: vi.fn(),
     importMultiplePdfPages: vi.fn(),
     clearBackground: vi.fn(),
+    sheetOrientation: "landscape",
+    setSheetOrientation: vi.fn(),
+    sheetSize: { width: 1680, height: 1188 },
+    planRect: null,
+    planLayout: undefined,
+    planScale: 100,
+    planFit: "fit",
+    setPlanFit: vi.fn(),
+    setPlanScale: vi.fn(),
+    nudgePlanBy: vi.fn(),
+    centerPlanOnSheet: vi.fn(),
+    resetPlanScale: vi.fn(),
+    calibration: undefined,
+    calibrating: false,
+    calibrationPoints: [],
+    startCalibration: vi.fn(),
+    cancelCalibration: vi.fn(),
+    addCalibrationPoint: vi.fn(),
+    applyCalibration: vi.fn(() => true),
+    clearCalibration: vi.fn(),
     saveStatus: "saved",
     flushAutosave: vi.fn(),
     snapEnabled: true,
@@ -84,6 +104,12 @@ function createMockEditor(overrides?: Partial<UseEditorResult>): UseEditorResult
     applyCrop: vi.fn(),
     resetCrop: vi.fn(),
     resetFixtureColorToAuto: vi.fn(),
+    planSelected: false,
+    setPlanSelected: vi.fn(),
+    planLocked: false,
+    setPlanLocked: vi.fn(),
+    togglePlanLock: vi.fn(),
+    updatePlanRect: vi.fn(),
     ...overrides,
   };
 }
@@ -102,6 +128,7 @@ describe("DrawingToolsBar (Phase 8E)", () => {
     expect(html).toContain('data-testid="tool-area-polygon"');
     expect(html).toContain('data-testid="area-opacity-btn"');
     expect(html).toContain('data-testid="area-palette-btn"');
+    expect(html).not.toContain('data-testid="plan-scale-btn"');
   });
 
   it("renders toolbar directly without white container, card background, outer border, or drop shadow", () => {
@@ -327,5 +354,18 @@ describe("DrawingToolsBar (Phase 8E)", () => {
     });
     const htmlSelected = renderToString(<DrawingToolsBar editor={editorSelected} />);
     expect(htmlSelected).toContain('data-testid="line-thickness-btn"');
+  });
+
+  it("renders the plan lock button and disables crop tool when plan is locked", () => {
+    const editorUnlocked = createMockEditor({ backgroundUrl: "blob:test", planLocked: false });
+    const htmlUnlocked = renderToString(<DrawingToolsBar editor={editorUnlocked} />);
+    expect(htmlUnlocked).toContain('data-testid="plan-lock-btn"');
+    expect(htmlUnlocked).toContain('data-testid="tool-crop"');
+
+    const editorLocked = createMockEditor({ backgroundUrl: "blob:test", planLocked: true });
+    const htmlLocked = renderToString(<DrawingToolsBar editor={editorLocked} />);
+    expect(htmlLocked).toContain('data-testid="plan-lock-btn"');
+    const cropBtn = htmlLocked.match(/<button[^>]*data-testid="tool-crop"[^>]*>/)?.[0] ?? "";
+    expect(cropBtn).toContain("disabled");
   });
 });

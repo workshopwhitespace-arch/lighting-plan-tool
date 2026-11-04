@@ -36,6 +36,14 @@ import {
   getPolygonRadii,
   getRoundedPolygonPath,
 } from "@/lib/editor/corner-radius";
+import {
+  a3LegendRect,
+  transformFixturesForPlanRectChange,
+  transformAreasForPlanRectChange,
+  computePlanResizeRect,
+  type PlanResizeHandle,
+  type Rect,
+} from "@/lib/editor/sheet";
 import { getDrawingPreviewFilter } from "@/lib/editor/drawing-detection";
 import type {
   AreaPoint,
@@ -175,6 +183,27 @@ interface LineHandleDrag {
   moved: boolean;
 }
 
+interface ResizePlanDrag {
+  kind: "resize-plan";
+  handle: PlanResizeHandle;
+  startX: number;
+  startY: number;
+  rect: DOMRect;
+  initialPlanRect: Rect;
+  baseDoc: EditorDoc;
+  moved: boolean;
+}
+
+interface MovePlanDrag {
+  kind: "move-plan";
+  startX: number;
+  startY: number;
+  rect: DOMRect;
+  initialPlanRect: Rect;
+  baseDoc: EditorDoc;
+  moved: boolean;
+}
+
 type Drag =
   | MoveDrag
   | MoveAreaDrag
@@ -183,6 +212,8 @@ type Drag =
   | DrawRectDrag
   | DrawLineDrag
   | LineHandleDrag
+  | ResizePlanDrag
+  | MovePlanDrag
   | CropDrag
   | PanDrag
   | MarqueeDrag;
@@ -247,6 +278,7 @@ export interface PlanCanvasProps {
   backgroundOpacity?: number;
   activeAreaColor?: string;
   activeAreaOpacity?: number;
+  floorName?: string;
 }
 
 export function PlanCanvas({
@@ -255,6 +287,7 @@ export function PlanCanvas({
   backgroundOpacity = 100,
   activeAreaColor = "#2563EB",
   activeAreaOpacity = 0.18,
+  floorName,
 }: PlanCanvasProps) {
   const {
     doc,
@@ -293,6 +326,15 @@ export function PlanCanvas({
     crop,
     applyCrop,
     resetCrop,
+    sheetOrientation,
+    planRect,
+    planSelected,
+    setPlanSelected,
+    planLocked,
+    updatePlanRect,
+    calibrating,
+    calibrationPoints,
+    addCalibrationPoint,
   } = editor;
 
   const wrapRef = React.useRef<HTMLDivElement | null>(null);
@@ -313,12 +355,13 @@ export function PlanCanvas({
   const [marqueeBox, setMarqueeBox] = React.useState<MarqueeBox | null>(null);
   const [ghost, setGhost] = React.useState<{ x: number; y: number } | null>(null);
   const [activeGuides, setActiveGuides] = React.useState<AlignmentGuide[]>([]);
+  const [planRectPreview, setPlanRectPreview] = React.useState<Rect | null>(null);
+  const activePlanRect = planRectPreview ?? planRect;
 
   // Phase 8E Drawing Tools State
   const [polyPoints, setPolyPoints] = React.useState<AreaPoint[]>([]);
   const [polyCursor, setPolyCursor] = React.useState<AreaPoint | null>(null);
   const [activeCropDraft, setActiveCropDraft] = React.useState<CropBox | null>(null);
-  const activeCrop = activeCropDraft ?? crop;
   const [drawRectBox, setDrawRectBox] = React.useState<CropBox | null>(null);
   const [drawLineData, setDrawLineData] = React.useState<{
     x1: number;
@@ -392,12 +435,37 @@ export function PlanCanvas({
   ]);
 
   const handleApplyCrop = React.useCallback(() => {
-    if (activeCrop && activeCrop.width >= 10 && activeCrop.height >= 10) {
-      applyCrop(activeCrop);
+    if (
+      activeCropDraft &&
+      activeCropDraft.width >= 10 &&
+      activeCropDraft.height >= 10 &&
+      activePlanRect &&
+      backgroundMeta &&
+      backgroundMeta.width > 0 &&
+      backgroundMeta.height > 0
+    ) {
+      const baseW = crop ? crop.width : backgroundMeta.width;
+      const baseH = crop ? crop.height : backgroundMeta.height;
+      const baseX = crop ? crop.x : 0;
+      const baseY = crop ? crop.y : 0;
+
+      const relX = (activeCropDraft.x - activePlanRect.x) / activePlanRect.width;
+      const relY = (activeCropDraft.y - activePlanRect.y) / activePlanRect.height;
+      const relW = activeCropDraft.width / activePlanRect.width;
+      const relH = activeCropDraft.height / activePlanRect.height;
+
+      const nextCrop: CropBox = {
+        x: Math.max(0, Math.round(baseX + relX * baseW)),
+        y: Math.max(0, Math.round(baseY + relY * baseH)),
+        width: Math.min(backgroundMeta.width, Math.max(10, Math.round(relW * baseW))),
+        height: Math.min(backgroundMeta.height, Math.max(10, Math.round(relH * baseH))),
+      };
+
+      applyCrop(nextCrop, activeCropDraft);
       setActiveCropDraft(null);
       setTool("select");
     }
-  }, [activeCrop, applyCrop, setTool]);
+  }, [activeCropDraft, activePlanRect, applyCrop, backgroundMeta, crop, setTool]);
 
   const nextAssignedColor = React.useMemo(() => {
     return computeAutomaticFixtureColor({
@@ -586,6 +654,12 @@ export function PlanCanvas({
 
     const point = clientToPlan(event.clientX, event.clientY, rect, viewport);
 
+    // Calibration picks two points on the plan before any other interaction.
+    if (calibrating) {
+      addCalibrationPoint({ x: Math.round(point.x * 100) / 100, y: Math.round(point.y * 100) / 100 });
+      return;
+    }
+
     if (tool === "place") {
       if (activeEntry) {
         placeFixture(
@@ -599,7 +673,7 @@ export function PlanCanvas({
     }
 
     // Crop Tool
-    if (tool === "crop") {
+    if (tool === "crop" && !planLocked) {
       dragRef.current = {
         kind: "crop-drag",
         startX: event.clientX,
@@ -687,6 +761,28 @@ export function PlanCanvas({
         tryCapture(svg, event.pointerId);
         return;
       }
+    }
+
+    // Plan resize handle click on the floor plan takes top priority when plan is selected
+    const planHandleTarget = (event.target as Element).closest("[data-plan-handle]");
+    if (planHandleTarget && planRect && tool === "select" && !planLocked) {
+      const handle = planHandleTarget.getAttribute("data-plan-handle") as "nw" | "ne" | "se" | "sw" | "n" | "s" | "e" | "w";
+      clearSelection();
+      setSelectedAreaId(null);
+      setPlanSelected(true);
+      beginInteraction();
+      dragRef.current = {
+        kind: "resize-plan",
+        handle,
+        startX: event.clientX,
+        startY: event.clientY,
+        rect,
+        initialPlanRect: { ...planRect },
+        baseDoc: doc,
+        moved: false,
+      };
+      tryCapture(svg, event.pointerId);
+      return;
     }
 
     // Area Rectangle Tool
@@ -839,8 +935,29 @@ export function PlanCanvas({
       return;
     }
 
-    // Empty space: marquee selection & deselect area.
+    // Check if clicked directly on the floor-plan image or its border
+    const planBodyTarget = (event.target as Element).closest("[data-plan-body]");
+    if (planBodyTarget && planRect && tool === "select" && !planLocked) {
+      clearSelection();
+      setSelectedAreaId(null);
+      setPlanSelected(true);
+      beginInteraction();
+      dragRef.current = {
+        kind: "move-plan",
+        startX: event.clientX,
+        startY: event.clientY,
+        rect,
+        initialPlanRect: { ...planRect },
+        baseDoc: doc,
+        moved: false,
+      };
+      tryCapture(svg, event.pointerId);
+      return;
+    }
+
+    // Empty space: marquee selection & deselect area and plan.
     setSelectedAreaId(null);
+    setPlanSelected(false);
     dragRef.current = {
       kind: "marquee",
       startX: event.clientX,
@@ -860,6 +977,13 @@ export function PlanCanvas({
       const drag = dragRef.current;
 
       if (!drag) {
+        if (calibrating) {
+          if (ghost) {
+            setGhost(null);
+          }
+          setActiveGuides((prev) => (prev.length > 0 ? [] : prev));
+          return;
+        }
         if (tool === "area-polygon") {
           const pt = svgPoint(clientX, clientY);
           const rect = svgRef.current?.getBoundingClientRect();
@@ -920,8 +1044,8 @@ export function PlanCanvas({
             });
             setGhost((current) =>
               current &&
-              Math.abs(current.x - snapResult.point.x) < 0.01 &&
-              Math.abs(current.y - snapResult.point.y) < 0.01
+                Math.abs(current.x - snapResult.point.x) < 0.01 &&
+                Math.abs(current.y - snapResult.point.y) < 0.01
                 ? current
                 : snapResult.point,
             );
@@ -929,8 +1053,8 @@ export function PlanCanvas({
           } else {
             setGhost((current) =>
               current &&
-              Math.abs(current.x - rawPoint.x) < 0.01 &&
-              Math.abs(current.y - rawPoint.y) < 0.01
+                Math.abs(current.x - rawPoint.x) < 0.01 &&
+                Math.abs(current.y - rawPoint.y) < 0.01
                 ? current
                 : rawPoint,
             );
@@ -1013,11 +1137,22 @@ export function PlanCanvas({
         drag.moved = true;
         const start = clientToPlan(drag.startX, drag.startY, drag.rect, viewport);
         const current = clientToPlan(clientX, clientY, drag.rect, viewport);
+        const bounds = activePlanRect ?? { x: 0, y: 0, width: contentSize.width, height: contentSize.height };
+        const rawMinX = Math.min(start.x, current.x);
+        const rawMinY = Math.min(start.y, current.y);
+        const rawMaxX = Math.max(start.x, current.x);
+        const rawMaxY = Math.max(start.y, current.y);
+
+        const clampedMinX = Math.max(bounds.x, Math.min(bounds.x + bounds.width, rawMinX));
+        const clampedMinY = Math.max(bounds.y, Math.min(bounds.y + bounds.height, rawMinY));
+        const clampedMaxX = Math.max(bounds.x, Math.min(bounds.x + bounds.width, rawMaxX));
+        const clampedMaxY = Math.max(bounds.y, Math.min(bounds.y + bounds.height, rawMaxY));
+
         setActiveCropDraft({
-          x: Math.round(Math.min(start.x, current.x)),
-          y: Math.round(Math.min(start.y, current.y)),
-          width: Math.round(Math.abs(current.x - start.x)),
-          height: Math.round(Math.abs(current.y - start.y)),
+          x: Math.round(clampedMinX),
+          y: Math.round(clampedMinY),
+          width: Math.round(Math.max(0, clampedMaxX - clampedMinX)),
+          height: Math.round(Math.max(0, clampedMaxY - clampedMinY)),
         });
         return;
       }
@@ -1144,6 +1279,66 @@ export function PlanCanvas({
         return;
       }
 
+      if (drag.kind === "move-plan") {
+        const rawDx = ((clientX - drag.startX) / drag.rect.width) * viewport.width;
+        const rawDy = ((clientY - drag.startY) / drag.rect.height) * viewport.height;
+        if (Math.abs(rawDx) > 1 || Math.abs(rawDy) > 1) {
+          drag.moved = true;
+        }
+        if (drag.moved) {
+          const toRect: Rect = {
+            ...drag.initialPlanRect,
+            x: Math.round((drag.initialPlanRect.x + rawDx) * 10) / 10,
+            y: Math.round((drag.initialPlanRect.y + rawDy) * 10) / 10,
+          };
+          setPlanRectPreview(toRect);
+          const updatedFixtures = transformFixturesForPlanRectChange(
+            drag.baseDoc.fixtures,
+            drag.initialPlanRect,
+            toRect,
+          );
+          const updatedAreas = transformAreasForPlanRectChange(
+            drag.baseDoc.areas ?? [],
+            drag.initialPlanRect,
+            toRect,
+          );
+          previewInteraction({
+            ...drag.baseDoc,
+            fixtures: updatedFixtures,
+            areas: updatedAreas,
+          });
+        }
+        return;
+      }
+
+      if (drag.kind === "resize-plan") {
+        const rawDx = ((clientX - drag.startX) / drag.rect.width) * viewport.width;
+        const rawDy = ((clientY - drag.startY) / drag.rect.height) * viewport.height;
+        if (Math.abs(rawDx) > 1 || Math.abs(rawDy) > 1) {
+          drag.moved = true;
+        }
+        if (drag.moved) {
+          const toRect = computePlanResizeRect(drag.initialPlanRect, drag.handle, rawDx, rawDy);
+          setPlanRectPreview(toRect);
+          const updatedFixtures = transformFixturesForPlanRectChange(
+            drag.baseDoc.fixtures,
+            drag.initialPlanRect,
+            toRect,
+          );
+          const updatedAreas = transformAreasForPlanRectChange(
+            drag.baseDoc.areas ?? [],
+            drag.initialPlanRect,
+            toRect,
+          );
+          previewInteraction({
+            ...drag.baseDoc,
+            fixtures: updatedFixtures,
+            areas: updatedAreas,
+          });
+        }
+        return;
+      }
+
       if (drag.kind === "vertex-polygon") {
         const current = clientToPlan(clientX, clientY, drag.rect, viewport);
         const planPerPixel = drag.rect.width > 0 ? viewport.width / drag.rect.width : 1;
@@ -1231,7 +1426,9 @@ export function PlanCanvas({
       });
     },
     [
+      activePlanRect,
       activeEntry,
+      calibrating,
       contentSize,
       doc.fixtures,
       doc.areas,
@@ -1285,6 +1482,44 @@ export function PlanCanvas({
         cancelInteraction();
       } else {
         commitInteraction();
+      }
+      return;
+    }
+
+    if (drag.kind === "move-plan") {
+      const wasMoved = drag.moved;
+      const currentPreview = planRectPreview;
+      setPlanRectPreview(null);
+      cancelInteraction();
+      if (!cancelled && wasMoved) {
+        const rawDx = ((event.clientX - drag.startX) / drag.rect.width) * viewport.width;
+        const rawDy = ((event.clientY - drag.startY) / drag.rect.height) * viewport.height;
+        const finalToRect: Rect = {
+          ...drag.initialPlanRect,
+          x: Math.round((drag.initialPlanRect.x + rawDx) * 10) / 10,
+          y: Math.round((drag.initialPlanRect.y + rawDy) * 10) / 10,
+        };
+        updatePlanRect(currentPreview ?? finalToRect, {
+          baseDoc: drag.baseDoc,
+          fromRect: drag.initialPlanRect,
+        });
+      }
+      return;
+    }
+
+    if (drag.kind === "resize-plan") {
+      const wasMoved = drag.moved;
+      const currentPreview = planRectPreview;
+      setPlanRectPreview(null);
+      cancelInteraction();
+      if (!cancelled && wasMoved) {
+        const rawDx = ((event.clientX - drag.startX) / drag.rect.width) * viewport.width;
+        const rawDy = ((event.clientY - drag.startY) / drag.rect.height) * viewport.height;
+        const finalToRect = computePlanResizeRect(drag.initialPlanRect, drag.handle, rawDx, rawDy);
+        updatePlanRect(currentPreview ?? finalToRect, {
+          baseDoc: drag.baseDoc,
+          fromRect: drag.initialPlanRect,
+        });
       }
       return;
     }
@@ -1715,7 +1950,13 @@ export function PlanCanvas({
   /* ── Render ──────────────────────────────────────────────────────────── */
 
   const selectionSet = React.useMemo(() => new Set(selection), [selection]);
-  const cursor = tool === "pan" ? "grab" : tool === "place" ? "crosshair" : "default";
+  const cursor = calibrating
+    ? "crosshair"
+    : tool === "pan"
+      ? "grab"
+      : tool === "place"
+        ? "crosshair"
+        : "default";
 
   const showEmptyHint =
     doc.fixtures.length === 0 && !backgroundUrl && marqueeBox === null;
@@ -1803,15 +2044,18 @@ export function PlanCanvas({
           }
         }}
       >
-        <defs>
-          {crop && (
-            <clipPath id="drawing-crop-clip">
-              <rect x={crop.x} y={crop.y} width={crop.width} height={crop.height} />
-            </clipPath>
-          )}
-        </defs>
+        {/* Workspace outside the A3 sheet — visually distinct from the paper. */}
+        <rect
+          data-testid="drawing-canvas-outside"
+          x={viewport.x}
+          y={viewport.y}
+          width={viewport.width}
+          height={viewport.height}
+          fill="#E9ECF1"
+          pointerEvents="none"
+        />
 
-        {/* Permanent clean white drawing workspace background */}
+        {/* Fixed A3 sheet (white paper). Dimensions never change with zoom. */}
         <rect
           data-testid="drawing-canvas-white-backing"
           x={0}
@@ -1820,38 +2064,319 @@ export function PlanCanvas({
           height={contentSize.height}
           fill="#FFFFFF"
         />
-
-        {/* Imported drawing (session-only bytes). */}
-        {backgroundUrl && (
-          <image
-            href={backgroundUrl}
-            x={0}
-            y={0}
-            width={contentSize.width}
-            height={contentSize.height}
-            opacity={backgroundOpacity / 100}
-            preserveAspectRatio="none"
-            pointerEvents="none"
-            style={{
-              filter: getDrawingPreviewFilter({
-                isBw: drawingDisplayMode === "bw",
-                grayscaleIntensity,
-              }),
-            }}
-            clipPath={crop ? "url(#drawing-crop-clip)" : undefined}
-          />
-        )}
         <rect
-          x={crop ? crop.x : 0}
-          y={crop ? crop.y : 0}
-          width={crop ? crop.width : contentSize.width}
-          height={crop ? crop.height : contentSize.height}
+          data-testid="a3-sheet-border"
+          x={0.5}
+          y={0.5}
+          width={Math.max(contentSize.width - 1, 1)}
+          height={Math.max(contentSize.height - 1, 1)}
           fill="none"
-          stroke="#D0D5DD"
+          stroke="#94A3B8"
           strokeWidth={1}
-          strokeDasharray="6 5"
           pointerEvents="none"
         />
+        <text
+          data-testid="a3-sheet-label"
+          x={contentSize.width / 2}
+          y={contentSize.height + 26}
+          textAnchor="middle"
+          className="fill-slate-500 text-[10px] font-medium"
+          pointerEvents="none"
+        >
+          {`A3 · ${sheetOrientation === "portrait" ? "297 × 420" : "420 × 297"} mm`}
+        </text>
+
+        {/* Page Title & Divider line across A3 sheet matching PDF/PPTX layout */}
+        <g data-testid="a3-page-header" pointerEvents="none">
+          <text
+            data-testid="a3-page-title"
+            x={60}
+            y={64}
+            fill="#111827"
+            fontSize={14}
+            fontWeight="bold"
+            letterSpacing={0.5}
+          >
+            {`LIGHTING LAYOUT PLAN – ${(floorName || "FLOOR PLAN").trim().toUpperCase()}`}
+          </text>
+          <line
+            x1={60}
+            y1={80}
+            x2={contentSize.width - 60}
+            y2={80}
+            stroke="#E5E7EB"
+            strokeWidth={1.5}
+          />
+        </g>
+
+        {/* Reserved FIXTURE LEGEND area on A3 sheet */}
+        {(() => {
+          const legend = a3LegendRect(sheetOrientation);
+          const legendModels: { model: string; color: string }[] = [];
+          const seen = new Set<string>();
+          for (const f of doc.fixtures) {
+            const m = f.model || "Unknown Fixture";
+            if (!seen.has(m)) {
+              seen.add(m);
+              legendModels.push({ model: m, color: f.color });
+            }
+          }
+          return (
+            <g data-testid="reserved-fixture-legend" pointerEvents="none">
+              <rect
+                data-testid="legend-background"
+                x={legend.x}
+                y={legend.y}
+                width={legend.width}
+                height={legend.height}
+                fill="#FFFFFF"
+                stroke="#E5E7EB"
+                strokeWidth={1.5}
+                rx={4}
+              />
+              <text
+                data-testid="legend-header-title"
+                x={legend.x + 16}
+                y={legend.y + 26}
+                fill="#D97706"
+                fontSize={12}
+                fontWeight="bold"
+                letterSpacing={0.8}
+              >
+                FIXTURE LEGEND
+              </text>
+              {legendModels.length === 0 ? (
+                <text
+                  x={legend.x + 16}
+                  y={legend.y + 60}
+                  fill="#9CA3AF"
+                  fontSize={11}
+                  fontStyle="italic"
+                >
+                  No fixtures placed yet
+                </text>
+              ) : (
+                legendModels.slice(0, 24).map((item, idx) => {
+                  const itemY = legend.y + 44 + idx * 28;
+                  return (
+                    <g key={item.model + idx} data-testid={`legend-item-${idx}`}>
+                      <rect
+                        x={legend.x + 16}
+                        y={itemY}
+                        width={36}
+                        height={16}
+                        fill={item.color}
+                        fillOpacity={0.25}
+                        rx={2}
+                      />
+                      <circle
+                        cx={legend.x + 16 + 18}
+                        cy={itemY + 8}
+                        r={5}
+                        fill={item.color}
+                      />
+                      <text
+                        x={legend.x + 60}
+                        y={itemY + 12}
+                        fill="#374151"
+                        fontSize={11}
+                        fontWeight="500"
+                      >
+                        {item.model.length > 18 ? item.model.slice(0, 17) + "…" : item.model}
+                      </text>
+                    </g>
+                  );
+                })
+              )}
+            </g>
+          );
+        })()}
+
+        {/* Imported drawing placed inside the A3 sheet drawing area. */}
+        {backgroundUrl && activePlanRect && (
+          <svg
+            data-testid="drawing-plan-image-svg"
+            x={activePlanRect.x}
+            y={activePlanRect.y}
+            width={activePlanRect.width}
+            height={activePlanRect.height}
+            viewBox={
+              crop && crop.width > 0 && crop.height > 0
+                ? `${crop.x} ${crop.y} ${crop.width} ${crop.height}`
+                : `0 0 ${backgroundMeta?.width ?? activePlanRect.width} ${backgroundMeta?.height ?? activePlanRect.height}`
+            }
+            preserveAspectRatio="none"
+            overflow="hidden"
+            pointerEvents="none"
+          >
+            <image
+              href={backgroundUrl}
+              x={0}
+              y={0}
+              width={backgroundMeta?.width ?? activePlanRect.width}
+              height={backgroundMeta?.height ?? activePlanRect.height}
+              opacity={backgroundOpacity / 100}
+              preserveAspectRatio="none"
+              style={{
+                filter: getDrawingPreviewFilter({
+                  isBw: drawingDisplayMode === "bw",
+                  grayscaleIntensity,
+                }),
+              }}
+            />
+          </svg>
+        )}
+        {activePlanRect && (
+          <rect
+            data-plan-body="true"
+            data-testid="drawing-plan-frame"
+            x={activePlanRect.x}
+            y={activePlanRect.y}
+            width={activePlanRect.width}
+            height={activePlanRect.height}
+            fill="transparent"
+            stroke={planSelected && !planLocked ? "#3B82F6" : "#D0D5DD"}
+            strokeWidth={planSelected && !planLocked ? 2 : 1}
+            strokeDasharray={planSelected && !planLocked ? undefined : "6 5"}
+            style={{
+              cursor: planLocked
+                ? "default"
+                : tool === "select"
+                  ? (planSelected ? "move" : "pointer")
+                  : "default",
+              pointerEvents: tool === "select" && !planLocked ? "all" : "none",
+            }}
+          />
+        )}
+
+        {/* Plan Locked Indicator Badge */}
+        {planLocked && activePlanRect && (
+          <g data-testid="plan-locked-indicator" pointerEvents="none">
+            <rect
+              x={activePlanRect.x + 8}
+              y={activePlanRect.y + 8}
+              width={88}
+              height={20}
+              rx={4}
+              fill="#1E293B"
+              fillOpacity={0.88}
+            />
+            <text
+              x={activePlanRect.x + 52}
+              y={activePlanRect.y + 22}
+              textAnchor="middle"
+              fill="#FFFFFF"
+              fontSize={10}
+              fontWeight="600"
+              fontFamily="sans-serif"
+            >
+              🔒 Plan Locked
+            </text>
+          </g>
+        )}
+
+        {/* Plan selection handles and dimensions when plan is selected in Select mode */}
+        {planSelected && activePlanRect && tool === "select" && !planLocked && (
+          <g data-testid="plan-selection-handles">
+            {/* Dimension readout tag */}
+            <g pointerEvents="none">
+              <rect
+                x={activePlanRect.x}
+                y={activePlanRect.y - 22}
+                width={96}
+                height={18}
+                rx={3}
+                fill="#1E293B"
+                fillOpacity={0.88}
+              />
+              <text
+                x={activePlanRect.x + 48}
+                y={activePlanRect.y - 9}
+                textAnchor="middle"
+                fill="#FFFFFF"
+                fontSize={10}
+                fontFamily="monospace"
+                fontWeight="bold"
+              >
+                {`${Math.round(activePlanRect.width)} × ${Math.round(activePlanRect.height)}`}
+              </text>
+            </g>
+
+            {/* 8 Plan resize handles (4 corners + 4 edge midpoints) */}
+            {([
+              { id: "nw", x: activePlanRect.x, y: activePlanRect.y, cursor: "nwse-resize" },
+              { id: "n", x: activePlanRect.x + activePlanRect.width / 2, y: activePlanRect.y, cursor: "ns-resize" },
+              { id: "ne", x: activePlanRect.x + activePlanRect.width, y: activePlanRect.y, cursor: "nesw-resize" },
+              { id: "e", x: activePlanRect.x + activePlanRect.width, y: activePlanRect.y + activePlanRect.height / 2, cursor: "ew-resize" },
+              { id: "se", x: activePlanRect.x + activePlanRect.width, y: activePlanRect.y + activePlanRect.height, cursor: "nwse-resize" },
+              { id: "s", x: activePlanRect.x + activePlanRect.width / 2, y: activePlanRect.y + activePlanRect.height, cursor: "ns-resize" },
+              { id: "sw", x: activePlanRect.x, y: activePlanRect.y + activePlanRect.height, cursor: "nesw-resize" },
+              { id: "w", x: activePlanRect.x, y: activePlanRect.y + activePlanRect.height / 2, cursor: "ew-resize" },
+            ] as const).map((h) => {
+              const zoomScale = viewport.width / Math.max(1, editor.containerSize.width || 1000);
+              const handleSize = Math.max(8, Math.min(22, 10 * zoomScale));
+              const half = handleSize / 2;
+              return (
+                <g
+                  key={h.id}
+                  data-plan-handle={h.id}
+                  data-testid={`plan-handle-${h.id}`}
+                  style={{ cursor: h.cursor }}
+                >
+                  <rect
+                    x={h.x - half * 1.5}
+                    y={h.y - half * 1.5}
+                    width={handleSize * 1.5}
+                    height={handleSize * 1.5}
+                    fill="transparent"
+                  />
+                  <rect
+                    x={h.x - half}
+                    y={h.y - half}
+                    width={handleSize}
+                    height={handleSize}
+                    fill="#FFFFFF"
+                    stroke="#2563EB"
+                    strokeWidth={2}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </g>
+              );
+            })}
+          </g>
+        )}
+
+        {/* Real-world calibration overlay: the two picked reference points. */}
+        {calibrating && (
+          <g data-testid="calibration-overlay" pointerEvents="none">
+            {calibrationPoints.length === 2 && (
+              <line
+                data-testid="calibration-line"
+                x1={calibrationPoints[0].x}
+                y1={calibrationPoints[0].y}
+                x2={calibrationPoints[1].x}
+                y2={calibrationPoints[1].y}
+                stroke="#F59E0B"
+                strokeWidth={Math.max(1, viewport.width / 800)}
+                strokeDasharray={`${Math.max(4, viewport.width / 150)} ${Math.max(3, viewport.width / 220)}`}
+              />
+            )}
+            {calibrationPoints.map((point, index) => (
+              <g key={index} data-testid={`calibration-point-${index}`}>
+                <circle
+                  cx={point.x}
+                  cy={point.y}
+                  r={Math.max(4, viewport.width / 140)}
+                  fill="#F59E0B"
+                  fillOpacity={0.25}
+                  stroke="#B45309"
+                  strokeWidth={Math.max(1, viewport.width / 900)}
+                />
+                <circle cx={point.x} cy={point.y} r={Math.max(1.5, viewport.width / 500)} fill="#B45309" />
+              </g>
+            ))}
+          </g>
+        )}
 
         {/* ── Area marking layer — above drawing, below fixtures ──────── */}
         <g data-testid="area-shapes-layer">
@@ -2271,13 +2796,13 @@ export function PlanCanvas({
         )}
 
         {/* Active crop overlay */}
-        {tool === "crop" && activeCrop && (
+        {tool === "crop" && !planLocked && activeCropDraft && (
           <g data-testid="active-crop-overlay" pointerEvents="none">
             <rect
-              x={activeCrop.x}
-              y={activeCrop.y}
-              width={activeCrop.width}
-              height={activeCrop.height}
+              x={activeCropDraft.x}
+              y={activeCropDraft.y}
+              width={activeCropDraft.width}
+              height={activeCropDraft.height}
               fill="rgba(245, 158, 11, 0.08)"
               stroke="#F59E0B"
               strokeWidth={2}
@@ -2285,8 +2810,8 @@ export function PlanCanvas({
               vectorEffect="non-scaling-stroke"
             />
             <rect
-              x={activeCrop.x - 4}
-              y={activeCrop.y - 4}
+              x={activeCropDraft.x - 4}
+              y={activeCropDraft.y - 4}
               width={8}
               height={8}
               fill="#FFFFFF"
@@ -2295,8 +2820,8 @@ export function PlanCanvas({
               vectorEffect="non-scaling-stroke"
             />
             <rect
-              x={activeCrop.x + activeCrop.width - 4}
-              y={activeCrop.y - 4}
+              x={activeCropDraft.x + activeCropDraft.width - 4}
+              y={activeCropDraft.y - 4}
               width={8}
               height={8}
               fill="#FFFFFF"
@@ -2305,8 +2830,8 @@ export function PlanCanvas({
               vectorEffect="non-scaling-stroke"
             />
             <rect
-              x={activeCrop.x + activeCrop.width - 4}
-              y={activeCrop.y + activeCrop.height - 4}
+              x={activeCropDraft.x + activeCropDraft.width - 4}
+              y={activeCropDraft.y + activeCropDraft.height - 4}
               width={8}
               height={8}
               fill="#FFFFFF"
@@ -2315,8 +2840,8 @@ export function PlanCanvas({
               vectorEffect="non-scaling-stroke"
             />
             <rect
-              x={activeCrop.x - 4}
-              y={activeCrop.y + activeCrop.height - 4}
+              x={activeCropDraft.x - 4}
+              y={activeCropDraft.y + activeCropDraft.height - 4}
               width={8}
               height={8}
               fill="#FFFFFF"
@@ -2359,18 +2884,18 @@ export function PlanCanvas({
       </svg>
 
       {/* Floating Crop Control Bar (top-center during crop mode) */}
-      {tool === "crop" && (
+      {tool === "crop" && !planLocked && (
         <div
           data-testid="crop-floating-bar"
           className="absolute top-14 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 rounded-xl border bg-card/95 px-3 py-1.5 shadow-lg backdrop-blur-md text-xs select-none"
         >
           <div className="flex items-center gap-1.5 font-mono text-[11px] text-foreground">
             <CropIcon className="size-3.5 text-amber-500" />
-            {activeCrop && activeCrop.width > 0 ? (
+            {activeCropDraft && activeCropDraft.width > 0 ? (
               <span>
-                {Math.round(activeCrop.width)} × {Math.round(activeCrop.height)} px
+                {Math.round(activeCropDraft.width)} × {Math.round(activeCropDraft.height)} px
                 <span className="ml-1 text-[10px] text-muted-foreground">
-                  ({(activeCrop.width / Math.max(1, activeCrop.height)).toFixed(2)}:1)
+                  ({(activeCropDraft.width / Math.max(1, activeCropDraft.height)).toFixed(2)}:1)
                 </span>
               </span>
             ) : (
@@ -2385,7 +2910,7 @@ export function PlanCanvas({
             size="xs"
             variant="default"
             onClick={handleApplyCrop}
-            disabled={!activeCrop || activeCrop.width < 10 || activeCrop.height < 10}
+            disabled={!activeCropDraft || activeCropDraft.width < 10 || activeCropDraft.height < 10}
             data-testid="apply-crop-btn"
             className="h-6 px-2 text-xs gap-1 bg-amber-600 hover:bg-amber-700 text-white"
           >

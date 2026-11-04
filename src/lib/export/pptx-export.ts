@@ -16,15 +16,54 @@ import {
 } from "@/lib/export/drawing-render";
 import { getRectangleRadii } from "@/lib/editor/corner-radius";
 import {
+  normalizeSheetOrientation,
+  resolveExportDrawing,
+} from "@/lib/editor/sheet";
+import {
   buildExportFilename,
   getProjectExportSettings,
   type ExportOptions,
   type ExportResult,
+  type Orientation,
 } from "@/lib/export/types";
 import {
   KRIPTON_LOGO_DATA_URL,
   KRIPTON_LOGO_ASPECT_RATIO,
 } from "./kripton-logo";
+
+/** A3 sheet size in inches (420 × 297 mm). */
+export const A3_INCHES = { width: 420 / 25.4, height: 297 / 25.4 };
+
+/** Legacy 16:9 design canvas that the established slide layouts were drawn on. */
+export const PPTX_DESIGN = { width: 13.333, height: 7.5 };
+
+export interface PptxLayout {
+  width: number;
+  height: number;
+  /** Scale that maps the legacy design canvas onto the A3 slide. */
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+/**
+ * A3 slide layout for the requested orientation.
+ *
+ * The established cover / drawing / schedule designs are preserved by scaling
+ * the legacy 16:9 design canvas uniformly onto the A3 slide and centring it.
+ */
+export function getPptxLayout(orientation: Orientation): PptxLayout {
+  const width = orientation === "portrait" ? A3_INCHES.height : A3_INCHES.width;
+  const height = orientation === "portrait" ? A3_INCHES.width : A3_INCHES.height;
+  const scale = Math.min(width / PPTX_DESIGN.width, height / PPTX_DESIGN.height);
+  return {
+    width,
+    height,
+    scale,
+    offsetX: (width - PPTX_DESIGN.width * scale) / 2,
+    offsetY: (height - PPTX_DESIGN.height * scale) / 2,
+  };
+}
 
 function cleanHex(color: string, fallback = "F59E0B"): string {
   if (!color) return fallback;
@@ -47,12 +86,20 @@ export async function exportToPowerPoint(
 
   const renderContext = createExportRenderContext();
 
+  const layout = getPptxLayout(options.orientation);
+  /** Legacy design canvas → A3 slide transforms. */
+  const tx = (v: number) => layout.offsetX + v * layout.scale;
+  const ty = (v: number) => layout.offsetY + v * layout.scale;
+  const tw = (v: number) => v * layout.scale;
+  const th = (v: number) => v * layout.scale;
+  const tf = (v: number) => v * layout.scale;
+
   try {
     onProgress?.("Initializing PowerPoint presentation...", 10);
 
     const pptx = new PptxGenJS();
-    pptx.defineLayout({ name: "WIDESCREEN_16_9", width: 13.333, height: 7.5 });
-    pptx.layout = "WIDESCREEN_16_9";
+    pptx.defineLayout({ name: "A3", width: layout.width, height: layout.height });
+    pptx.layout = "A3";
 
     const floorsToExport = (project.floors ?? []).filter((f) =>
       selectedFloorIds.includes(f.id),
@@ -68,55 +115,55 @@ export async function exportToPowerPoint(
       const coverSlide = pptx.addSlide();
       coverSlide.background = { color: "FFFFFF" };
 
-      const slideWidth = 13.333;
+      const designWidth = PPTX_DESIGN.width;
 
       // Centered KRIPTON logo in upper-middle area
       const logoWidth = 3.0;
       const logoHeight = logoWidth / KRIPTON_LOGO_ASPECT_RATIO;
-      const logoX = (slideWidth - logoWidth) / 2;
-      const logoY = 1.77;
+      const logoX = tx((designWidth - logoWidth) / 2);
+      const logoY = ty(1.77);
       coverSlide.addImage({
         data: KRIPTON_LOGO_DATA_URL,
         x: logoX,
         y: logoY,
-        w: logoWidth,
-        h: logoHeight,
+        w: tw(logoWidth),
+        h: th(logoHeight),
       });
 
       // Project Name automatically from current project saved data
       const displayProjectName = (project.name || "UNTITLED PROJECT").toUpperCase();
       coverSlide.addText(displayProjectName, {
-        x: 0,
-        y: 4.35,
-        w: slideWidth,
-        h: 0.5,
+        x: tx(0),
+        y: ty(4.35),
+        w: tw(designWidth),
+        h: th(0.5),
         align: "center",
         margin: 0,
-        fontSize: 18,
+        fontSize: tf(18),
         color: "000000",
         charSpacing: 4,
       });
 
       // Thin horizontal divider line
       const lineWidth = 6.666;
-      const lineX = (slideWidth - lineWidth) / 2;
+      const lineX = tx((designWidth - lineWidth) / 2);
       coverSlide.addShape(pptx.ShapeType.line, {
         x: lineX,
-        y: 4.9,
-        w: lineWidth,
+        y: ty(4.9),
+        w: tw(lineWidth),
         h: 0,
         line: { color: "A5A5A5", width: 1 },
       });
 
       // LIGHTING DETAIL subtitle
       coverSlide.addText("LIGHTING DETAIL", {
-        x: 0,
-        y: 5.12,
-        w: slideWidth,
-        h: 0.35,
+        x: tx(0),
+        y: ty(5.12),
+        w: tw(designWidth),
+        h: th(0.35),
         align: "center",
         margin: 0,
-        fontSize: 11,
+        fontSize: tf(11),
         color: "A6A6A6",
         charSpacing: 6,
       });
@@ -136,45 +183,51 @@ export async function exportToPowerPoint(
         const drawingTitle = `LIGHTING LAYOUT PLAN – ${planName}`;
 
         drawingSlide.addText(drawingTitle, {
-          x: 0.5,
-          y: 0.35,
-          w: 12.333,
-          h: 0.4,
+          x: tx(0.5),
+          y: ty(0.35),
+          w: tw(12.333),
+          h: th(0.4),
           align: "left",
-          fontSize: 13,
+          fontSize: tf(13),
           bold: true,
           color: "111827",
         });
 
         // Thin horizontal divider line directly below the title extending across available content width
         drawingSlide.addShape(pptx.ShapeType.line, {
-          x: 0.5,
-          y: 0.85,
-          w: 12.333,
+          x: tx(0.5),
+          y: ty(0.85),
+          w: tw(12.333),
           h: 0,
           line: { color: "E5E7EB", width: 1 },
         });
 
         // Drawing Bounding Box (Left side of slide, w = 9.8 inches, h = 5.8 inches)
-        const drawBox = { x: 0.5, y: 1.2, width: 9.8, height: 5.8 };
+        const drawBox = { x: tx(0.5), y: ty(1.2), width: tw(9.8), height: th(5.8) };
 
         // Load architectural floor plan raster from IndexedDB
         const raster = await loadFloorDrawingRaster(floor, renderContext);
 
-        const contentSize = raster
-          ? { width: raster.width, height: raster.height }
-          : { width: 1200, height: 800 };
-
+        // Map either the fixed A3 sheet (new floors) or the legacy raster space
+        // (old floors) uniformly into the drawing box so the plan position and
+        // scale on the sheet survive the export unchanged.
+        const geometry = resolveExportDrawing(
+          raster ? { width: raster.width, height: raster.height } : null,
+          floor.background?.plan,
+          normalizeSheetOrientation(floor.sheetOrientation),
+        );
+        const contentSize = geometry.worldSize;
         const fit = aspectFit(contentSize, drawBox);
+        const planRect = geometry.imageRect;
 
         // Render architectural underlay image
-        if (raster) {
+        if (raster && planRect) {
           drawingSlide.addImage({
             data: raster.dataUrl,
-            x: fit.x,
-            y: fit.y,
-            w: fit.width,
-            h: fit.height,
+            x: fit.x + planRect.x * fit.scale,
+            y: fit.y + planRect.y * fit.scale,
+            w: planRect.width * fit.scale,
+            h: planRect.height * fit.scale,
           });
         } else {
           // Plain grid rectangle if no drawing imported
@@ -190,8 +243,8 @@ export async function exportToPowerPoint(
 
         // ── OVERLAY AREA MARKINGS (Under fixtures, above underlay) ────────
         const crop = floor.background?.crop;
-        const cropX = crop ? crop.x : 0;
-        const cropY = crop ? crop.y : 0;
+        const cropX = geometry.usesSheet || !crop ? 0 : crop.x;
+        const cropY = geometry.usesSheet || !crop ? 0 : crop.y;
 
         const areas = floor.areas ?? [];
         areas.forEach((area) => {
@@ -204,7 +257,7 @@ export async function exportToPowerPoint(
           const transparency = Math.round((1 - fillOpacity) * 100);
 
           if (area.type === "rectangle") {
-            if (crop) {
+            if (crop && !geometry.usesSheet) {
               if (
                 area.x + area.width < crop.x ||
                 area.x > crop.x + crop.width ||
@@ -288,11 +341,11 @@ export async function exportToPowerPoint(
 
         // OVERLAY EDITABLE VECTOR FIXTURE SHAPES (Circles only — no internal graphics or text beside circles)
         const fixtures = floor.fixtures ?? [];
-        const symbolSize = 0.22; // inches in PowerPoint
+        const symbolSize = tw(0.22); // inches in PowerPoint
 
         fixtures.forEach((f) => {
           // If crop is present, filter fixtures outside cropped region
-          if (crop) {
+          if (crop && !geometry.usesSheet) {
             if (
               f.x < crop.x ||
               f.x > crop.x + crop.width ||
@@ -320,20 +373,20 @@ export async function exportToPowerPoint(
 
         // Side Fixture Legend Card on Drawing Slide (Model Name Only — no wattage, finish or qty)
         drawingSlide.addShape(pptx.ShapeType.rect, {
-          x: 10.5,
-          y: 1.2,
-          w: 2.33,
-          h: 5.8,
+          x: tx(10.5),
+          y: ty(1.2),
+          w: tw(2.33),
+          h: th(5.8),
           fill: { color: "FFFFFF" },
           line: { color: "E5E7EB", width: 1 },
         });
 
         drawingSlide.addText("FIXTURE LEGEND", {
-          x: 10.6,
-          y: 1.35,
-          w: 2.1,
-          h: 0.3,
-          fontSize: 10,
+          x: tx(10.6),
+          y: ty(1.35),
+          w: tw(2.1),
+          h: th(0.3),
+          fontSize: tf(10),
           bold: true,
           color: "D97706",
         });
@@ -349,17 +402,17 @@ export async function exportToPowerPoint(
           }
         }
 
-        const rectW = 0.40; // inches (~29px, increased from 0.36 to approx 28–30px)
-        const rectH = 0.20; // inches
-        const circleD = 0.11; // inches: centered solid circle
-        const rectX = 10.65;
+        const rectW = tw(0.40); // inches (~29px, increased from 0.36 to approx 28–30px)
+        const rectH = th(0.20); // inches
+        const circleD = tw(0.11); // inches: centered solid circle
+        const rectX = tx(10.65);
 
         legendModels.slice(0, 12).forEach((item, idx) => {
-          const itemY = 1.75 + idx * 0.36;
+          const itemY = ty(1.75 + idx * 0.36);
           const hex = cleanHex(item.color, "F59E0B");
           const rectOpacity = getLegendRectOpacity(floor, item.color, item.model);
           const rectTransparency = Math.round((1 - rectOpacity) * 100);
-          const rectY = itemY + 0.03;
+          const rectY = itemY + th(0.03);
           const centerX = rectX + rectW / 2;
           const centerY = rectY + rectH / 2;
           const circleX = centerX - circleD / 2;
@@ -386,11 +439,11 @@ export async function exportToPowerPoint(
 
           // 3. Fixture model name immediately to the right of its rectangle
           drawingSlide.addText(item.model, {
-            x: rectX + rectW + 0.10,
+            x: rectX + rectW + tw(0.10),
             y: itemY,
-            w: 1.65,
-            h: 0.26,
-            fontSize: 9,
+            w: tw(1.65),
+            h: th(0.26),
+            fontSize: tf(9),
             bold: true,
             color: "111827",
             valign: "middle",
@@ -441,14 +494,16 @@ export async function exportToPowerPoint(
       };
       const totalBaseW = headers.reduce((acc, h) => acc + (baseColWidths[h] || 1.0), 0);
       const scaleFactor = 12.333 / totalBaseW;
-      const colW = headers.map((h) => Math.round((baseColWidths[h] || 1.0) * scaleFactor * 100) / 100);
+      const colW = headers.map(
+        (h) => Math.round((baseColWidths[h] || 1.0) * scaleFactor * layout.scale * 100) / 100,
+      );
 
       type PptTableCell = PptxGenJS.TableCell;
       const headerRow: PptTableCell[] = headers.map((h) => ({
         text: h,
         options: {
           bold: true,
-          fontSize: 12.5,
+          fontSize: tf(12.5),
           color: "FFFFFF",
           fill: { color: "D97706" },
           align: h === "Model" ? ("left" as const) : ("center" as const),
@@ -470,21 +525,21 @@ export async function exportToPowerPoint(
         // Page Heading (White background, left-aligned title, thin divider line across content width)
         const scheduleTitle = "LIGHTING FIXTURE DETAIL";
         scheduleSlide.addText(scheduleTitle, {
-          x: 0.5,
-          y: 0.35,
-          w: 12.333,
-          h: 0.4,
+          x: tx(0.5),
+          y: ty(0.35),
+          w: tw(12.333),
+          h: th(0.4),
           align: "left",
-          fontSize: 13,
+          fontSize: tf(13),
           bold: true,
           color: "111827",
         });
 
         // Thin horizontal divider line directly below the title extending across available content width
         scheduleSlide.addShape(pptx.ShapeType.line, {
-          x: 0.5,
-          y: 0.85,
-          w: 12.333,
+          x: tx(0.5),
+          y: ty(0.85),
+          w: tw(12.333),
           h: 0,
           line: { color: "E5E7EB", width: 1 },
         });
@@ -494,8 +549,8 @@ export async function exportToPowerPoint(
         const chunkVariants = projectMetrics.combinedByVariant.slice(startIdx, endIdx);
 
         const tableRows: PptTableCell[][] = [headerRow];
-        const headerRowH = 0.42;
-        const rowHeight = 0.58;
+        const headerRowH = th(0.42);
+        const rowHeight = th(0.58);
         const rowHeights: number[] = [headerRowH];
 
         chunkVariants.forEach((v, localIdx) => {
@@ -505,21 +560,21 @@ export async function exportToPowerPoint(
           const rowBg = localIdx % 2 === 1 ? "F9FAFB" : "FFFFFF";
 
           tableRows.push([
-            { text: String(globalIdx + 1), options: { align: "center" as const, fontSize: 12, color: "6B7280", valign: "middle" as const, fill: { color: rowBg } } },
+            { text: String(globalIdx + 1), options: { align: "center" as const, fontSize: tf(12), color: "6B7280", valign: "middle" as const, fill: { color: rowBg } } },
             { text: "", options: { align: "center" as const, valign: "middle" as const, fill: { color: rowBg } } },
-            { text: hasImg ? "" : "—", options: { align: "center" as const, fontSize: 12, color: "9CA3AF", valign: "middle" as const, fill: { color: rowBg } } },
-            { text: v.model, options: { align: "left" as const, bold: true, fontSize: 12, color: "111827", valign: "middle" as const, fill: { color: rowBg }, margin: [0.04, 0.08, 0.04, 0.18] } },
-            { text: `${v.wattage} W`, options: { align: "center" as const, fontSize: 12, valign: "middle" as const, fill: { color: rowBg } } },
-            ...(includeFinish ? [{ text: v.finish, options: { align: "center" as const, fontSize: 12, valign: "middle" as const, fill: { color: rowBg } } }] : []),
-            ...(includeCct ? [{ text: v.cct, options: { align: "center" as const, fontSize: 12, valign: "middle" as const, fill: { color: rowBg } } }] : []),
-            { text: String(v.quantity), options: { align: "center" as const, bold: true, fontSize: 12.5, valign: "middle" as const, fill: { color: rowBg } } },
+            { text: hasImg ? "" : "—", options: { align: "center" as const, fontSize: tf(12), color: "9CA3AF", valign: "middle" as const, fill: { color: rowBg } } },
+            { text: v.model, options: { align: "left" as const, bold: true, fontSize: tf(12), color: "111827", valign: "middle" as const, fill: { color: rowBg }, margin: [0.04, 0.08, 0.04, 0.18] } },
+            { text: `${v.wattage} W`, options: { align: "center" as const, fontSize: tf(12), valign: "middle" as const, fill: { color: rowBg } } },
+            ...(includeFinish ? [{ text: v.finish, options: { align: "center" as const, fontSize: tf(12), valign: "middle" as const, fill: { color: rowBg } } }] : []),
+            ...(includeCct ? [{ text: v.cct, options: { align: "center" as const, fontSize: tf(12), valign: "middle" as const, fill: { color: rowBg } } }] : []),
+            { text: String(v.quantity), options: { align: "center" as const, bold: true, fontSize: tf(12.5), valign: "middle" as const, fill: { color: rowBg } } },
           ]);
         });
 
         scheduleSlide.addTable(tableRows, {
-          x: 0.5,
-          y: 1.25,
-          w: 12.333,
+          x: tx(0.5),
+          y: ty(1.25),
+          w: tw(12.333),
           colW,
           rowH: rowHeights,
           border: { pt: 0.5, color: "E5E7EB" },
@@ -528,17 +583,17 @@ export async function exportToPowerPoint(
         // Overlay Fixture Legend swatch in Col index 1: light-tinted rectangle with one solid colored circle centered inside
         chunkVariants.forEach((v, localIdx) => {
           const hex = cleanHex(v.color);
-          const swatchW = 0.40; // inches (~28-30px)
-          const swatchH = 0.20; // inches
-          const cellX = 0.5 + colW[0];
-          const cellY = 1.25 + headerRowH + localIdx * rowHeight;
+          const swatchW = tw(0.40); // inches (~28-30px)
+          const swatchH = th(0.20); // inches
+          const cellX = tx(0.5) + colW[0];
+          const cellY = ty(1.25) + headerRowH + localIdx * rowHeight;
           const cellW = colW[1];
           const cellH = rowHeight;
           const swatchX = cellX + (cellW - swatchW) / 2;
           const swatchY = cellY + (cellH - swatchH) / 2;
           const centerX = swatchX + swatchW / 2;
           const centerY = swatchY + swatchH / 2;
-          const circleD = 0.11; // inches
+          const circleD = tw(0.11); // inches
 
           // 1. Light-tinted rectangle with sharp 90-degree corners (0px radius)
           scheduleSlide.addShape(pptx.ShapeType.rect, {
@@ -566,12 +621,12 @@ export async function exportToPowerPoint(
           const globalIdx = startIdx + localIdx;
           const thumb = resolvedThumbnails[globalIdx];
           if (thumb) {
-            const cellX = 0.5 + colW[0] + colW[1];
-            const cellY = 1.25 + headerRowH + localIdx * rowHeight;
+            const cellX = tx(0.5) + colW[0] + colW[1];
+            const cellY = ty(1.25) + headerRowH + localIdx * rowHeight;
             const cellW = colW[2];
             const cellH = rowHeight;
-            const maxW = Math.max(0.1, cellW - 0.10);
-            const maxH = Math.max(0.1, cellH - 0.14);
+            const maxW = Math.max(0.1, cellW - tw(0.10));
+            const maxH = Math.max(0.1, cellH - th(0.14));
             let imgW = maxW;
             let imgH = maxH;
             if (thumb.width > 0 && thumb.height > 0) {
