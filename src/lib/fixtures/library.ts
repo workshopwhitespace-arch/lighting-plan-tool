@@ -24,30 +24,36 @@ export const DEFAULT_FIXTURE_SERIES: FixtureSeries = "01 THEO SERIES";
 export const FIXTURE_SYMBOLS = [
   "trimless",
   "cob",
+  "square_cob",
+  "rectangle_cob",
   "downlight",
   "surface",
   "magnetic_track",
   "wall_washer",
   "laser_blade",
+  "belt_light",
 ] as const;
 
 export const SYMBOL_OPTIONS: readonly { value: SymbolType; label: string }[] = [
-  { value: "trimless", label: "Trimless" },
+  { value: "trimless", label: "TRIMLESS" },
   { value: "cob", label: "COB" },
-  { value: "downlight", label: "Down Light" },
-  { value: "surface", label: "Surface" },
-  { value: "magnetic_track", label: "Magnetic Track Light" },
-  { value: "wall_washer", label: "Wall Washer" },
-  { value: "laser_blade", label: "Laser Blade (Linear Light)" },
+  { value: "square_cob", label: "SQUARE COB" },
+  { value: "rectangle_cob", label: "RECTENGLE COB" },
+  { value: "downlight", label: "DOWN LIGHT" },
+  { value: "surface", label: "SURFACE LIGHT" },
+  { value: "magnetic_track", label: "MAGNETIC TRACK LIGHT" },
+  { value: "wall_washer", label: "WALL WASHER" },
+  { value: "laser_blade", label: "LASER BLADE (LINEAR LIGHT)" },
+  { value: "belt_light", label: "BELT SERIES LIGHT" },
 ] as const;
 
 export function formatSymbolLabel(symbol?: SymbolType | string): string {
-  if (!symbol) return "Down Light";
+  if (!symbol) return "DOWN LIGHT";
   const found = SYMBOL_OPTIONS.find((opt) => opt.value === symbol);
   if (found) return found.label;
   const normalized = normalizeSymbolType(symbol);
   const match = SYMBOL_OPTIONS.find((opt) => opt.value === normalized);
-  return match ? match.label : symbol;
+  return match ? match.label : String(symbol).toUpperCase();
 }
 
 export interface FixtureLibraryEntry {
@@ -64,6 +70,8 @@ export interface FixtureLibraryEntry {
   description: string;
   /** All wattage variants offered by this model, ascending and unique. */
   wattages: number[];
+  /** Optional formatted display labels for multiplier variants (e.g. { 14: "7 × 2W" }). */
+  wattageLabels?: Record<number, string>;
   symbol: SymbolType;
   /**
    * Optional remote/legacy product image URL. Locally uploaded images are
@@ -82,6 +90,7 @@ export interface FixtureLibraryInput {
   model: string;
   description?: string;
   wattages: number[];
+  wattageLabels?: Record<number, string>;
   symbol: SymbolType;
   imageUrl?: string;
   isArchived?: boolean;
@@ -179,11 +188,14 @@ export const FIXTURE_STORAGE_KEY = "lumen.plan.fixtures.v1";
 export const VALID_SYMBOLS = new Set<SymbolType>([
   "trimless",
   "cob",
+  "square_cob",
+  "rectangle_cob",
   "downlight",
   "surface",
   "magnetic_track",
   "wall_washer",
   "laser_blade",
+  "belt_light",
   "spot",
   "batten",
   "emergency",
@@ -196,10 +208,21 @@ const LEGACY_SYMBOL_MAP: Record<string, SymbolType> = {
   spot: "cob",
   spotlight: "cob",
   spotlights: "cob",
+  square_cob: "square_cob",
+  "square cob": "square_cob",
+  square: "square_cob",
+  rectangle_cob: "rectangle_cob",
+  rectengle_cob: "rectangle_cob",
+  "rectangle cob": "rectangle_cob",
+  "rectengle cob": "rectangle_cob",
+  rectangle: "rectangle_cob",
+  rectengle: "rectangle_cob",
   downlight: "downlight",
   "down light": "downlight",
   down_light: "downlight",
   surface: "surface",
+  "surface light": "surface",
+  surface_light: "surface",
   emergency: "surface",
   "magnetic track light": "magnetic_track",
   magnetic_track: "magnetic_track",
@@ -213,7 +236,22 @@ const LEGACY_SYMBOL_MAP: Record<string, SymbolType> = {
   laser_blade: "laser_blade",
   batten: "laser_blade",
   linear: "laser_blade",
+  "belt series light": "belt_light",
+  "belt light": "belt_light",
+  belt_light: "belt_light",
+  belt: "belt_light",
 };
+
+export function inferModelSymbol(model: string, existingSymbol: SymbolType): SymbolType {
+  const m = model.trim().toUpperCase();
+  if (m === "TITAN SQUARE" || m === "SORA SQUARE") {
+    return "square_cob";
+  }
+  if (m === "SORA LINER" || m === "SORA LINEAR") {
+    return "rectangle_cob";
+  }
+  return existingSymbol;
+}
 
 export function normalizeSymbolType(raw: unknown): SymbolType {
   const str = typeof raw === "string" ? raw.trim().toLowerCase() : "";
@@ -233,7 +271,10 @@ export const CANONICAL_TO_LEGACY_SYMBOL_MAP: Record<
 > = {
   downlight: "downlight",
   cob: "spot",
+  square_cob: "spot",
+  rectangle_cob: "spot",
   laser_blade: "batten",
+  belt_light: "batten",
   surface: "emergency",
   wall_washer: "flood",
   magnetic_track: "spot",
@@ -359,9 +400,13 @@ export function normalizeWattages(value: unknown): number[] {
   return Array.from(seen).sort((a, b) => a - b);
 }
 
-/** Formats all wattage variants for display, e.g. "5 W, 7 W, 9 W". */
-export function formatWattages(wattages: readonly number[]): string {
-  return wattages.map((value) => `${value} W`).join(", ");
+/** Formats all wattage variants for display, e.g. "5 W, 7 W, 9 W" or "7 × 2W". */
+export function formatWattages(
+  wattages: readonly number[],
+  labels?: Record<number, string>,
+): string {
+  if (!wattages || wattages.length === 0) return "";
+  return wattages.map((value) => labels?.[value] ?? `${value} W`).join(", ");
 }
 
 /** Extracts positive wattage numbers from text patterns like "7 W, 12 W, 18 W". */
@@ -383,13 +428,25 @@ export function parseFixtureLibraryEntry(raw: unknown): FixtureLibraryEntry | nu
     return null;
   }
   const symbolRaw = asTrimmedString(raw.symbol);
-  const symbol: SymbolType = normalizeSymbolType(symbolRaw);
+  const symbol: SymbolType = inferModelSymbol(model, normalizeSymbolType(symbolRaw));
 
   const series = normalizeSeries(raw.series ?? raw.family);
   const family = asTrimmedString(raw.family, series);
 
   // Extract wattages with full fidelity across array, JSON cct payload, description, and scalar
   let wattages: number[] = [];
+  let wattageLabels: Record<number, string> | undefined = undefined;
+
+  if (isRecord(raw.wattageLabels)) {
+    wattageLabels = {};
+    for (const [k, v] of Object.entries(raw.wattageLabels)) {
+      const num = Number(k);
+      if (Number.isFinite(num) && typeof v === "string") {
+        wattageLabels[num] = v;
+      }
+    }
+  }
+
   if (raw.wattages !== undefined && raw.wattages !== null) {
     wattages = normalizeWattages(raw.wattages);
   }
@@ -398,6 +455,9 @@ export function parseFixtureLibraryEntry(raw: unknown): FixtureLibraryEntry | nu
       const parsedCct = JSON.parse(raw.cct);
       if (Array.isArray(parsedCct.wattages)) {
         wattages = normalizeWattages(parsedCct.wattages);
+      }
+      if (isRecord(parsedCct.wattageLabels)) {
+        wattageLabels = { ...(wattageLabels ?? {}), ...parsedCct.wattageLabels };
       }
     } catch {
       // Ignore JSON parse error
@@ -415,7 +475,7 @@ export function parseFixtureLibraryEntry(raw: unknown): FixtureLibraryEntry | nu
 
   const description = asTrimmedString(
     raw.description,
-    `${model} · ${formatWattages(wattages)}`,
+    `${model} · ${formatWattages(wattages, wattageLabels)}`,
   );
 
   const isArchived = Boolean(raw.isArchived);
@@ -430,15 +490,12 @@ export function parseFixtureLibraryEntry(raw: unknown): FixtureLibraryEntry | nu
     model,
     description,
     wattages,
+    wattageLabels,
     symbol,
     imageUrl: imageUrl || undefined,
     isArchived,
     createdAt,
     updatedAt,
-    // `finish`, `cct`, `color` and `automationEligible` are intentionally not
-    // carried forward. Finish/CCT are editor-level choices per placed
-    // instance, drawing colour is assigned sequentially by the editor, and
-    // automation is an instance-level toggle.
   };
 }
 
@@ -532,6 +589,7 @@ export function createFixtureVariant(input: FixtureLibraryInput): FixtureLibrary
   const series = normalizeSeries(input.series);
   const family = (input.family ?? "").trim() || series;
   const imageUrl = (input.imageUrl ?? "").trim();
+  const symbol = inferModelSymbol(input.model, input.symbol);
   return {
     id,
     series,
@@ -539,9 +597,10 @@ export function createFixtureVariant(input: FixtureLibraryInput): FixtureLibrary
     model: input.model.trim(),
     description:
       (input.description ?? "").trim() ||
-      `${input.model.trim()} · ${wattages.length > 0 ? formatWattages(wattages) : series}`,
+      `${input.model.trim()} · ${wattages.length > 0 ? formatWattages(wattages, input.wattageLabels) : series}`,
     wattages: wattages.length > 0 ? wattages : [10],
-    symbol: input.symbol,
+    wattageLabels: input.wattageLabels,
+    symbol,
     ...(imageUrl ? { imageUrl } : {}),
     isArchived: input.isArchived ?? false,
     createdAt: now,
@@ -560,6 +619,8 @@ export function duplicateFixtureVariant(
     id,
     model: newName ?? `${original.model} (Copy)`,
     wattages: [...original.wattages],
+    wattageLabels: original.wattageLabels ? { ...original.wattageLabels } : undefined,
+    symbol: inferModelSymbol(newName ?? original.model, original.symbol),
     createdAt: now,
     updatedAt: now,
   };

@@ -2,6 +2,7 @@ import {
   CLEANUP_DELETED_MODELS,
   extractWattagesFromText,
   formatWattages,
+  inferModelSymbol,
   loadFixtureLibrary as loadLocalLibrary,
   normalizeSeries,
   normalizeSymbolType,
@@ -36,6 +37,91 @@ export interface FixtureImageAuditReport {
   missingImages: number;
   repairedStoragePaths: number;
   errors: Array<{ id: string; model: string; error: string }>;
+}
+
+export function convertCloudFixtureRow(
+  rawItem: unknown,
+): FixtureLibraryEntry | null {
+  if (!rawItem || typeof rawItem !== "object") return null;
+  const item = rawItem as Record<string, unknown>;
+  const id = typeof item.id === "string" ? item.id.trim() : "";
+  const model =
+    typeof item.model === "string"
+      ? item.model.trim()
+      : typeof item.name === "string"
+        ? item.name.trim()
+        : "";
+  if (!id || !model) return null;
+
+  const extended = item as Record<string, unknown> & {
+    series?: string | null;
+    wattages?: unknown;
+    cct?: string | null;
+  };
+
+  let wattages: number[] = [];
+  if (extended.wattages) {
+    wattages = normalizeWattages(extended.wattages);
+  } else if (typeof extended.cct === "string" && extended.cct.startsWith("{")) {
+    try {
+      const parsedCct = JSON.parse(extended.cct);
+      if (Array.isArray(parsedCct.wattages)) {
+        wattages = normalizeWattages(parsedCct.wattages);
+      }
+    } catch {
+      // Ignore JSON parse error
+    }
+  }
+  if (wattages.length === 0 && typeof item.description === "string") {
+    wattages = extractWattagesFromText(item.description);
+  }
+  if (wattages.length === 0) {
+    wattages = normalizeWattages(item.wattage ?? 10);
+  }
+
+  let canonicalSymbol: SymbolType = normalizeSymbolType(item.symbol as string);
+  let wattageLabels: Record<number, string> | undefined = undefined;
+  if (typeof extended.cct === "string" && extended.cct.startsWith("{")) {
+    try {
+      const parsedCct = JSON.parse(extended.cct);
+      if (parsedCct.symbol && VALID_SYMBOLS.has(parsedCct.symbol)) {
+        canonicalSymbol = normalizeSymbolType(parsedCct.symbol);
+      }
+      if (parsedCct.wattageLabels && typeof parsedCct.wattageLabels === "object") {
+        wattageLabels = parsedCct.wattageLabels as Record<number, string>;
+      }
+    } catch {
+      // Ignore JSON parse error
+    }
+  }
+
+  canonicalSymbol = inferModelSymbol(model, canonicalSymbol);
+  const cleanStoragePath = normalizeFixtureStoragePath(item.image_url as string | null);
+  const imageUrl =
+    cleanStoragePath ||
+    (typeof item.image_url === "string" &&
+    !item.image_url.startsWith("blob:") &&
+    (item.image_url.startsWith("data:") || item.image_url.startsWith("http"))
+      ? item.image_url
+      : undefined);
+
+  return {
+    id,
+    series: normalizeSeries(extended.series ?? item.family),
+    family:
+      typeof item.family === "string" && item.family.trim()
+        ? item.family.trim()
+        : normalizeSeries(extended.series ?? item.family),
+    model,
+    description: typeof item.description === "string" ? item.description : "",
+    wattages: wattages.length > 0 ? wattages : [10],
+    wattageLabels,
+    symbol: canonicalSymbol,
+    imageUrl: imageUrl || undefined,
+    isArchived: Boolean(item.is_archived),
+    createdAt: typeof item.created_at === "string" ? item.created_at : new Date().toISOString(),
+    updatedAt: typeof item.updated_at === "string" ? item.updated_at : new Date().toISOString(),
+  };
 }
 
 export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntry[] | null> {
@@ -164,16 +250,22 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
     }
 
     let canonicalSymbol: SymbolType = normalizeSymbolType(item.symbol);
+    let wattageLabels: Record<number, string> | undefined = undefined;
     if (typeof extended.cct === "string" && extended.cct.startsWith("{")) {
       try {
         const parsedCct = JSON.parse(extended.cct);
         if (parsedCct.symbol && VALID_SYMBOLS.has(parsedCct.symbol)) {
           canonicalSymbol = normalizeSymbolType(parsedCct.symbol);
         }
+        if (parsedCct.wattageLabels && typeof parsedCct.wattageLabels === "object") {
+          wattageLabels = parsedCct.wattageLabels;
+        }
       } catch {
         // Ignore JSON parse error
       }
     }
+
+    canonicalSymbol = inferModelSymbol(item.model, canonicalSymbol);
 
     entries.push({
       id: item.id,
@@ -182,6 +274,7 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
       model: item.model,
       description: item.description || "",
       wattages: wattages.length > 0 ? wattages : [10],
+      wattageLabels,
       symbol: canonicalSymbol,
       imageUrl,
       isArchived: item.is_archived,
@@ -239,10 +332,11 @@ export async function syncFixtureToCloud(
   const wattages = normalizeWattages(fixture.wattages);
   const primaryWattage = wattages[0] ?? 0;
   const description =
-    fixture.description || `${fixture.model} · ${formatWattages(wattages)}`;
+    fixture.description || `${fixture.model} · ${formatWattages(wattages, fixture.wattageLabels)}`;
 
   const cctPayload = JSON.stringify({
     wattages,
+    wattageLabels: fixture.wattageLabels,
     series: fixture.series,
     symbol: fixture.symbol,
   });

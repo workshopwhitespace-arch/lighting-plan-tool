@@ -41,6 +41,7 @@ import {
   MousePointerClickIcon,
   PanelRightCloseIcon,
   RotateCcwIcon,
+  RotateCwIcon,
   RulerIcon,
   SquareIcon,
   Trash2Icon,
@@ -259,7 +260,11 @@ export function PropertiesPanel({
           </Badge>
         ) : selectedArea ? (
           <Badge variant="secondary" className="text-[10px] bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/20">
-            {selectedArea.type === "rectangle" ? "Rectangle Area" : "Polygon Area"}
+            {selectedArea.type === "rectangle"
+              ? "Rectangle Area"
+              : selectedArea.type === "line"
+                ? "Line Drawing"
+                : "Polygon Area"}
           </Badge>
         ) : null}
       </div>
@@ -369,11 +374,17 @@ export function PropertiesPanel({
             <div className="flex items-center gap-1.5">
               {selectedArea.type === "rectangle" ? (
                 <SquareIcon className="size-4 text-blue-600" />
+              ) : selectedArea.type === "line" ? (
+                <RulerIcon className="size-4 text-sky-600" />
               ) : (
                 <LayersIcon className="size-4 text-emerald-600" />
               )}
               <span className="text-xs font-semibold">
-                {selectedArea.type === "rectangle" ? "Rectangle Area" : "Custom Polygon Area"}
+                {selectedArea.type === "rectangle"
+                  ? "Rectangle Area"
+                  : selectedArea.type === "line"
+                    ? "Line Drawing"
+                    : "Custom Polygon Area"}
               </span>
             </div>
             <Button
@@ -466,6 +477,80 @@ export function PropertiesPanel({
               <span className="font-mono text-foreground font-medium">{roundPlanCoord(selectedArea.height)}</span>
             </div>
           </div>
+
+          {/* Rotation Controls for Lines and Rectangles */}
+          {(selectedArea.type === "line" || selectedArea.type === "rectangle") && (() => {
+            let currentAngle = selectedArea.rotation ?? 0;
+            if (selectedArea.type === "line") {
+              const p1 = selectedArea.points?.[0] ?? { x: selectedArea.x, y: selectedArea.y };
+              const p2 = selectedArea.points?.[1] ?? { x: selectedArea.x + selectedArea.width, y: selectedArea.y + selectedArea.height };
+              currentAngle = ((Math.round((Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI) % 360) + 360) % 360;
+            }
+            return (
+              <div className="space-y-2 pt-2 border-t">
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-muted-foreground">Rotation</Label>
+                  <Badge variant="secondary" className="h-5 text-[10px] font-mono">
+                    {`${currentAngle}°`}
+                  </Badge>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => editor.rotateArea?.(selectedArea.id, -90)}
+                    title="Rotate 90° counter-clockwise"
+                    aria-label="Rotate -90°"
+                    data-testid="area-rotate-ccw-btn"
+                    className="h-7 text-xs gap-1.5"
+                  >
+                    <RotateCcwIcon className="size-3" />
+                    <span>-90° (CCW)</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => editor.rotateArea?.(selectedArea.id, 90)}
+                    title="Rotate 90° clockwise"
+                    aria-label="Rotate +90°"
+                    data-testid="area-rotate-cw-btn"
+                    className="h-7 text-xs gap-1.5"
+                  >
+                    <RotateCwIcon className="size-3" />
+                    <span>+90° (CW)</span>
+                  </Button>
+                </div>
+                {selectedArea.type === "line" && (
+                  <div className="grid grid-cols-2 gap-1.5 pt-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => editor.setAreaRotation?.(selectedArea.id, 0)}
+                      title="Set horizontal (0°)"
+                      aria-label="Horizontal"
+                      className="h-6 text-[10px] text-muted-foreground hover:text-foreground"
+                    >
+                      Horizontal (0°)
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => editor.setAreaRotation?.(selectedArea.id, 90)}
+                      title="Set vertical (90°)"
+                      aria-label="Vertical"
+                      className="h-6 text-[10px] text-muted-foreground hover:text-foreground"
+                    >
+                      Vertical (90°)
+                    </Button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -698,6 +783,98 @@ export function PropertiesPanel({
           </div>
 
           <Separator />
+
+          {/* Rotation Controls */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="prop-rotation" className="text-[11px] text-muted-foreground">
+                Rotation
+              </Label>
+              <Badge variant="secondary" className="h-5 text-[10px] font-mono">
+                {`${single.rotation ?? 0}°`}
+              </Badge>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const current = single.rotation ?? 0;
+                  const next = ((current - 90) % 360 + 360) % 360;
+                  patch({ rotation: next }, `props:${single.id}:rotation`);
+                }}
+                title="Rotate 90° counter-clockwise"
+                aria-label="Rotate -90°"
+                data-testid="fixture-prop-rotate-ccw"
+                className="h-7 text-xs gap-1"
+              >
+                <RotateCcwIcon className="size-3" />
+                <span>-90°</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const current = single.rotation ?? 0;
+                  const next = (current + 90) % 360;
+                  patch({ rotation: next }, `props:${single.id}:rotation`);
+                }}
+                title="Rotate 90° clockwise"
+                aria-label="Rotate +90°"
+                data-testid="fixture-prop-rotate-cw"
+                className="h-7 text-xs gap-1"
+              >
+                <RotateCwIcon className="size-3" />
+                <span>+90°</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => patch({ rotation: 0 }, `props:${single.id}:rotation`)}
+                title="Reset rotation to 0°"
+                aria-label="Reset rotation to 0°"
+                data-testid="fixture-prop-rotate-reset"
+                className="h-7 text-xs text-muted-foreground hover:text-foreground"
+              >
+                Reset 0°
+              </Button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Slider
+                value={[single.rotation ?? 0]}
+                min={0}
+                max={359}
+                step={1}
+                onValueChange={([val]) =>
+                  patch({ rotation: val }, `props:${single.id}:rotation`)
+                }
+                className="flex-1"
+              />
+              <div className="flex items-center gap-1 w-16">
+                <Input
+                  id="prop-rotation"
+                  type="number"
+                  min={0}
+                  max={359}
+                  value={single.rotation ?? 0}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (Number.isFinite(val)) {
+                      const normalized = ((Math.round(val) % 360) + 360) % 360;
+                      patch({ rotation: normalized }, `props:${single.id}:rotation`);
+                    }
+                  }}
+                  className="h-7 text-center font-mono text-xs px-1"
+                />
+                <span className="text-xs text-muted-foreground select-none">°</span>
+              </div>
+            </div>
+          </div>
 
           <div className="grid grid-cols-2 gap-3">
             <NumberField

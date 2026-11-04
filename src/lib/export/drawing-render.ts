@@ -2,6 +2,7 @@ import { getDrawing } from "@/lib/editor/idb";
 import { loadFloorDrawing } from "@/lib/editor/drawing-loader";
 import type { Floor, FloorBackground } from "@/lib/projects";
 import { DEFAULT_WORLD, type Size } from "@/lib/editor/geometry";
+import { type ExportQuality, PDF_QUALITY_PRESETS } from "@/lib/export/types";
 
 export interface RasterDrawingData {
   dataUrl: string;
@@ -93,26 +94,31 @@ export function createExportRenderContext(): ExportRenderContext {
 export async function processDrawingRaster(
   raster: RasterDrawingData,
   background?: FloorBackground,
+  quality: ExportQuality = "balanced",
 ): Promise<RasterDrawingData> {
   if (!background) {
     return raster;
   }
 
+  const config = PDF_QUALITY_PRESETS[quality] ?? PDF_QUALITY_PRESETS.balanced;
   const isBw = background.displayMode === "bw";
   const crop = background.crop;
+  const isOriginalPng = raster.dataUrl.startsWith("data:image/png");
 
-  // If no crop and not B&W, return early with zero re-rendering overhead
-  if (!crop && !isBw) {
-    return raster;
-  }
-
-  // Graceful fallback for non-DOM / test environments
+  // Fallback for non-DOM / test environments
   if (typeof document === "undefined" || typeof Image === "undefined") {
     return {
       dataUrl: raster.dataUrl,
       width: crop ? crop.width : raster.width,
       height: crop ? crop.height : raster.height,
     };
+  }
+
+  const needsResize =
+    raster.width > config.maxDrawingDimension || raster.height > config.maxDrawingDimension;
+  // If no crop, not B&W, not PNG, and already within target dimension, return as-is
+  if (!crop && !isBw && !isOriginalPng && !needsResize) {
+    return raster;
   }
 
   const img = await loadImageElement(raster.dataUrl);
@@ -141,17 +147,50 @@ export async function processDrawingRaster(
     outH = crop.height;
   }
 
+  // Downscale canvas to maxDrawingDimension for efficient PDF embedding
+  const maxDim = config.maxDrawingDimension;
+  let canvasW = Math.max(1, sw);
+  let canvasH = Math.max(1, sh);
+  if (canvasW > maxDim || canvasH > maxDim) {
+    if (canvasW > canvasH) {
+      canvasH = Math.max(1, Math.round((canvasH * maxDim) / canvasW));
+      canvasW = maxDim;
+    } else {
+      canvasW = Math.max(1, Math.round((canvasW * maxDim) / canvasH));
+      canvasH = maxDim;
+    }
+  }
+
   const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, sw);
-  canvas.height = Math.max(1, sh);
+  canvas.width = canvasW;
+  canvas.height = canvasH;
 
   const ctx = canvas.getContext("2d");
   if (!ctx) {
     return raster;
   }
 
-  // Clean white underlay for canvas workspace
-  if (typeof ctx.fillRect === "function") {
+  // Probe transparency: if source is PNG/WebP, check if any pixels are transparent
+  let hasAlpha = false;
+  if (isOriginalPng || raster.dataUrl.startsWith("data:image/webp")) {
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    try {
+      const probe = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      const step = Math.max(1, Math.floor((canvas.width * canvas.height) / 4000));
+      for (let i = 3; i < probe.length; i += 4 * step) {
+        if (probe[i] < 245) {
+          hasAlpha = true;
+          break;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // If no alpha, apply crisp white background underlay
+  if (!hasAlpha) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.fillStyle = "#FFFFFF";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
@@ -189,10 +228,10 @@ export async function processDrawingRaster(
     ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
   }
 
-  // Use JPEG 0.90 for fast hardware-accelerated encoding and compact export payload
-  const isOriginalPng = raster.dataUrl.startsWith("data:image/png");
-  const exportMime = isOriginalPng ? "image/png" : "image/jpeg";
-  const dataUrl = canvas.toDataURL(exportMime, 0.90);
+  // Use JPEG for opaque underlays (5-10x smaller payload, fast native DCTDecode in PDF)
+  // Preserve PNG only if genuine alpha transparency exists
+  const exportMime = hasAlpha ? "image/png" : "image/jpeg";
+  const dataUrl = canvas.toDataURL(exportMime, config.drawingJpegQuality);
 
   return {
     dataUrl,
@@ -209,6 +248,7 @@ export async function renderPdfBlobToRaster(
   blob: Blob,
   pageNumber = 1,
   context?: ExportRenderContext,
+  quality: ExportQuality = "balanced",
 ): Promise<{ dataUrl: string; width: number; height: number }> {
   const pdfjs = await import("pdfjs-dist");
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
@@ -226,10 +266,11 @@ export async function renderPdfBlobToRaster(
   }
 
   try {
+    const config = PDF_QUALITY_PRESETS[quality] ?? PDF_QUALITY_PRESETS.balanced;
     const page = await pdf.getPage(pageNumber);
     const unscaledViewport = page.getViewport({ scale: 1 });
-    // Render at up to 1800px wide for clean lines at high DPI without excessive memory usage
-    const scale = Math.min(2.5, 1800 / Math.max(unscaledViewport.width, 1));
+    // Scale viewport according to quality tier (small: 1400px, balanced: 2000px, high: 2800px)
+    const scale = Math.min(2.5, config.maxDrawingDimension / Math.max(unscaledViewport.width, 1));
     const viewport = page.getViewport({ scale });
 
     // Fallback for non-DOM / test environments
@@ -259,8 +300,8 @@ export async function renderPdfBlobToRaster(
       viewport,
     }).promise;
 
-    // Use JPEG 0.90 for opaque PDF page underlays (fast native DCTDecode in jsPDF, 5-10x smaller payload)
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.90);
+    // Use JPEG with configured quality (fast native DCTDecode in PDF, compact payload)
+    const dataUrl = canvas.toDataURL("image/jpeg", config.drawingJpegQuality);
     return {
       dataUrl,
       width: canvas.width,
@@ -295,13 +336,14 @@ export async function renderPdfBlobToPng(
 export async function loadFloorDrawingRaster(
   floor: Floor,
   context?: ExportRenderContext,
+  quality: ExportQuality = "balanced",
 ): Promise<RasterDrawingData | null> {
   if (!floor.background) {
     return null;
   }
 
   const bg = floor.background;
-  const cacheKey = `${bg.storagePath || floor.id}__p${bg.page || 1}__c${bg.crop ? `${bg.crop.x},${bg.crop.y},${bg.crop.width},${bg.crop.height}` : "none"}__m${bg.displayMode || "default"}__g${bg.grayscaleIntensity ?? 100}`;
+  const cacheKey = `${bg.storagePath || floor.id}__p${bg.page || 1}__c${bg.crop ? `${bg.crop.x},${bg.crop.y},${bg.crop.width},${bg.crop.height}` : "none"}__m${bg.displayMode || "default"}__g${bg.grayscaleIntensity ?? 100}__q${quality}`;
 
   if (context?.rasterCache.has(cacheKey)) {
     return context.rasterCache.get(cacheKey)!;
@@ -317,7 +359,7 @@ export async function loadFloorDrawingRaster(
 
   let rawRaster: RasterDrawingData;
   if (blob.type === "application/pdf" || floor.background.kind === "pdf") {
-    rawRaster = await renderPdfBlobToRaster(blob, floor.background.page || 1, context);
+    rawRaster = await renderPdfBlobToRaster(blob, floor.background.page || 1, context, quality);
   } else {
     const dataUrl = await blobToDataUrl(blob);
     rawRaster = {
@@ -327,8 +369,8 @@ export async function loadFloorDrawingRaster(
     };
   }
 
-  // Apply non-destructive crop and B&W filtering if present on floor.background
-  const finalRaster = await processDrawingRaster(rawRaster, floor.background);
+  // Apply non-destructive crop, B&W filtering, and quality-tuned compression
+  const finalRaster = await processDrawingRaster(rawRaster, floor.background, quality);
 
   if (context) {
     context.rasterCache.set(cacheKey, finalRaster);

@@ -22,6 +22,8 @@ import {
   addArea,
   createAreaId,
   deleteArea,
+  rotateAreaShape,
+  setAreaShapeRotation,
   syncAreaColorsWithFixtures,
   updateArea,
 } from "@/lib/editor/area-ops";
@@ -35,6 +37,8 @@ import {
   duplicateFixtures,
   nudgeFixtures,
   pruneSelection,
+  rotateFixtures,
+  setFixturesRotation,
   updateFixture,
   updateFixtures,
   type AlignmentType,
@@ -155,6 +159,8 @@ export interface UseEditorResult {
   nudgeSelection: (direction: "up" | "down" | "left" | "right", step?: number) => void;
   alignSelection: (alignment: AlignmentType) => void;
   distributeSelection: (distribution: DistributionType) => void;
+  rotateSelection?: (deltaDegrees: number) => void;
+  setSelectionRotation?: (degrees: number) => void;
   updateFixtureProps: (
     id: FixtureId,
     patch: Partial<Omit<FixtureInstance, "id">>,
@@ -171,6 +177,8 @@ export interface UseEditorResult {
   addArea: (area: AreaShape) => void;
   updateArea: (id: string, patch: Partial<AreaShape>) => void;
   deleteArea: (id: string) => void;
+  rotateArea?: (id: string, deltaDegrees: number) => void;
+  setAreaRotation?: (id: string, degrees: number) => void;
 
   /* Clipboard: Copy & Paste */
   copySelected?: () => void;
@@ -1031,6 +1039,22 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     [commit, currentDoc, selection],
   );
 
+  const rotateSelection = React.useCallback(
+    (deltaDegrees: number) => {
+      if (selection.length === 0) return;
+      commit(rotateFixtures(currentDoc(), selection, deltaDegrees));
+    },
+    [commit, currentDoc, selection],
+  );
+
+  const setSelectionRotation = React.useCallback(
+    (degrees: number) => {
+      if (selection.length === 0) return;
+      commit(setFixturesRotation(currentDoc(), selection, degrees));
+    },
+    [commit, currentDoc, selection],
+  );
+
   const resetFixtureColorToAuto = React.useCallback(
     (id: FixtureId) => {
       const current = currentDoc();
@@ -1080,6 +1104,20 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     (id: string) => {
       commit(deleteArea(currentDoc(), id));
       setSelectedAreaId((current) => (current === id ? null : current));
+    },
+    [commit, currentDoc],
+  );
+
+  const rotateAreaAction = React.useCallback(
+    (id: string, deltaDegrees: number) => {
+      commit(rotateAreaShape(currentDoc(), id, deltaDegrees));
+    },
+    [commit, currentDoc],
+  );
+
+  const setAreaRotationAction = React.useCallback(
+    (id: string, degrees: number) => {
+      commit(setAreaShapeRotation(currentDoc(), id, degrees));
     },
     [commit, currentDoc],
   );
@@ -1793,6 +1831,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     nudgeSelection,
     alignSelection,
     distributeSelection,
+    rotateSelection,
+    setSelectionRotation,
     updateFixtureProps,
     updateSelectionProps,
     resetFixtureColorToAuto,
@@ -1804,6 +1844,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     addArea: addAreaAction,
     updateArea: updateAreaAction,
     deleteArea: deleteAreaAction,
+    rotateArea: rotateAreaAction,
+    setAreaRotation: setAreaRotationAction,
 
     copySelected,
     pasteCopied,

@@ -52,6 +52,8 @@ export interface AreaShape {
   pointRadii?: number[];
   /** Whether polygon vertex radii are linked together (default true) */
   polygonRadiusLinked?: boolean;
+  /** Rotation angle in degrees (0–359) */
+  rotation?: number;
 }
 
 export interface CropBox {

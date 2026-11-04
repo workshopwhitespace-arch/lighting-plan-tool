@@ -1,6 +1,7 @@
 import type { Project } from "@/lib/projects";
 
 export type ExportFormat = "pptx" | "pdf";
+export type ExportQuality = "small" | "balanced" | "high";
 export type PaperSize = "A3" | "A4" | "Letter";
 export type Orientation = "landscape" | "portrait";
 
@@ -9,6 +10,8 @@ export interface ProjectExportSettings {
   includeFinish?: boolean;
   /** Whether CCT column is included in export (defaults to true) */
   includeCct?: boolean;
+  /** Export quality preset: small file, balanced, or high quality */
+  quality?: ExportQuality;
 }
 
 export interface TitleBlockInfo {
@@ -32,6 +35,10 @@ export interface ExportOptions {
   titleBlock: TitleBlockInfo;
   includeFinish?: boolean;
   includeCct?: boolean;
+  /** PDF export quality and compression preset (defaults to "balanced") */
+  quality?: ExportQuality;
+  /** Whether to enable PDF stream compression (Flate/Deflate). Defaults to true when quality is set. */
+  compress?: boolean;
   onProgress?: (stage: string, percent?: number) => void;
 }
 
@@ -41,6 +48,38 @@ export interface ExportResult {
   blob?: Blob;
   error?: string;
 }
+
+export interface PdfQualityConfig {
+  maxDrawingDimension: number;
+  drawingJpegQuality: number;
+  maxThumbnailDimension: number;
+  thumbnailJpegQuality: number;
+  pdfStreamCompression: "FAST" | "MEDIUM" | "SLOW";
+}
+
+export const PDF_QUALITY_PRESETS: Record<ExportQuality, PdfQualityConfig> = {
+  small: {
+    maxDrawingDimension: 1400,
+    drawingJpegQuality: 0.72,
+    maxThumbnailDimension: 180,
+    thumbnailJpegQuality: 0.70,
+    pdfStreamCompression: "SLOW",
+  },
+  balanced: {
+    maxDrawingDimension: 2000,
+    drawingJpegQuality: 0.84,
+    maxThumbnailDimension: 280,
+    thumbnailJpegQuality: 0.82,
+    pdfStreamCompression: "SLOW",
+  },
+  high: {
+    maxDrawingDimension: 2800,
+    drawingJpegQuality: 0.92,
+    maxThumbnailDimension: 380,
+    thumbnailJpegQuality: 0.90,
+    pdfStreamCompression: "MEDIUM",
+  },
+};
 
 /** Resolves effective export visibility for Body Finish and CCT columns. */
 export function getProjectExportSettings(

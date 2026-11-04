@@ -31,45 +31,53 @@ import { calculateVariantGroups } from "@/lib/fixtures/calculations";
 import type { FixtureInstance, SymbolType } from "@/lib/editor/types";
 
 describe("Phase 8F — Fixture Library Configuration", () => {
-  describe("1. Exactly 7 Symbol Types", () => {
-    it("has exactly 7 canonical technical symbols", () => {
-      expect(FIXTURE_SYMBOLS).toHaveLength(7);
+  describe("1. Canonical Technical Symbols", () => {
+    it("has canonical technical symbols including SQUARE COB and RECTENGLE COB", () => {
+      expect(FIXTURE_SYMBOLS).toHaveLength(10);
       expect(FIXTURE_SYMBOLS).toEqual([
         "trimless",
         "cob",
+        "square_cob",
+        "rectangle_cob",
         "downlight",
         "surface",
         "magnetic_track",
         "wall_washer",
         "laser_blade",
+        "belt_light",
       ]);
     });
 
-    it("has exact required user-facing labels", () => {
+    it("has exact required user-facing uppercase labels", () => {
       expect(SYMBOL_OPTIONS).toEqual([
-        { value: "trimless", label: "Trimless" },
+        { value: "trimless", label: "TRIMLESS" },
         { value: "cob", label: "COB" },
-        { value: "downlight", label: "Down Light" },
-        { value: "surface", label: "Surface" },
-        { value: "magnetic_track", label: "Magnetic Track Light" },
-        { value: "wall_washer", label: "Wall Washer" },
-        { value: "laser_blade", label: "Laser Blade (Linear Light)" },
+        { value: "square_cob", label: "SQUARE COB" },
+        { value: "rectangle_cob", label: "RECTENGLE COB" },
+        { value: "downlight", label: "DOWN LIGHT" },
+        { value: "surface", label: "SURFACE LIGHT" },
+        { value: "magnetic_track", label: "MAGNETIC TRACK LIGHT" },
+        { value: "wall_washer", label: "WALL WASHER" },
+        { value: "laser_blade", label: "LASER BLADE (LINEAR LIGHT)" },
+        { value: "belt_light", label: "BELT SERIES LIGHT" },
       ]);
     });
 
-    it("formats labels correctly with fallback support", () => {
-      expect(formatSymbolLabel("trimless")).toBe("Trimless");
+    it("formats labels correctly with fallback support in uppercase", () => {
+      expect(formatSymbolLabel("trimless")).toBe("TRIMLESS");
       expect(formatSymbolLabel("cob")).toBe("COB");
-      expect(formatSymbolLabel("downlight")).toBe("Down Light");
-      expect(formatSymbolLabel("surface")).toBe("Surface");
-      expect(formatSymbolLabel("magnetic_track")).toBe("Magnetic Track Light");
-      expect(formatSymbolLabel("wall_washer")).toBe("Wall Washer");
-      expect(formatSymbolLabel("laser_blade")).toBe("Laser Blade (Linear Light)");
+      expect(formatSymbolLabel("square_cob")).toBe("SQUARE COB");
+      expect(formatSymbolLabel("rectangle_cob")).toBe("RECTENGLE COB");
+      expect(formatSymbolLabel("downlight")).toBe("DOWN LIGHT");
+      expect(formatSymbolLabel("surface")).toBe("SURFACE LIGHT");
+      expect(formatSymbolLabel("magnetic_track")).toBe("MAGNETIC TRACK LIGHT");
+      expect(formatSymbolLabel("wall_washer")).toBe("WALL WASHER");
+      expect(formatSymbolLabel("laser_blade")).toBe("LASER BLADE (LINEAR LIGHT)");
       // Legacy aliases
       expect(formatSymbolLabel("spot")).toBe("COB");
-      expect(formatSymbolLabel("batten")).toBe("Laser Blade (Linear Light)");
-      expect(formatSymbolLabel("emergency")).toBe("Surface");
-      expect(formatSymbolLabel("flood")).toBe("Wall Washer");
+      expect(formatSymbolLabel("batten")).toBe("LASER BLADE (LINEAR LIGHT)");
+      expect(formatSymbolLabel("emergency")).toBe("SURFACE LIGHT");
+      expect(formatSymbolLabel("flood")).toBe("WALL WASHER");
     });
 
     it("safely normalizes legacy symbol values to the canonical 7 types", () => {

@@ -24,7 +24,9 @@ import {
   buildExportFilename,
   getProjectExportSettings,
   type ExportOptions,
+  type ExportQuality,
   type ExportResult,
+  PDF_QUALITY_PRESETS,
 } from "@/lib/export/types";
 import {
   KRIPTON_LOGO_BASE64,
@@ -60,10 +62,16 @@ export async function exportToPdf(
 
   onProgress?.("Initializing PDF document...", 10);
 
+  const quality: ExportQuality = options.quality ?? "balanced";
+  const qualityConfig = PDF_QUALITY_PRESETS[quality] ?? PDF_QUALITY_PRESETS.balanced;
+  const shouldCompress = options.compress ?? (options.quality !== undefined);
+  const streamComp = shouldCompress ? qualityConfig.pdfStreamCompression : "NONE";
+
   const doc = new jsPDF({
     orientation,
     unit: "mm",
     format: paperSize.toLowerCase(),
+    compress: shouldCompress,
   });
 
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -115,7 +123,16 @@ export async function exportToPdf(
       const logoHeight = logoWidth / KRIPTON_LOGO_ASPECT_RATIO;
       const logoX = (pageWidth - logoWidth) / 2;
       const logoY = pageHeight * 0.24;
-      doc.addImage(KRIPTON_LOGO_BASE64, "PNG", logoX, logoY, logoWidth, logoHeight, "kripton_logo");
+      doc.addImage(
+        KRIPTON_LOGO_BASE64,
+        "PNG",
+        logoX,
+        logoY,
+        logoWidth,
+        logoHeight,
+        "kripton_logo",
+        streamComp,
+      );
 
       // Project Name automatically from current project saved data
       const displayProjectName = (project.name || "UNTITLED PROJECT").toUpperCase();
@@ -191,7 +208,7 @@ export async function exportToPdf(
         };
 
         // Load raster from IndexedDB with shared caching across floors
-        const raster = await loadFloorDrawingRaster(floor, renderContext);
+        const raster = await loadFloorDrawingRaster(floor, renderContext, quality);
 
         // The fixed A3 sheet (new floors) or the legacy raster space (old floors)
         // is mapped uniformly into the drawing box, so the sheet layout and the
@@ -231,11 +248,29 @@ export async function exportToPdf(
 
             doc.saveGraphicsState();
             doc.setGState(getGState(clampedOpacity));
-            doc.addImage(raster.dataUrl, imgFormat, imageX, imageY, imageW, imageH, rasterAlias);
+            doc.addImage(
+              raster.dataUrl,
+              imgFormat,
+              imageX,
+              imageY,
+              imageW,
+              imageH,
+              rasterAlias,
+              streamComp,
+            );
             doc.restoreGraphicsState();
             doc.setGState(getGState(1.0));
           } else {
-            doc.addImage(raster.dataUrl, imgFormat, imageX, imageY, imageW, imageH, rasterAlias);
+            doc.addImage(
+              raster.dataUrl,
+              imgFormat,
+              imageX,
+              imageY,
+              imageW,
+              imageH,
+              rasterAlias,
+              streamComp,
+            );
           }
         } else {
           doc.setFillColor(250, 250, 250);
@@ -444,7 +479,7 @@ export async function exportToPdf(
       const thumbnailCache = new Map<string, Promise<ResolvedFixtureThumbnail | null>>();
       const resolvedThumbnails = await Promise.all(
         projectMetrics.combinedByVariant.map((v) =>
-          resolveVariantThumbnail(v, libraryMap, thumbnailCache),
+          resolveVariantThumbnail(v, libraryMap, thumbnailCache, quality),
         ),
       );
 
@@ -476,7 +511,7 @@ export async function exportToPdf(
         "",
         resolvedThumbnails[idx] ? "" : "—",
         v.model,
-        `${v.wattage} W`,
+        v.wattageLabel || `${v.wattage} W`,
         ...(includeFinish ? [v.finish] : []),
         ...(includeCct ? [v.cct] : []),
         String(v.quantity),
@@ -619,7 +654,16 @@ export async function exportToPdf(
                   }
                   const imgX = data.cell.x + (data.cell.width - imgW) / 2;
                   const imgY = data.cell.y + (data.cell.height - imgH) / 2;
-                  doc.addImage(thumb.dataUrl, thumb.format, imgX, imgY, imgW, imgH, thumb.alias);
+                  doc.addImage(
+                    thumb.dataUrl,
+                    thumb.format,
+                    imgX,
+                    imgY,
+                    imgW,
+                    imgH,
+                    thumb.alias,
+                    streamComp,
+                  );
                 } catch {
                   // fallback gracefully
                 }

@@ -108,8 +108,30 @@ describe("ExportCenterDialog", () => {
     expect(html).toContain("Include Body Finish");
     expect(html).toContain("Include CCT");
 
+    // Verify PDF Quality & Compression Tier options are rendered
+    expect(html).toContain("PDF Quality &amp; File Size");
+    expect(html).toContain("Small File");
+    expect(html).toContain("Balanced");
+    expect(html).toContain("Recommended");
+    expect(html).toContain("High Quality");
+
     // Verify Title Block metadata fields are preserved
     expect(html).toContain("Summit Corp");
     expect(html).toContain("Title Block &amp; Presentation Metadata");
+  });
+
+  it("renders with balanced layout and equal height grid card classes", () => {
+    const html = renderToString(
+      <ExportCenterDialog project={testProject} defaultOpen={true} />,
+    );
+
+    // Verify format cards use items-stretch and balanced layout
+    expect(html).toContain("grid-cols-1 sm:grid-cols-2 gap-3 items-stretch");
+    // Verify PDF quality cards use 3-column equal stretch
+    expect(html).toContain("grid-cols-1 sm:grid-cols-3 gap-2.5 items-stretch");
+    // Verify title block uses responsive 3-column grid
+    expect(html).toContain("grid-cols-1 sm:grid-cols-3 gap-3");
+    // Verify dialog width uses responsive max width
+    expect(html).toContain("sm:max-w-[620px]");
   });
 });

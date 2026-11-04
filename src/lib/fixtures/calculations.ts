@@ -17,6 +17,7 @@ export interface VariantQuantityGroup {
   model: string;
   series?: string;
   wattage: number;
+  wattageLabel?: string;
   finish: string;
   cct: string;
   color: string;
@@ -30,6 +31,7 @@ export interface VariantQuantityGroup {
 export interface ModelWattageGroup {
   model: string;
   wattage: number;
+  wattageLabel?: string;
   quantity: number;
   automationQuantity: number;
   totalWattage: number;
@@ -104,9 +106,10 @@ export function calculateVariantGroups(
     const entry = libraryMap?.get(f.typeId);
     const automated = isInstanceAutomated(f, libraryMap);
     const ratedWattage = Number.isFinite(f.wattage) && f.wattage > 0 ? f.wattage : 0;
+    const wattageLabel = f.wattageLabel || entry?.wattageLabels?.[ratedWattage];
     // A model can offer several wattage variants. They share a `typeId` but
     // must remain separate schedule rows so their connected loads never mix.
-    const key = `${f.typeId || f.model}__${ratedWattage}`;
+    const key = `${f.typeId || f.model}__${ratedWattage}__${wattageLabel ?? ""}`;
 
     let group = map.get(key);
     if (!group) {
@@ -115,6 +118,7 @@ export function calculateVariantGroups(
         model: f.model || (entry?.model ?? "Unknown Model"),
         series: entry?.series,
         wattage: ratedWattage,
+        wattageLabel,
         finish: f.finish || "Standard",
         cct: f.cct || "3000K",
         color: f.color || "#F59E0B",
@@ -147,8 +151,10 @@ export function calculateModelWattageGroups(
 
   for (const f of fixtures) {
     const ratedWattage = Number.isFinite(f.wattage) && f.wattage > 0 ? f.wattage : 0;
+    const entry = libraryMap?.get(f.typeId);
+    const wattageLabel = f.wattageLabel || entry?.wattageLabels?.[ratedWattage];
     const model = f.model || "Unknown";
-    const key = `${model}__${ratedWattage}`;
+    const key = `${model}__${ratedWattage}__${wattageLabel ?? ""}`;
     const automated = isInstanceAutomated(f, libraryMap);
 
     let group = map.get(key);
@@ -156,6 +162,7 @@ export function calculateModelWattageGroups(
       group = {
         model,
         wattage: ratedWattage,
+        wattageLabel,
         quantity: 0,
         automationQuantity: 0,
         totalWattage: 0,

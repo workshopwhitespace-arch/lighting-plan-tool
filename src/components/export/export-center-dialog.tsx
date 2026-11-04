@@ -21,11 +21,13 @@ import type { Project } from "@/lib/projects";
 import type {
   ExportFormat,
   ExportOptions,
+  ExportQuality,
   TitleBlockInfo,
 } from "@/lib/export/types";
 import {
   AlertCircleIcon,
   CheckCircle2Icon,
+  DownloadIcon,
   FileTextIcon,
   Loader2Icon,
   PresentationIcon,
@@ -61,6 +63,9 @@ export function ExportCenterDialog({
 
   // Export settings state
   const [format, setFormat] = React.useState<ExportFormat>("pdf");
+  const [quality, setQuality] = React.useState<ExportQuality>(
+    project.exportSettings?.quality ?? "balanced",
+  );
   const [includeFinish, setIncludeFinish] = React.useState<boolean>(
     project.exportSettings?.includeFinish ?? true,
   );
@@ -88,6 +93,7 @@ export function ExportCenterDialog({
     setOpen(nextOpen);
     if (nextOpen) {
       setFormat("pdf");
+      setQuality(project.exportSettings?.quality ?? "balanced");
       setIncludeFinish(project.exportSettings?.includeFinish ?? true);
       setIncludeCct(project.exportSettings?.includeCct ?? true);
       setExportError(null);
@@ -111,6 +117,7 @@ export function ExportCenterDialog({
         ...p,
         exportSettings: {
           ...p.exportSettings,
+          quality,
           includeFinish,
           includeCct,
         },
@@ -128,6 +135,7 @@ export function ExportCenterDialog({
       includeCombinedSummary: false,
       paperSize: "A3",
       orientation: "landscape",
+      quality,
       titleBlock: {
         ...titleBlock,
         projectName: project.name,
@@ -183,146 +191,295 @@ export function ExportCenterDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
         {trigger ?? (
-          <Button size="sm" className="gap-1.5 text-xs">
+          <Button size="sm" className="gap-1.5 text-xs font-medium">
             <Share2Icon className="size-3.5" /> Export Plan & Schedule
           </Button>
         )}
       </DialogTrigger>
-      <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-base font-semibold">
-            <PrinterIcon className="size-5 text-amber-600" />
-            Export Lighting Plans & Schedules
-          </DialogTitle>
-          <DialogDescription className="text-xs">
-            Generate publication-ready PDF documents or editable PowerPoint (.pptx) presentations with architectural underlays, vector fixture overlays, and luminaire schedules.
-          </DialogDescription>
+      <DialogContent className="max-w-[calc(100%-1.5rem)] sm:max-w-[620px] max-h-[90vh] overflow-y-auto p-5 sm:p-6 rounded-2xl gap-0">
+        {/* ── Dialog Header ────────────────────────────────────────────── */}
+        <DialogHeader className="flex flex-row items-start gap-3 pb-4 border-b border-border/60">
+          <div className="size-9 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0 mt-0.5">
+            <PrinterIcon className="size-5" />
+          </div>
+          <div className="flex flex-col min-w-0 pr-6">
+            <DialogTitle className="text-base font-semibold text-foreground tracking-tight">
+              Export Lighting Plans & Schedules
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground leading-normal mt-0.5">
+              Generate publication-ready PDF documents or editable PowerPoint (.pptx) presentations with architectural underlays, vector fixture overlays, and luminaire schedules.
+            </DialogDescription>
+          </div>
         </DialogHeader>
 
-        <div className="flex flex-col gap-5 py-2">
-          {/* ── Format selection ────────────────────────────────────────── */}
+        {/* ── Dialog Body ──────────────────────────────────────────────── */}
+        <div className="flex flex-col gap-4.5 py-4">
+          {/* ── 1. Output Format Selection ─────────────────────────────── */}
           <div className="flex flex-col gap-2">
-            <Label className="text-xs font-semibold">Output Format</Label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Label className="text-xs font-semibold text-foreground">Output Format</Label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-stretch">
               <button
                 type="button"
                 onClick={() => setFormat("pdf")}
-                className={`flex items-start gap-3 rounded-lg border p-3 text-left transition-all ${
+                className={`group relative flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all cursor-pointer ${
                   format === "pdf"
-                    ? "border-amber-500 bg-amber-50/50 shadow-xs"
-                    : "border-border bg-card hover:bg-muted/50"
+                    ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                    : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
                 }`}
               >
-                <div className={`mt-0.5 rounded-md p-1.5 ${format === "pdf" ? "bg-amber-500 text-white" : "bg-muted text-muted-foreground"}`}>
-                  <FileTextIcon className="size-4" />
-                </div>
                 <div>
-                  <div className="text-xs font-semibold text-foreground">
-                    PDF Document (.pdf)
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <div
+                        className={`size-7 rounded-lg flex items-center justify-center transition-colors ${
+                          format === "pdf"
+                            ? "bg-amber-500 text-white shadow-xs"
+                            : "bg-muted text-muted-foreground group-hover:text-foreground"
+                        }`}
+                      >
+                        <FileTextIcon className="size-4" />
+                      </div>
+                      <span className="text-xs font-semibold text-foreground">
+                        PDF Document (.pdf)
+                      </span>
+                    </div>
+                    {/* Radio indicator */}
+                    <div
+                      className={`size-4 rounded-full border flex items-center justify-center transition-colors ${
+                        format === "pdf"
+                          ? "border-amber-500 bg-amber-500"
+                          : "border-muted-foreground/30 bg-background"
+                      }`}
+                    >
+                      {format === "pdf" && <div className="size-1.5 rounded-full bg-white" />}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-muted-foreground mt-0.5">
+                  <p className="text-[11px] text-muted-foreground leading-relaxed mt-2.5">
                     Fixed-layout drawings and schedules formatted for A3/A4 printing and client sign-off.
-                  </div>
+                  </p>
+                </div>
+                <div className="mt-3 pt-2.5 border-t border-border/50 flex items-center justify-between text-[10px] text-muted-foreground/80 font-mono">
+                  <span>A3 / A4 Vector Layout</span>
+                  <span className="font-semibold text-amber-600 dark:text-amber-400">Print Ready</span>
                 </div>
               </button>
 
               <button
                 type="button"
                 onClick={() => setFormat("pptx")}
-                className={`flex items-start gap-3 rounded-lg border p-3 text-left transition-all ${
+                className={`group relative flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all cursor-pointer ${
                   format === "pptx"
-                    ? "border-amber-500 bg-amber-50/50 shadow-xs"
-                    : "border-border bg-card hover:bg-muted/50"
+                    ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                    : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
                 }`}
               >
-                <div className={`mt-0.5 rounded-md p-1.5 ${format === "pptx" ? "bg-amber-500 text-white" : "bg-muted text-muted-foreground"}`}>
-                  <PresentationIcon className="size-4" />
-                </div>
                 <div>
-                  <div className="text-xs font-semibold text-foreground">
-                    PowerPoint (.pptx)
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <div
+                        className={`size-7 rounded-lg flex items-center justify-center transition-colors ${
+                          format === "pptx"
+                            ? "bg-amber-500 text-white shadow-xs"
+                            : "bg-muted text-muted-foreground group-hover:text-foreground"
+                        }`}
+                      >
+                        <PresentationIcon className="size-4" />
+                      </div>
+                      <span className="text-xs font-semibold text-foreground">
+                        PowerPoint (.pptx)
+                      </span>
+                    </div>
+                    {/* Radio indicator */}
+                    <div
+                      className={`size-4 rounded-full border flex items-center justify-center transition-colors ${
+                        format === "pptx"
+                          ? "border-amber-500 bg-amber-500"
+                          : "border-muted-foreground/30 bg-background"
+                      }`}
+                    >
+                      {format === "pptx" && <div className="size-1.5 rounded-full bg-white" />}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-muted-foreground mt-0.5">
+                  <p className="text-[11px] text-muted-foreground leading-relaxed mt-2.5">
                     Editable vector shapes, native text, movable fixtures, and formatted data tables.
-                  </div>
+                  </p>
+                </div>
+                <div className="mt-3 pt-2.5 border-t border-border/50 flex items-center justify-between text-[10px] text-muted-foreground/80 font-mono">
+                  <span>Editable Native Shapes</span>
+                  <span>16:9 Slide Deck</span>
                 </div>
               </button>
             </div>
           </div>
 
-          {/* ── Schedule Column Options ─────────────────────────────────── */}
+          {/* ── 2. PDF Quality & Compression Tier (PDF only) ───────────── */}
+          {format === "pdf" && (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-semibold text-foreground">PDF Quality & File Size</Label>
+                <span className="text-[10px] text-muted-foreground">Flate stream & image compression</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-stretch">
+                {/* Small File */}
+                <button
+                  type="button"
+                  onClick={() => setQuality("small")}
+                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${
+                    quality === "small"
+                      ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                      : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-xs font-semibold text-foreground">Small File</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-mono">
+                        Fast
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground leading-snug mt-1.5">
+                      Max compression for email & chat. Native vectors preserved.
+                    </p>
+                  </div>
+                  <div className="mt-2.5 pt-2 border-t border-border/50 text-[10px] text-muted-foreground/80 font-mono">
+                    1400px • JPEG 72%
+                  </div>
+                </button>
+
+                {/* Balanced (Recommended) */}
+                <button
+                  type="button"
+                  onClick={() => setQuality("balanced")}
+                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${
+                    quality === "balanced"
+                      ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                      : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-xs font-semibold text-foreground">Balanced</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-400 font-medium">
+                        Recommended
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground leading-snug mt-1.5">
+                      Optimal balance of razor-sharp A3 clarity and small size.
+                    </p>
+                  </div>
+                  <div className="mt-2.5 pt-2 border-t border-border/50 text-[10px] text-muted-foreground/80 font-mono">
+                    2000px • JPEG 84%
+                  </div>
+                </button>
+
+                {/* High Quality */}
+                <button
+                  type="button"
+                  onClick={() => setQuality("high")}
+                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${
+                    quality === "high"
+                      ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                      : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-xs font-semibold text-foreground">High Quality</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-mono">
+                        300 DPI+
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground leading-snug mt-1.5">
+                      Full resolution for plotters and fine print production.
+                    </p>
+                  </div>
+                  <div className="mt-2.5 pt-2 border-t border-border/50 text-[10px] text-muted-foreground/80 font-mono">
+                    2800px • JPEG 92%
+                  </div>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* ── 3. Schedule Column Options ───────────────────────────────── */}
           <div className="flex flex-col gap-2">
-            <Label className="text-xs font-semibold">Schedule Column Options</Label>
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <label className="flex items-center gap-2 rounded-md border p-2.5 cursor-pointer hover:bg-muted/30 transition-colors">
+            <Label className="text-xs font-semibold text-foreground">Schedule Column Options</Label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="flex items-center gap-2.5 rounded-xl border border-border/80 bg-card p-2.5 cursor-pointer hover:bg-muted/30 hover:border-border transition-all select-none">
                 <input
                   type="checkbox"
                   checked={includeFinish}
                   onChange={(e) => setIncludeFinish(e.target.checked)}
-                  className="size-3.5 accent-amber-500 rounded"
+                  className="size-4 accent-amber-500 rounded border-border transition-colors cursor-pointer"
                 />
-                <span className="font-medium text-foreground">Include Body Finish</span>
+                <div className="flex flex-col min-w-0">
+                  <span className="text-xs font-medium text-foreground">Include Body Finish</span>
+                  <span className="text-[10px] text-muted-foreground">White, Black, Gold, Custom</span>
+                </div>
               </label>
 
-              <label className="flex items-center gap-2 rounded-md border p-2.5 cursor-pointer hover:bg-muted/30 transition-colors">
+              <label className="flex items-center gap-2.5 rounded-xl border border-border/80 bg-card p-2.5 cursor-pointer hover:bg-muted/30 hover:border-border transition-all select-none">
                 <input
                   type="checkbox"
                   checked={includeCct}
                   onChange={(e) => setIncludeCct(e.target.checked)}
-                  className="size-3.5 accent-amber-500 rounded"
+                  className="size-4 accent-amber-500 rounded border-border transition-colors cursor-pointer"
                 />
-                <span className="font-medium text-foreground">Include CCT</span>
+                <div className="flex flex-col min-w-0">
+                  <span className="text-xs font-medium text-foreground">Include CCT</span>
+                  <span className="text-[10px] text-muted-foreground">Color temperature (e.g. 3000K, 4000K)</span>
+                </div>
               </label>
             </div>
           </div>
 
-          {/* ── Title Block Metadata ────────────────────────────────────── */}
+          {/* ── 4. Title Block & Presentation Metadata ──────────────────── */}
           <div className="flex flex-col gap-2">
-            <Label className="text-xs font-semibold">Title Block & Presentation Metadata</Label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <div className="flex flex-col gap-1">
-                <span className="text-[10px] text-muted-foreground">Client Name</span>
+            <Label className="text-xs font-semibold text-foreground">Title Block & Presentation Metadata</Label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11px] font-medium text-muted-foreground">Client Name</span>
                 <Input
                   value={titleBlock.client}
                   onChange={(e) => setTitleBlock({ ...titleBlock, client: e.target.value })}
                   placeholder="e.g. Acme Corp"
-                  className="h-7 text-xs"
+                  className="h-8 text-xs px-2.5 rounded-lg bg-background border-border/80 focus-visible:ring-1 focus-visible:ring-amber-500"
                 />
               </div>
 
-              <div className="flex flex-col gap-1">
-                <span className="text-[10px] text-muted-foreground">Prepared By</span>
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11px] font-medium text-muted-foreground">Prepared By</span>
                 <Input
                   value={titleBlock.preparedBy}
                   onChange={(e) => setTitleBlock({ ...titleBlock, preparedBy: e.target.value })}
                   placeholder="Lighting Designer"
-                  className="h-7 text-xs"
+                  className="h-8 text-xs px-2.5 rounded-lg bg-background border-border/80 focus-visible:ring-1 focus-visible:ring-amber-500"
                 />
               </div>
 
-              <div className="flex flex-col gap-1">
-                <span className="text-[10px] text-muted-foreground">Revision</span>
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11px] font-medium text-muted-foreground">Revision</span>
                 <Input
                   value={titleBlock.revision}
                   onChange={(e) => setTitleBlock({ ...titleBlock, revision: e.target.value })}
                   placeholder="Rev 1.0"
-                  className="h-7 text-xs"
+                  className="h-8 text-xs px-2.5 rounded-lg bg-background border-border/80 focus-visible:ring-1 focus-visible:ring-amber-500"
                 />
               </div>
             </div>
           </div>
 
-          {/* ── Progress and Feedback Banners ───────────────────────────── */}
+          {/* ── 5. Progress, Feedback & Success Banners ─────────────────── */}
           {isExporting && (
-            <div className="flex flex-col gap-2 rounded-lg border border-amber-300 bg-amber-50/60 p-3">
-              <div className="flex items-center justify-between text-xs font-medium text-amber-900">
+            <div className="flex flex-col gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-3 text-xs">
+              <div className="flex items-center justify-between font-medium text-amber-900 dark:text-amber-200">
                 <span className="flex items-center gap-2">
                   <Loader2Icon className="size-4 animate-spin text-amber-600" />
                   {progressStage}
                 </span>
-                <span>{progressPercent}%</span>
+                <span className="font-mono">{progressPercent}%</span>
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-amber-200">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-amber-500/20">
                 <div
                   className="h-full bg-amber-600 transition-all duration-300 ease-out"
                   style={{ width: `${progressPercent}%` }}
@@ -332,7 +489,7 @@ export function ExportCenterDialog({
           )}
 
           {exportError && (
-            <div className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
+            <div className="flex items-start gap-2.5 rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
               <AlertCircleIcon className="mt-0.5 size-4 shrink-0" />
               <div className="flex-1 leading-relaxed">
                 <strong>Export Error:</strong> {exportError}
@@ -341,30 +498,39 @@ export function ExportCenterDialog({
           )}
 
           {lastExportedBlob && !isExporting && (
-            <div className="flex items-center justify-between rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-900">
-              <div className="flex items-center gap-2 font-medium">
-                <CheckCircle2Icon className="size-4 text-emerald-600 shrink-0" />
-                <span>Generated: {lastExportedBlob.filename}</span>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.08] p-3 text-xs text-foreground">
+              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                <div className="size-6 rounded-md bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                  <CheckCircle2Icon className="size-4" />
+                </div>
+                <div className="flex flex-col min-w-0 flex-1">
+                  <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">Export Complete</span>
+                  <span className="text-xs text-foreground truncate font-mono" title={lastExportedBlob.filename}>
+                    {lastExportedBlob.filename}
+                  </span>
+                </div>
               </div>
               <Button
                 type="button"
-                size="xs"
+                size="sm"
                 variant="outline"
                 onClick={handleDownloadAgain}
-                className="border-emerald-300 bg-white text-emerald-800 hover:bg-emerald-100"
+                className="border-emerald-500/30 bg-background text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10 shrink-0 h-7.5 px-3 text-xs font-medium gap-1.5"
               >
-                Download Again
+                <DownloadIcon className="size-3.5" /> Download Again
               </Button>
             </div>
           )}
         </div>
 
-        <DialogFooter className="mt-1">
+        {/* ── Dialog Footer ────────────────────────────────────────────── */}
+        <DialogFooter className="pt-4 border-t border-border/60 flex flex-row items-center justify-end gap-2.5">
           <Button
             type="button"
             variant="outline"
             onClick={() => setOpen(false)}
             disabled={isExporting}
+            className="h-8.5 px-3.5 text-xs font-medium"
           >
             Close
           </Button>
@@ -372,18 +538,18 @@ export function ExportCenterDialog({
             type="button"
             onClick={handleStartExport}
             disabled={isExporting}
-            className="gap-1.5"
+            className="h-8.5 px-4 text-xs font-medium gap-1.5 bg-amber-500 hover:bg-amber-600 text-white shadow-xs"
           >
             {isExporting ? (
               <>
-                <Loader2Icon className="size-4 animate-spin" /> Generating...
+                <Loader2Icon className="size-3.5 animate-spin" /> Generating...
               </>
             ) : (
               <>
                 {format === "pptx" ? (
-                  <PresentationIcon className="size-4" />
+                  <PresentationIcon className="size-3.5" />
                 ) : (
-                  <FileTextIcon className="size-4" />
+                  <FileTextIcon className="size-3.5" />
                 )}
                 Export {format.toUpperCase()}
               </>

@@ -11,7 +11,7 @@
  */
 
 import { roundPlanCoord } from "@/lib/editor/geometry";
-import type { AreaShape } from "@/lib/editor/types";
+import type { AreaPoint, AreaShape } from "@/lib/editor/area-types";
 import type { FixtureInstance } from "@/lib/editor/types";
 import type { AlignmentGuide, AlignmentGuideType } from "@/lib/editor/snapping";
 
@@ -149,10 +149,12 @@ function extractLineSnapTargets(
     if (area.type === "line") {
       const p1 = area.points?.[0] ?? { x: area.x, y: area.y };
       const p2 = area.points?.[1] ?? { x: area.x + area.width, y: area.y + area.height };
+      const pMid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
 
       targetPoints.push(
         { x: p1.x, y: p1.y, type: "endpoint", label: "Line Endpoint" },
         { x: p2.x, y: p2.y, type: "endpoint", label: "Line Endpoint" },
+        { x: pMid.x, y: pMid.y, type: "endpoint", label: "Line Midpoint" },
       );
 
       const minY = Math.min(p1.y, p2.y);
@@ -163,10 +165,12 @@ function extractLineSnapTargets(
       linesX.push(
         { x: p1.x, yMin: minY, yMax: maxY, type: "vertex", targetType: "endpoint" },
         { x: p2.x, yMin: minY, yMax: maxY, type: "vertex", targetType: "endpoint" },
+        { x: pMid.x, yMin: minY, yMax: maxY, type: "center-x", targetType: "endpoint" },
       );
       linesY.push(
         { y: p1.y, xMin: minX, xMax: maxX, type: "vertex", targetType: "endpoint" },
         { y: p2.y, xMin: minX, xMax: maxX, type: "vertex", targetType: "endpoint" },
+        { y: pMid.y, xMin: minX, xMax: maxX, type: "center-y", targetType: "endpoint" },
       );
 
       segments.push({
@@ -453,6 +457,222 @@ export function snapLinePoint(options: SnapLinePointOptions): SnapLinePointResul
     snappedX: didSnapX,
     snappedY: didSnapY,
     snapTargetType,
+  };
+}
+
+export interface SnapLineMoveOptions {
+  line: AreaShape;
+  dx: number;
+  dy: number;
+  fixtures?: readonly FixtureInstance[];
+  staticAreas?: readonly AreaShape[];
+  toleranceScreenPx?: number;
+  planPerPixel?: number;
+  snapEnabled?: boolean;
+}
+
+export interface SnapLineMoveResult {
+  effectiveDx: number;
+  effectiveDy: number;
+  points: AreaPoint[];
+  guides: AlignmentGuide[];
+  snappedX: boolean;
+  snappedY: boolean;
+}
+
+/**
+ * Computes magnetic snapping and temporary alignment guides when translating/moving an entire line.
+ * Tests endpoints and midpoint of the moving line against static fixtures, other lines, rectangles, and polygons.
+ * Rigidly moves both endpoints by the exact same delta (effectiveDx, effectiveDy), completely preserving line length and angle.
+ */
+export function snapLineMove(options: SnapLineMoveOptions): SnapLineMoveResult {
+  const {
+    line,
+    dx,
+    dy,
+    fixtures = [],
+    staticAreas = [],
+    toleranceScreenPx = 8,
+    planPerPixel = 1,
+    snapEnabled = true,
+  } = options;
+
+  const p0 = line.points?.[0] ?? { x: line.x, y: line.y };
+  const p1 = line.points?.[1] ?? { x: line.x + line.width, y: line.y + line.height };
+
+  if (!snapEnabled) {
+    const moved = [
+      { x: roundPlanCoord(p0.x + dx), y: roundPlanCoord(p0.y + dy) },
+      { x: roundPlanCoord(p1.x + dx), y: roundPlanCoord(p1.y + dy) },
+    ];
+    return {
+      effectiveDx: dx,
+      effectiveDy: dy,
+      points: moved,
+      guides: [],
+      snappedX: false,
+      snappedY: false,
+    };
+  }
+
+  const pc = { x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2 };
+  const tolerancePlan = Math.max(0.01, toleranceScreenPx * (planPerPixel > 0 ? planPerPixel : 1));
+  const linePad = 40 * (planPerPixel > 0 ? planPerPixel : 1);
+
+  // Targets from static fixtures and other areas, excluding this moving line
+  const { targetPoints, linesX, linesY } = extractLineSnapTargets(
+    fixtures,
+    staticAreas,
+    undefined,
+    line.id,
+  );
+
+  // Candidate points of the moving line shifted by raw (dx, dy)
+  const cand0 = { x: p0.x + dx, y: p0.y + dy };
+  const cand1 = { x: p1.x + dx, y: p1.y + dy };
+  const candC = { x: pc.x + dx, y: pc.y + dy };
+  const candidates = [
+    { pt: cand0, orig: p0, label: "start" },
+    { pt: cand1, orig: p1, label: "end" },
+    { pt: candC, orig: pc, label: "center" },
+  ];
+
+  // 1. Direct 2D point snapping (e.g. snapping start/end/midpoint directly onto a fixture or endpoint)
+  let bestDist = tolerancePlan;
+  let best2DPair: { cand: (typeof candidates)[0]; target: TargetPoint } | null = null;
+
+  for (const c of candidates) {
+    for (const tp of targetPoints) {
+      const dist = Math.hypot(tp.x - c.pt.x, tp.y - c.pt.y);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        best2DPair = { cand: c, target: tp };
+      }
+    }
+  }
+
+  if (best2DPair) {
+    const shiftX = best2DPair.target.x - best2DPair.cand.orig.x;
+    const shiftY = best2DPair.target.y - best2DPair.cand.orig.y;
+    const effectiveDx = shiftX;
+    const effectiveDy = shiftY;
+
+    const points = [
+      { x: roundPlanCoord(p0.x + effectiveDx), y: roundPlanCoord(p0.y + effectiveDy) },
+      { x: roundPlanCoord(p1.x + effectiveDx), y: roundPlanCoord(p1.y + effectiveDy) },
+    ];
+
+    const guides: AlignmentGuide[] = [
+      {
+        id: `line-move-snap-vx-${roundPlanCoord(best2DPair.target.x)}`,
+        axis: "x",
+        type: "vertex",
+        coordinate: roundPlanCoord(best2DPair.target.x),
+        x1: roundPlanCoord(best2DPair.target.x),
+        y1: roundPlanCoord(Math.min(points[0].y, points[1].y, best2DPair.target.y) - linePad),
+        x2: roundPlanCoord(best2DPair.target.x),
+        y2: roundPlanCoord(Math.max(points[0].y, points[1].y, best2DPair.target.y) + linePad),
+      },
+      {
+        id: `line-move-snap-vy-${roundPlanCoord(best2DPair.target.y)}`,
+        axis: "y",
+        type: "vertex",
+        coordinate: roundPlanCoord(best2DPair.target.y),
+        x1: roundPlanCoord(Math.min(points[0].x, points[1].x, best2DPair.target.x) - linePad),
+        y1: roundPlanCoord(best2DPair.target.y),
+        x2: roundPlanCoord(Math.max(points[0].x, points[1].x, best2DPair.target.x) + linePad),
+        y2: roundPlanCoord(best2DPair.target.y),
+      },
+    ];
+
+    return {
+      effectiveDx,
+      effectiveDy,
+      points,
+      guides,
+      snappedX: true,
+      snappedY: true,
+    };
+  }
+
+  // 2. Orthogonal Snap (Independent X and Y alignment)
+  let bestDeltaX = tolerancePlan;
+  let chosenDeltaX = 0;
+  let matchedLineX: TargetLineX | null = null;
+  let didSnapX = false;
+
+  for (const c of candidates) {
+    for (const lx of linesX) {
+      const delta = Math.abs(lx.x - c.pt.x);
+      if (delta <= bestDeltaX) {
+        bestDeltaX = delta;
+        chosenDeltaX = lx.x - c.pt.x;
+        matchedLineX = lx;
+        didSnapX = true;
+      }
+    }
+  }
+
+  let bestDeltaY = tolerancePlan;
+  let chosenDeltaY = 0;
+  let matchedLineY: TargetLineY | null = null;
+  let didSnapY = false;
+
+  for (const c of candidates) {
+    for (const ly of linesY) {
+      const delta = Math.abs(ly.y - c.pt.y);
+      if (delta <= bestDeltaY) {
+        bestDeltaY = delta;
+        chosenDeltaY = ly.y - c.pt.y;
+        matchedLineY = ly;
+        didSnapY = true;
+      }
+    }
+  }
+
+  const effectiveDx = dx + chosenDeltaX;
+  const effectiveDy = dy + chosenDeltaY;
+
+  const points = [
+    { x: roundPlanCoord(p0.x + effectiveDx), y: roundPlanCoord(p0.y + effectiveDy) },
+    { x: roundPlanCoord(p1.x + effectiveDx), y: roundPlanCoord(p1.y + effectiveDy) },
+  ];
+
+  const guides: AlignmentGuide[] = [];
+
+  if (didSnapX && matchedLineX) {
+    guides.push({
+      id: `line-move-x-${roundPlanCoord(matchedLineX.x)}`,
+      axis: "x",
+      type: matchedLineX.type,
+      coordinate: roundPlanCoord(matchedLineX.x),
+      x1: roundPlanCoord(matchedLineX.x),
+      y1: roundPlanCoord(Math.min(points[0].y, points[1].y, matchedLineX.yMin) - linePad),
+      x2: roundPlanCoord(matchedLineX.x),
+      y2: roundPlanCoord(Math.max(points[0].y, points[1].y, matchedLineX.yMax) + linePad),
+    });
+  }
+
+  if (didSnapY && matchedLineY) {
+    guides.push({
+      id: `line-move-y-${roundPlanCoord(matchedLineY.y)}`,
+      axis: "y",
+      type: matchedLineY.type,
+      coordinate: roundPlanCoord(matchedLineY.y),
+      x1: roundPlanCoord(Math.min(points[0].x, points[1].x, matchedLineY.xMin) - linePad),
+      y1: roundPlanCoord(matchedLineY.y),
+      x2: roundPlanCoord(Math.max(points[0].x, points[1].x, matchedLineY.xMax) + linePad),
+      y2: roundPlanCoord(matchedLineY.y),
+    });
+  }
+
+  return {
+    effectiveDx,
+    effectiveDy,
+    points,
+    guides,
+    snappedX: didSnapX,
+    snappedY: didSnapY,
   };
 }
 

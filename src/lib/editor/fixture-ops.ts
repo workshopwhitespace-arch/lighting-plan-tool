@@ -52,11 +52,14 @@ export function createFixtureFromCatalog(
   options?: CreateFixtureOptions,
 ): FixtureInstance {
   const color = assignedColor?.hex ?? DEFAULT_PALETTE_COLOR.hex;
+  const wattage = resolveCatalogWattage(entry, options?.wattage);
+  const wattageLabel = (entry as { wattageLabels?: Record<number, string> }).wattageLabels?.[wattage];
   return {
     id,
     typeId: entry.id,
     model: entry.model,
-    wattage: resolveCatalogWattage(entry, options?.wattage),
+    wattage,
+    ...(wattageLabel ? { wattageLabel } : {}),
     finish: options?.finish?.trim() || "White",
     cct: options?.cct?.trim() || "3000K",
     color,
@@ -332,6 +335,9 @@ export function getFixtureHalfDimensions(
     case "laser_blade":
       base = { halfWidth: 16, halfHeight: 5.5, width: 32, height: 11 };
       break;
+    case "belt_light":
+      base = { halfWidth: 15, halfHeight: 6, width: 30, height: 12 };
+      break;
     case "point":
       base = { halfWidth: 0, halfHeight: 0, width: 0, height: 0 };
       break;
@@ -581,4 +587,55 @@ export function distributeFixtures(
 
     return changed ? { fixtures } : doc;
   }
+}
+
+/**
+ * Rotates the specified fixtures around their respective centers by delta degrees.
+ * Clamps result into [0, 360).
+ */
+export function rotateFixtures(
+  doc: EditorDoc,
+  ids: readonly FixtureId[],
+  deltaDegrees: number,
+): EditorDoc {
+  if (ids.length === 0) {
+    return doc;
+  }
+  const idSet = new Set(ids);
+  return mapFixtures(doc, idSet, (fixture) => {
+    const currentRot = fixture.rotation ?? 0;
+    const nextRot = ((Math.round(currentRot + deltaDegrees) % 360) + 360) % 360;
+    if (nextRot === (fixture.rotation ?? 0)) {
+      return fixture;
+    }
+    return {
+      ...fixture,
+      rotation: nextRot,
+    };
+  });
+}
+
+/**
+ * Sets the exact rotation angle for the specified fixtures.
+ * Clamps result into [0, 360).
+ */
+export function setFixturesRotation(
+  doc: EditorDoc,
+  ids: readonly FixtureId[],
+  degrees: number,
+): EditorDoc {
+  if (ids.length === 0) {
+    return doc;
+  }
+  const idSet = new Set(ids);
+  const nextRot = ((Math.round(degrees) % 360) + 360) % 360;
+  return mapFixtures(doc, idSet, (fixture) => {
+    if ((fixture.rotation ?? 0) === nextRot) {
+      return fixture;
+    }
+    return {
+      ...fixture,
+      rotation: nextRot,
+    };
+  });
 }

@@ -13,7 +13,7 @@ import {
   zoomAt,
   type Viewport,
 } from "@/lib/editor/geometry";
-import { moveFixtures } from "@/lib/editor/fixture-ops";
+import { moveFixtures, updateFixture } from "@/lib/editor/fixture-ops";
 import {
   createAreaId,
   getAreaBounds,
@@ -25,7 +25,7 @@ import {
   snapPointToAreaShapes,
   snapPolygonMoveToAreaShapes,
 } from "@/lib/editor/area-snapping";
-import { snapLinePoint } from "@/lib/editor/line-snapping";
+import { snapLinePoint, snapLineMove } from "@/lib/editor/line-snapping";
 import {
   computeSnapAndGuides,
   type AlignmentGuide,
@@ -204,6 +204,18 @@ interface MovePlanDrag {
   moved: boolean;
 }
 
+interface RotateFixtureDrag {
+  kind: "rotate-fixture";
+  fixtureId: FixtureId;
+  centerX: number;
+  centerY: number;
+  rect: DOMRect;
+  baseDoc: EditorDoc;
+  initialRotation: number;
+  currentRotation: number;
+  moved: boolean;
+}
+
 type Drag =
   | MoveDrag
   | MoveAreaDrag
@@ -214,6 +226,7 @@ type Drag =
   | LineHandleDrag
   | ResizePlanDrag
   | MovePlanDrag
+  | RotateFixtureDrag
   | CropDrag
   | PanDrag
   | MarqueeDrag;
@@ -342,7 +355,7 @@ export function PlanCanvas({
   const dragRef = React.useRef<Drag | null>(null);
   const spaceRef = React.useRef(false);
   const rafIdRef = React.useRef<number | null>(null);
-  const pendingMoveRef = React.useRef<{ clientX: number; clientY: number } | null>(null);
+  const pendingMoveRef = React.useRef<{ clientX: number; clientY: number; shiftKey?: boolean } | null>(null);
 
   React.useEffect(() => {
     return () => {
@@ -761,6 +774,26 @@ export function PlanCanvas({
         tryCapture(svg, event.pointerId);
         return;
       }
+      if (handle === "fixture-rotate") {
+        const fixtureId = handleTarget.getAttribute("data-fixture-id") as FixtureId | null;
+        const targetFixture = fixtureId ? doc.fixtures.find((f) => f.id === fixtureId) : null;
+        if (targetFixture) {
+          beginInteraction();
+          dragRef.current = {
+            kind: "rotate-fixture",
+            fixtureId: targetFixture.id,
+            centerX: targetFixture.x,
+            centerY: targetFixture.y,
+            rect,
+            baseDoc: doc,
+            initialRotation: targetFixture.rotation ?? 0,
+            currentRotation: targetFixture.rotation ?? 0,
+            moved: false,
+          };
+          tryCapture(svg, event.pointerId);
+          return;
+        }
+      }
     }
 
     // Plan resize handle click on the floor plan takes top priority when plan is selected
@@ -973,7 +1006,7 @@ export function PlanCanvas({
   };
 
   const processPointerMove = React.useCallback(
-    (clientX: number, clientY: number) => {
+    (clientX: number, clientY: number, shiftKey?: boolean) => {
       const drag = dragRef.current;
 
       if (!drag) {
@@ -1193,12 +1226,18 @@ export function PlanCanvas({
             previewInteraction(nextDoc);
             setActiveGuides(moved.guides);
           } else if (drag.initialArea.type === "line" && drag.initialArea.points) {
-            const movedPoints = drag.initialArea.points.map((p) => ({
-              x: p.x + rawDx,
-              y: p.y + rawDy,
-            }));
-            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, { points: movedPoints });
+            const moved = snapLineMove({
+              line: drag.initialArea,
+              dx: rawDx,
+              dy: rawDy,
+              fixtures: drag.baseDoc.fixtures ?? [],
+              staticAreas: drag.baseDoc.areas ?? [],
+              planPerPixel,
+              snapEnabled,
+            });
+            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, { points: moved.points });
             previewInteraction(nextDoc);
+            setActiveGuides(moved.guides);
           }
         }
         return;
@@ -1359,6 +1398,21 @@ export function PlanCanvas({
         return;
       }
 
+      if (drag.kind === "rotate-fixture") {
+        drag.moved = true;
+        const planPoint = clientToPlan(clientX, clientY, drag.rect, viewport);
+        const angleRad = Math.atan2(planPoint.y - drag.centerY, planPoint.x - drag.centerX);
+        let deg = Math.round(((angleRad + Math.PI / 2) * 180) / Math.PI);
+        deg = ((deg % 360) + 360) % 360;
+        if (shiftKey) {
+          deg = (Math.round(deg / 15) * 15) % 360;
+        }
+        drag.currentRotation = deg;
+        const nextDoc = updateFixture(drag.baseDoc, drag.fixtureId, { rotation: deg });
+        previewInteraction(nextDoc);
+        return;
+      }
+
       if (drag.kind === "move") {
         if (
           Math.abs(clientX - drag.startX) > 2 ||
@@ -1444,7 +1498,11 @@ export function PlanCanvas({
   );
 
   const onPointerMove = (event: React.PointerEvent<SVGSVGElement>) => {
-    pendingMoveRef.current = { clientX: event.clientX, clientY: event.clientY };
+    pendingMoveRef.current = {
+      clientX: event.clientX,
+      clientY: event.clientY,
+      shiftKey: event.shiftKey,
+    };
     if (rafIdRef.current === null) {
       rafIdRef.current = requestAnimationFrame(() => {
         rafIdRef.current = null;
@@ -1452,6 +1510,7 @@ export function PlanCanvas({
           processPointerMove(
             pendingMoveRef.current.clientX,
             pendingMoveRef.current.clientY,
+            pendingMoveRef.current.shiftKey,
           );
         }
       });
@@ -1474,6 +1533,17 @@ export function PlanCanvas({
       // Pointer capture may already be released.
     }
     if (!drag) {
+      return;
+    }
+
+    if (drag.kind === "rotate-fixture") {
+      if (cancelled || !drag.moved) {
+        cancelInteraction();
+      } else {
+        const nextDoc = updateFixture(drag.baseDoc, drag.fixtureId, { rotation: drag.currentRotation });
+        previewInteraction(nextDoc);
+        commitInteraction();
+      }
       return;
     }
 
@@ -1651,23 +1721,43 @@ export function PlanCanvas({
             commitInteraction();
           }
         } else if (drag.initialArea.type === "line" && drag.initialArea.points) {
-          const movedPoints = drag.initialArea.points.map((p) => ({
-            x: p.x + rawDx,
-            y: p.y + rawDy,
-          }));
-          const minX = Math.min(movedPoints[0].x, movedPoints[1].x);
-          const minY = Math.min(movedPoints[0].y, movedPoints[1].y);
-          const width = Math.abs(movedPoints[0].x - movedPoints[1].x);
-          const height = Math.abs(movedPoints[0].y - movedPoints[1].y);
-          const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, {
-            points: movedPoints,
-            x: minX,
-            y: minY,
-            width,
-            height,
+          const moved = snapLineMove({
+            line: drag.initialArea,
+            dx: rawDx,
+            dy: rawDy,
+            fixtures: drag.baseDoc.fixtures ?? [],
+            staticAreas: drag.baseDoc.areas ?? [],
+            planPerPixel,
+            snapEnabled,
           });
-          previewInteraction(nextDoc);
-          commitInteraction();
+          const minX = Math.min(moved.points[0].x, moved.points[1].x);
+          const minY = Math.min(moved.points[0].y, moved.points[1].y);
+          const width = Math.abs(moved.points[0].x - moved.points[1].x);
+          const height = Math.abs(moved.points[0].y - moved.points[1].y);
+          const hasChanged =
+            minX !== drag.initialArea.x ||
+            minY !== drag.initialArea.y ||
+            width !== drag.initialArea.width ||
+            height !== drag.initialArea.height ||
+            moved.points.some(
+              (p, idx) =>
+                !drag.initialArea.points?.[idx] ||
+                p.x !== drag.initialArea.points[idx].x ||
+                p.y !== drag.initialArea.points[idx].y,
+            );
+          if (!hasChanged) {
+            cancelInteraction();
+          } else {
+            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, {
+              points: moved.points,
+              x: minX,
+              y: minY,
+              width,
+              height,
+            });
+            previewInteraction(nextDoc);
+            commitInteraction();
+          }
         } else {
           cancelInteraction();
         }
@@ -2685,6 +2775,78 @@ export function PlanCanvas({
             />
           ))}
         </g>
+
+        {/* Interactive Fixture Rotation Handle (when a single fixture is selected) */}
+        {selection.length === 1 && tool === "select" && !planLocked && (() => {
+          const sf = doc.fixtures.find((f) => f.id === selection[0]);
+          if (!sf) return null;
+          const zoomScale = viewport.width / Math.max(1, editor.containerSize.width || 1000);
+          const stemLength = Math.max(22, 24 * zoomScale);
+          const handleR = Math.max(4.5, 4.5 * zoomScale);
+          const hX = sf.x;
+          const hY = sf.y - stemLength;
+          return (
+            <g data-testid={`fixture-rotate-overlay-${sf.id}`} className="select-none">
+              {/* Connecting Stem */}
+              <line
+                x1={sf.x}
+                y1={sf.y - 12}
+                x2={hX}
+                y2={hY}
+                stroke="#F59E0B"
+                strokeWidth={1.5}
+                strokeDasharray="2 2"
+                vectorEffect="non-scaling-stroke"
+                pointerEvents="none"
+              />
+              {/* Handle target */}
+              <g
+                data-handle="fixture-rotate"
+                data-fixture-id={sf.id}
+                style={{ cursor: "grab" }}
+              >
+                {/* Expanded hit area */}
+                <circle cx={hX} cy={hY} r={handleR + 6} fill="transparent" />
+                {/* Visible handle circle */}
+                <circle
+                  data-testid="fixture-rotate-handle"
+                  cx={hX}
+                  cy={hY}
+                  r={handleR}
+                  fill="#FFFFFF"
+                  stroke="#F59E0B"
+                  strokeWidth={2}
+                  vectorEffect="non-scaling-stroke"
+                />
+              </g>
+              {/* Angle Readout Badge when rotated */}
+              {sf.rotation !== undefined && sf.rotation !== 0 && (
+                <g pointerEvents="none">
+                  <rect
+                    x={hX - 16 * zoomScale}
+                    y={hY - 18 * zoomScale}
+                    width={32 * zoomScale}
+                    height={14 * zoomScale}
+                    rx={3 * zoomScale}
+                    fill="#0F172A"
+                    fillOpacity={0.88}
+                  />
+                  <text
+                    x={hX}
+                    y={hY - 8 * zoomScale}
+                    textAnchor="middle"
+                    fill="#FFFFFF"
+                    fontSize={8.5 * zoomScale}
+                    fontWeight="bold"
+                    fontFamily="monospace"
+                  >
+                    {`${sf.rotation}°`}
+                  </text>
+                </g>
+              )}
+            </g>
+          );
+        })()}
 
         {/* Smart Alignment Guides (active during drag or placement) */}
         {activeGuides.length > 0 && (

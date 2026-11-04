@@ -35,7 +35,6 @@ import {
 } from "@/components/ui/table";
 import { FixtureSymbol } from "@/components/editor/fixture-symbol";
 import { FixtureImage } from "@/components/fixtures/fixture-image";
-import { FixtureRecoveryDialog } from "@/components/fixtures/fixture-recovery-dialog";
 import { useFixtureLibrary } from "@/hooks/use-fixture-library";
 import {
   handleFixtureImageError,
@@ -43,7 +42,6 @@ import {
   useFixtureImages,
 } from "@/hooks/use-fixture-images";
 import {
-  DEFAULT_FIXTURE_SERIES,
   FIXTURE_SERIES,
   formatWattages,
   SYMBOL_OPTIONS,
@@ -51,24 +49,35 @@ import {
   type FixtureSeries,
 } from "@/lib/fixtures/library";
 import {
+  formatWattagesWithLabels,
+  parseWattageInput,
+} from "@/lib/fixtures/wattage";
+import {
+  subscribeToSyncStatus,
+  getSyncStatusSnapshot,
+  enqueueFixtureSync,
+} from "@/lib/fixtures/fixture-image-sync-queue";
+import {
   deleteFixtureImage,
   getFixtureImage,
   saveFixtureImage,
   validateFixtureImageFile,
 } from "@/lib/fixtures/fixture-images";
-import { syncFixtureToCloud } from "@/lib/repositories/fixtures-repository";
 import { deleteFixtureImageFromCloud } from "@/lib/supabase/storage";
 import type { FixtureInstance, SymbolType } from "@/lib/editor/types";
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
+  CheckCircle2Icon,
   ChevronDownIcon,
-  CloudUploadIcon,
+  CloudOffIcon,
   CopyIcon,
   EditIcon,
   FilterIcon,
   ImageIcon,
+  LaptopIcon,
   LightbulbIcon,
+  Loader2Icon,
   PlusIcon,
   SearchIcon,
   Trash2Icon,
@@ -76,23 +85,25 @@ import {
   XIcon,
 } from "lucide-react";
 
-const WATTAGE_PRESETS = [3, 5, 7, 9, 12, 15, 18, 24, 30, 36, 40, 50] as const;
+const WATTAGE_PRESETS = [3, 7, 9, 12, 18, 24] as const;
 
 /** Neutral colour used for library symbol previews (drawing colour is editor-side). */
 const LIBRARY_SYMBOL_COLOR = "#475569";
 
 interface FixtureFormState {
   model: string;
-  series: FixtureSeries;
-  symbol: SymbolType;
+  series: FixtureSeries | "";
+  symbol: SymbolType | "";
   wattages: number[];
+  wattageLabels: Record<number, string>;
 }
 
 const DEFAULT_FORM_STATE: FixtureFormState = {
   model: "",
-  series: DEFAULT_FIXTURE_SERIES,
-  symbol: "downlight",
-  wattages: [7],
+  series: "",
+  symbol: "",
+  wattages: [],
+  wattageLabels: {},
 };
 
 function MiniSymbol({ symbol }: { symbol: SymbolType }) {
@@ -119,12 +130,6 @@ function MiniSymbol({ symbol }: { symbol: SymbolType }) {
   );
 }
 
-function sortWattages(values: readonly number[]): number[] {
-  return Array.from(new Set(values))
-    .filter((value) => Number.isFinite(value) && value > 0)
-    .sort((a, b) => a - b);
-}
-
 export function FixturesView() {
   const {
     fixtures,
@@ -140,10 +145,15 @@ export function FixturesView() {
   React.useEffect(() => {
     if (typeof window !== "undefined") {
       (window as unknown as { __runFixtureImageSync?: () => Promise<unknown> }).__runFixtureImageSync = async () => {
-        const { repairAndSyncAllFixtureImages } = await import(
-          "@/lib/repositories/fixtures-repository"
-        );
-        return await repairAndSyncAllFixtureImages();
+        try {
+          const { repairAndSyncAllFixtureImages } = await import(
+            "@/lib/repositories/fixtures-repository"
+          );
+          return await repairAndSyncAllFixtureImages();
+        } catch (err) {
+          console.warn("Fixture image sync error:", err);
+          return null;
+        }
       };
     }
   }, []);
@@ -161,8 +171,15 @@ export function FixturesView() {
     Record<string, number>
   >({});
 
+  // Cloud sync status snapshot
+  const syncSnapshot = React.useSyncExternalStore(
+    subscribeToSyncStatus,
+    getSyncStatusSnapshot,
+    getSyncStatusSnapshot,
+  );
+  const syncStatus = syncSnapshot.status;
+
   // Dialog states
-  const [syncDialogOpen, setSyncDialogOpen] = React.useState(false);
   const [addDialogOpen, setAddDialogOpen] = React.useState(false);
   const [editFixture, setEditFixture] = React.useState<FixtureLibraryEntry | null>(
     null,
@@ -220,7 +237,8 @@ export function FixturesView() {
       model: entry.model,
       series: entry.series,
       symbol: entry.symbol,
-      wattages: sortWattages(entry.wattages),
+      wattages: [...entry.wattages],
+      wattageLabels: entry.wattageLabels ? { ...entry.wattageLabels } : {},
     });
     setImagePreviewUrl(resolveFixtureImageUrl(entry, images));
     setEditFixture(entry);
@@ -235,25 +253,41 @@ export function FixturesView() {
   const toggleWattage = (wattage: number) => {
     setForm((current) => {
       const has = current.wattages.includes(wattage);
+      if (has) {
+        const nextLabels = { ...current.wattageLabels };
+        delete nextLabels[wattage];
+        return {
+          ...current,
+          wattages: current.wattages.filter((value) => value !== wattage),
+          wattageLabels: nextLabels,
+        };
+      }
       return {
         ...current,
-        wattages: has
-          ? current.wattages.filter((value) => value !== wattage)
-          : sortWattages([...current.wattages, wattage]),
+        wattages: [...current.wattages, wattage],
       };
     });
   };
 
   const addCustomWattage = () => {
-    const parsed = Number(customWattage);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      setFormError("Enter a wattage greater than 0.");
+    const parsed = parseWattageInput(customWattage);
+    if (!parsed) {
+      setFormError("Enter a valid wattage (e.g. 14W or 7x2W).");
       return;
     }
-    setForm((current) => ({
-      ...current,
-      wattages: sortWattages([...current.wattages, Math.round(parsed * 100) / 100]),
-    }));
+    setForm((current) => {
+      const has = current.wattages.includes(parsed.total);
+      const nextWattages = has ? current.wattages : [...current.wattages, parsed.total];
+      const nextLabels = { ...current.wattageLabels };
+      if (parsed.isMultiplication) {
+        nextLabels[parsed.total] = parsed.label;
+      }
+      return {
+        ...current,
+        wattages: nextWattages,
+        wattageLabels: nextLabels,
+      };
+    });
     setCustomWattage("");
     setFormError(null);
   };
@@ -290,6 +324,14 @@ export function FixturesView() {
       setFormError("Model name is required.");
       return false;
     }
+    if (!form.series) {
+      setFormError("Please select a series.");
+      return false;
+    }
+    if (!form.symbol) {
+      setFormError("Please select a symbol.");
+      return false;
+    }
     if (form.wattages.length === 0) {
       setFormError("Select at least one wattage variant.");
       return false;
@@ -308,18 +350,22 @@ export function FixturesView() {
     setFormError(null);
     try {
       const created = await addFixture({
-        series: form.series,
+        series: form.series as FixtureSeries,
         model: form.model.trim(),
-        wattages: sortWattages(form.wattages),
-        symbol: form.symbol,
+        wattages: form.wattages,
+        wattageLabels:
+          Object.keys(form.wattageLabels).length > 0
+            ? form.wattageLabels
+            : undefined,
+        symbol: form.symbol as SymbolType,
       });
 
       if (imageFile) {
         try {
           await saveFixtureImage(created.id, imageFile, imageFile.type, form.model.trim());
           await refreshImages();
-          // Immediately sync with Supabase Cloud now that the local image is stored
-          await syncFixtureToCloud(created);
+          // Background upload to Supabase cloud storage & database
+          enqueueFixtureSync(created.id, "upsert");
         } catch (error) {
           setImageError(
             error instanceof Error
@@ -351,13 +397,18 @@ export function FixturesView() {
       series: FixtureSeries;
       model: string;
       wattages: number[];
+      wattageLabels?: Record<number, string>;
       symbol: SymbolType;
       imageUrl?: string;
     } = {
-      series: form.series,
+      series: form.series as FixtureSeries,
       model: form.model.trim(),
-      wattages: sortWattages(form.wattages),
-      symbol: form.symbol,
+      wattages: form.wattages,
+      wattageLabels:
+        Object.keys(form.wattageLabels).length > 0
+          ? form.wattageLabels
+          : undefined,
+      symbol: form.symbol as SymbolType,
     };
 
     if (imageRemoved && !imageFile) {
@@ -423,7 +474,7 @@ export function FixturesView() {
       if (blob) {
         await saveFixtureImage(duplicated.id, blob, blob.type, duplicated.model);
         await refreshImages();
-        await syncFixtureToCloud(duplicated);
+        enqueueFixtureSync(duplicated.id, "upsert");
       }
     } catch (error) {
       console.warn("Could not copy fixture image:", error);
@@ -475,7 +526,7 @@ export function FixturesView() {
           fixture.family.toLowerCase().includes(query) ||
           fixture.description.toLowerCase().includes(query) ||
           fixture.symbol.toLowerCase().includes(query) ||
-          formatWattages(fixture.wattages).toLowerCase().includes(query);
+          formatWattages(fixture.wattages, fixture.wattageLabels).toLowerCase().includes(query);
         if (!match) return false;
       }
 
@@ -574,16 +625,36 @@ export function FixturesView() {
         </div>
 
         <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setSyncDialogOpen(true)}
-            className="text-xs w-full sm:w-auto gap-1.5"
+          <div
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border bg-card text-xs font-medium"
+            role="status"
+            aria-label={`Sync status: ${syncStatus}`}
           >
-            <CloudUploadIcon className="size-3.5 text-primary" />
-            Sync & Recover Images
-          </Button>
+            {syncStatus === "syncing" && (
+              <>
+                <Loader2Icon className="size-3.5 animate-spin text-amber-500" />
+                <span className="text-muted-foreground">Syncing...</span>
+              </>
+            )}
+            {syncStatus === "synced" && (
+              <>
+                <CheckCircle2Icon className="size-3.5 text-emerald-600" />
+                <span className="text-emerald-700">Synced</span>
+              </>
+            )}
+            {syncStatus === "failed" && (
+              <>
+                <CloudOffIcon className="size-3.5 text-rose-500" />
+                <span className="text-rose-600">Sync Failed</span>
+              </>
+            )}
+            {syncStatus === "local" && (
+              <>
+                <LaptopIcon className="size-3.5 text-muted-foreground" />
+                <span className="text-muted-foreground">Local Mode</span>
+              </>
+            )}
+          </div>
           <Button type="button" size="sm" onClick={openAdd} className="text-xs w-full sm:w-auto">
             <PlusIcon className="size-4" /> Add Fixture
           </Button>
@@ -677,38 +748,43 @@ export function FixturesView() {
                           </Badge>
                         </TableCell>
                         <TableCell className="text-xs font-medium">
-                          {fixture.wattages.length > 0 ? (
-                            <Select
-                              value={String(
-                                selectedTableWattages[fixture.id] ?? fixture.wattages[0],
-                              )}
-                              onValueChange={(value) =>
-                                setSelectedTableWattages((current) => ({
-                                  ...current,
-                                  [fixture.id]: Number(value),
-                                }))
-                              }
-                            >
-                              <SelectTrigger
-                                size="sm"
-                                className="h-7 w-24 text-xs font-medium tabular-nums"
-                                aria-label={`Wattage for ${fixture.model}`}
+                          {fixture.wattages.length > 0 ? (() => {
+                            const selectedVal = selectedTableWattages[fixture.id];
+                            const activeWattage =
+                              selectedVal !== undefined && fixture.wattages.includes(selectedVal)
+                                ? selectedVal
+                                : fixture.wattages[0];
+                            return (
+                              <Select
+                                value={activeWattage !== undefined ? String(activeWattage) : undefined}
+                                onValueChange={(value) =>
+                                  setSelectedTableWattages((current) => ({
+                                    ...current,
+                                    [fixture.id]: Number(value),
+                                  }))
+                                }
                               >
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {fixture.wattages.map((wattage) => (
-                                  <SelectItem
-                                    key={wattage}
-                                    value={String(wattage)}
-                                    className="text-xs tabular-nums"
-                                  >
-                                    {wattage} W
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          ) : (
+                                <SelectTrigger
+                                  size="sm"
+                                  className="h-7 w-24 text-xs font-medium tabular-nums"
+                                  aria-label={`Wattage for ${fixture.model}`}
+                                >
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {fixture.wattages.map((wattage) => (
+                                    <SelectItem
+                                      key={wattage}
+                                      value={String(wattage)}
+                                      className="text-xs tabular-nums"
+                                    >
+                                      {fixture.wattageLabels?.[wattage] ?? `${wattage} W`}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            );
+                          })() : (
                             <span className="text-muted-foreground">—</span>
                           )}
                         </TableCell>
@@ -886,13 +962,13 @@ export function FixturesView() {
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="fix-series">Series</Label>
                 <Select
-                  value={form.series}
+                  value={form.series || undefined}
                   onValueChange={(value) =>
                     setForm({ ...form, series: value as FixtureSeries })
                   }
                 >
                   <SelectTrigger id="fix-series" className="text-xs">
-                    <SelectValue placeholder="Series" />
+                    <SelectValue placeholder="Select Series" />
                   </SelectTrigger>
                   <SelectContent>
                     {FIXTURE_SERIES.map((seriesName) => (
@@ -913,13 +989,13 @@ export function FixturesView() {
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="fix-symbol">Symbol</Label>
                 <Select
-                  value={form.symbol}
+                  value={form.symbol || undefined}
                   onValueChange={(value) =>
                     setForm({ ...form, symbol: value as SymbolType })
                   }
                 >
                   <SelectTrigger id="fix-symbol" className="text-xs">
-                    <SelectValue placeholder="Symbol" />
+                    <SelectValue placeholder="Select Symbol" />
                   </SelectTrigger>
                   <SelectContent>
                     {SYMBOL_OPTIONS.map((option) => (
@@ -939,23 +1015,28 @@ export function FixturesView() {
                 <Label>Wattage variants</Label>
                 <Popover open={wattageOpen} onOpenChange={setWattageOpen}>
                   <PopoverTrigger asChild>
-                    <Button
+                    <button
                       type="button"
-                      variant="outline"
-                      className="h-9 w-full justify-between text-xs font-normal"
+                      className="flex h-8 w-full items-center justify-between gap-1.5 rounded-lg border border-input bg-transparent py-2 pr-2 pl-2.5 text-xs whitespace-nowrap transition-colors outline-none select-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 dark:hover:bg-input/50"
                       aria-label="Select wattage variants"
                     >
-                      <span className="truncate">
+                      <span
+                        className={
+                          form.wattages.length > 0
+                            ? "truncate text-foreground font-normal"
+                            : "truncate text-muted-foreground font-normal"
+                        }
+                      >
                         {form.wattages.length > 0
-                          ? formatWattages(form.wattages)
-                          : "Select wattages"}
+                          ? formatWattagesWithLabels(form.wattages, form.wattageLabels)
+                          : "Select Wattage"}
                       </span>
-                      <ChevronDownIcon className="size-3.5 opacity-60" />
-                    </Button>
+                      <ChevronDownIcon className="size-4 opacity-50 shrink-0 pointer-events-none" />
+                    </button>
                   </PopoverTrigger>
                   <PopoverContent align="start" className="w-72 p-3">
                     <p className="text-[11px] font-medium text-muted-foreground">
-                      Presets
+                      Wattage Presets
                     </p>
                     <div className="mt-1.5 grid grid-cols-3 gap-1.5">
                       {WATTAGE_PRESETS.map((wattage) => {
@@ -965,7 +1046,7 @@ export function FixturesView() {
                             key={wattage}
                             className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs ${
                               checked
-                                ? "border-primary/40 bg-primary/5"
+                                ? "border-primary/40 bg-primary/5 font-medium"
                                 : "bg-card"
                             }`}
                           >
@@ -983,9 +1064,7 @@ export function FixturesView() {
 
                     <div className="mt-3 flex items-center gap-1.5">
                       <Input
-                        type="number"
-                        min="0.1"
-                        step="0.5"
+                        type="text"
                         value={customWattage}
                         onChange={(event) => setCustomWattage(event.target.value)}
                         onKeyDown={(event) => {
@@ -1011,23 +1090,26 @@ export function FixturesView() {
 
                     {form.wattages.length > 0 && (
                       <div className="mt-2 flex flex-wrap gap-1">
-                        {form.wattages.map((wattage) => (
-                          <Badge
-                            key={wattage}
-                            variant="secondary"
-                            className="gap-1 text-[10px]"
-                          >
-                            {wattage} W
-                            <button
-                              type="button"
-                              onClick={() => toggleWattage(wattage)}
-                              aria-label={`Remove ${wattage} W`}
-                              className="rounded-sm text-muted-foreground hover:text-foreground"
+                        {form.wattages.map((wattage) => {
+                          const label = form.wattageLabels[wattage] ?? `${wattage} W`;
+                          return (
+                            <Badge
+                              key={wattage}
+                              variant="secondary"
+                              className="gap-1 text-[10px]"
                             >
-                              <XIcon className="size-2.5" />
-                            </button>
-                          </Badge>
-                        ))}
+                              {label}
+                              <button
+                                type="button"
+                                onClick={() => toggleWattage(wattage)}
+                                aria-label={`Remove ${label}`}
+                                className="rounded-sm text-muted-foreground hover:text-foreground"
+                              >
+                                <XIcon className="size-2.5" />
+                              </button>
+                            </Badge>
+                          );
+                        })}
                       </div>
                     )}
                   </PopoverContent>
@@ -1047,7 +1129,7 @@ export function FixturesView() {
               </Button>
               <Button
                 type="submit"
-                disabled={form.wattages.length === 0 || !form.model.trim() || isFormSaving}
+                disabled={!form.series || !form.symbol || form.wattages.length === 0 || !form.model.trim() || isFormSaving}
               >
                 {isFormSaving
                   ? "Saving..."
@@ -1106,13 +1188,6 @@ export function FixturesView() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {/* ── Cross-Device Image Recovery Dialog ──────────────────────── */}
-      <FixtureRecoveryDialog
-        open={syncDialogOpen}
-        onOpenChange={setSyncDialogOpen}
-        onSuccess={refreshImages}
-      />
     </div>
   );
 }

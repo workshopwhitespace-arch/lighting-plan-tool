@@ -564,7 +564,7 @@ export async function exportToPowerPoint(
             { text: "", options: { align: "center" as const, valign: "middle" as const, fill: { color: rowBg } } },
             { text: hasImg ? "" : "—", options: { align: "center" as const, fontSize: tf(12), color: "9CA3AF", valign: "middle" as const, fill: { color: rowBg } } },
             { text: v.model, options: { align: "left" as const, bold: true, fontSize: tf(12), color: "111827", valign: "middle" as const, fill: { color: rowBg }, margin: [0.04, 0.08, 0.04, 0.18] } },
-            { text: `${v.wattage} W`, options: { align: "center" as const, fontSize: tf(12), valign: "middle" as const, fill: { color: rowBg } } },
+            { text: v.wattageLabel || `${v.wattage} W`, options: { align: "center" as const, fontSize: tf(12), valign: "middle" as const, fill: { color: rowBg } } },
             ...(includeFinish ? [{ text: v.finish, options: { align: "center" as const, fontSize: tf(12), valign: "middle" as const, fill: { color: rowBg } } }] : []),
             ...(includeCct ? [{ text: v.cct, options: { align: "center" as const, fontSize: tf(12), valign: "middle" as const, fill: { color: rowBg } } }] : []),
             { text: String(v.quantity), options: { align: "center" as const, bold: true, fontSize: tf(12.5), valign: "middle" as const, fill: { color: rowBg } } },

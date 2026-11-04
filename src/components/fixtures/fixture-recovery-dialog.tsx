@@ -76,6 +76,12 @@ export function FixtureRecoveryDialog({
           `Successfully uploaded ${report.uploadedCount} product images to Supabase Cloud and updated ${report.updatedDbRows} fixture records!`,
         );
         onSuccess?.();
+      } else if (report.errors.some((e) => e.id === "all")) {
+        const authErr = report.errors.find((e) => e.id === "all")?.error;
+        setErrorMessage(
+          authErr ||
+            "You must be signed in with a Supabase account to synchronize images directly to the cloud. You can still use the 'Export from PC A' and 'Import on PC B' tabs in Local Mode.",
+        );
       } else if (report.totalScannedLocal === 0) {
         setErrorMessage(
           "No local product images were found in this browser's IndexedDB. If you are on PC B, please use the 'Import on PC B' tab with a backup file from PC A.",
@@ -154,9 +160,17 @@ export function FixtureRecoveryDialog({
       const res = await importAndUploadImagesPackage(pkg);
 
       setSyncReport(res.syncReport);
-      setStatusMessage(
-        `Recovery Complete! Restored ${res.importedCount} images locally and uploaded ${res.syncReport.uploadedCount} images to Supabase Cloud (${res.syncReport.updatedDbRows} fixtures updated).`,
-      );
+      if (res.syncReport.uploadedCount > 0 || res.syncReport.updatedDbRows > 0) {
+        setStatusMessage(
+          `Recovery Complete! Restored ${res.importedCount} images locally and uploaded ${res.syncReport.uploadedCount} images to Supabase Cloud (${res.syncReport.updatedDbRows} fixtures updated).`,
+        );
+      } else if (res.importedCount > 0) {
+        setStatusMessage(
+          `Recovery Complete! Successfully restored ${res.importedCount} product images to local browser storage. (Images will also sync to Supabase Cloud once signed in).`,
+        );
+      } else {
+        setStatusMessage("No new images were found in the backup package.");
+      }
       onSuccess?.();
     } catch (err) {
       setErrorMessage(

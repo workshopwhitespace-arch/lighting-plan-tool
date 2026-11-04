@@ -15,11 +15,14 @@ export type FixtureId = string;
 export type SymbolType =
   | "trimless"
   | "cob"
+  | "square_cob"
+  | "rectangle_cob"
   | "downlight"
   | "surface"
   | "magnetic_track"
   | "wall_washer"
   | "laser_blade"
+  | "belt_light"
   | "spot"
   | "batten"
   | "emergency"
@@ -32,6 +35,8 @@ export interface FixtureInstance {
   model: string;
   /** Watts, per fixture. */
   wattage: number;
+  /** Optional formatted wattage label for multiplier variants (e.g. "7 × 2W"). */
+  wattageLabel?: string;
   /** Body finish, e.g. "White" or "Black". */
   finish: string;
   /** Correlated colour temperature, e.g. "3000K". */
@@ -55,6 +60,8 @@ export interface FixtureInstance {
   includeFinish?: boolean;
   /** Whether CCT is included in export (defaults to true) */
   includeCct?: boolean;
+  /** Rotation angle in degrees (0–359) */
+  rotation?: number;
 }
 
 /** Mapping of model identifiers to assigned drawing colors and palette indices. */

@@ -2,6 +2,7 @@ import { getFixtureImage } from "@/lib/fixtures/fixture-images";
 import type { FixtureLibraryEntry } from "@/lib/fixtures/library";
 import type { VariantQuantityGroup } from "@/lib/fixtures/calculations";
 import { getSignedFixtureImageUrl } from "@/lib/supabase/storage";
+import { type ExportQuality, PDF_QUALITY_PRESETS } from "@/lib/export/types";
 
 export interface ResolvedFixtureThumbnail {
   dataUrl: string;
@@ -39,13 +40,17 @@ export async function blobToDataUrl(blob: Blob): Promise<string> {
 }
 
 /**
- * Creates an appropriately-sized thumbnail for schedule table cells (max 320x320 px).
- * In 26mm x 18mm table cells, 320px delivers 300+ DPI crispness while keeping memory minimal.
+ * Creates an appropriately-sized thumbnail for schedule table cells.
+ * Transcodes opaque photos to compressed JPEG while preserving PNG transparency.
  */
 export async function createThumbnailDataUrl(
   sourceDataUrl: string,
-  maxDimension = 320,
+  maxDimension?: number,
+  quality: ExportQuality = "balanced",
 ): Promise<{ dataUrl: string; width: number; height: number; format: "JPEG" | "PNG" | "WEBP" }> {
+  const config = PDF_QUALITY_PRESETS[quality] ?? PDF_QUALITY_PRESETS.balanced;
+  const effectiveMax = maxDimension ?? config.maxThumbnailDimension;
+
   // If in non-browser/test environment without Image or canvas, return as-is
   if (typeof document === "undefined" || typeof Image === "undefined") {
     const isJpeg = sourceDataUrl.startsWith("data:image/jpeg") || sourceDataUrl.startsWith("data:image/jpg");
@@ -65,34 +70,23 @@ export async function createThumbnailDataUrl(
       const naturalW = img.naturalWidth || 100;
       const naturalH = img.naturalHeight || 100;
 
-      // If already small enough, use directly without resizing
-      if (naturalW <= maxDimension && naturalH <= maxDimension) {
-        const isJpeg = sourceDataUrl.startsWith("data:image/jpeg") || sourceDataUrl.startsWith("data:image/jpg");
-        const isWebp = sourceDataUrl.startsWith("data:image/webp");
-        resolve({
-          dataUrl: sourceDataUrl,
-          width: naturalW,
-          height: naturalH,
-          format: isJpeg ? "JPEG" : isWebp ? "WEBP" : "PNG",
-        });
-        return;
-      }
-
       // Compute aspect ratio preserving dimensions
       let thumbW = naturalW;
       let thumbH = naturalH;
-      if (naturalW > naturalH) {
-        thumbW = maxDimension;
-        thumbH = Math.max(1, Math.round((naturalH * maxDimension) / naturalW));
-      } else {
-        thumbH = maxDimension;
-        thumbW = Math.max(1, Math.round((naturalW * maxDimension) / naturalH));
+      if (naturalW > effectiveMax || naturalH > effectiveMax) {
+        if (naturalW > naturalH) {
+          thumbW = effectiveMax;
+          thumbH = Math.max(1, Math.round((naturalH * effectiveMax) / naturalW));
+        } else {
+          thumbH = effectiveMax;
+          thumbW = Math.max(1, Math.round((naturalW * effectiveMax) / naturalH));
+        }
       }
 
       const canvas = document.createElement("canvas");
       canvas.width = thumbW;
       canvas.height = thumbH;
-      const ctx = canvas.getContext("2d");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
       if (!ctx) {
         resolve({
           dataUrl: sourceDataUrl,
@@ -108,15 +102,59 @@ export async function createThumbnailDataUrl(
       ctx.drawImage(img, 0, 0, thumbW, thumbH);
 
       const isJpeg = sourceDataUrl.startsWith("data:image/jpeg") || sourceDataUrl.startsWith("data:image/jpg");
-      const mime = isJpeg ? "image/jpeg" : "image/png";
-      const thumbDataUrl = canvas.toDataURL(mime, 0.90);
+      let hasTransparency = false;
 
-      resolve({
-        dataUrl: thumbDataUrl,
-        width: thumbW,
-        height: thumbH,
-        format: isJpeg ? "JPEG" : "PNG",
-      });
+      if (!isJpeg) {
+        try {
+          const imgData = ctx.getImageData(0, 0, thumbW, thumbH).data;
+          // Sample alpha values with stride for high performance
+          for (let i = 3; i < imgData.length; i += 16) {
+            if (imgData[i] < 250) {
+              hasTransparency = true;
+              break;
+            }
+          }
+        } catch {
+          // If security or canvas error, preserve PNG
+          hasTransparency = true;
+        }
+      }
+
+      if (hasTransparency) {
+        // Transparent graphic: preserve PNG
+        resolve({
+          dataUrl: canvas.toDataURL("image/png"),
+          width: thumbW,
+          height: thumbH,
+          format: "PNG",
+        });
+      } else {
+        // Opaque graphic: redraw over solid white background and encode as compressed JPEG
+        const jpgCanvas = document.createElement("canvas");
+        jpgCanvas.width = thumbW;
+        jpgCanvas.height = thumbH;
+        const jpgCtx = jpgCanvas.getContext("2d");
+        if (jpgCtx) {
+          jpgCtx.fillStyle = "#FFFFFF";
+          jpgCtx.fillRect(0, 0, thumbW, thumbH);
+          jpgCtx.drawImage(canvas, 0, 0);
+          const thumbDataUrl = jpgCanvas.toDataURL("image/jpeg", config.thumbnailJpegQuality);
+          resolve({
+            dataUrl: thumbDataUrl,
+            width: thumbW,
+            height: thumbH,
+            format: "JPEG",
+          });
+        } else {
+          const thumbDataUrl = canvas.toDataURL("image/jpeg", config.thumbnailJpegQuality);
+          resolve({
+            dataUrl: thumbDataUrl,
+            width: thumbW,
+            height: thumbH,
+            format: "JPEG",
+          });
+        }
+      }
     };
     img.onerror = () => {
       resolve({
@@ -228,19 +266,21 @@ export async function resolveVariantThumbnail(
   variant: VariantQuantityGroup,
   libraryMap?: ReadonlyMap<string, FixtureLibraryEntry>,
   thumbnailCache?: Map<string, Promise<ResolvedFixtureThumbnail | null>>,
+  quality: ExportQuality = "balanced",
 ): Promise<ResolvedFixtureThumbnail | null> {
   const typeId = variant.variantId || variant.model;
   if (!typeId) return null;
 
-  if (thumbnailCache && thumbnailCache.has(typeId)) {
-    return thumbnailCache.get(typeId)!;
+  const cacheKey = `${typeId}__q${quality}`;
+  if (thumbnailCache && thumbnailCache.has(cacheKey)) {
+    return thumbnailCache.get(cacheKey)!;
   }
 
   const promise = (async (): Promise<ResolvedFixtureThumbnail | null> => {
     const rawUrl = await resolveVariantImageDataUrl(variant, libraryMap);
     if (!rawUrl) return null;
 
-    const thumb = await createThumbnailDataUrl(rawUrl, 320);
+    const thumb = await createThumbnailDataUrl(rawUrl, undefined, quality);
     const safeAlias = `fx_thumb_${typeId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 
     return {
@@ -250,7 +290,7 @@ export async function resolveVariantThumbnail(
   })();
 
   if (thumbnailCache) {
-    thumbnailCache.set(typeId, promise);
+    thumbnailCache.set(cacheKey, promise);
   }
 
   return promise;

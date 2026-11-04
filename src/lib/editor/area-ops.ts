@@ -4,6 +4,7 @@
 
 import type { AreaShape, EditorDoc, ResizeHandle } from "@/lib/editor/types";
 import type { AlignmentGuide } from "@/lib/editor/snapping";
+import { roundPlanCoord } from "@/lib/editor/geometry";
 import {
   snapRectangleToAreaShapes,
   snapResizeHandleToAreaShapes,
@@ -426,6 +427,15 @@ export function updateArea(
       updated.width = bounds.width;
       updated.height = bounds.height;
     }
+    // If line points changed, recalculate bounding box
+    if (updated.type === "line" && updated.points && updated.points.length >= 2) {
+      const p1 = updated.points[0];
+      const p2 = updated.points[1];
+      updated.x = Math.min(p1.x, p2.x);
+      updated.y = Math.min(p1.y, p2.y);
+      updated.width = Math.abs(p1.x - p2.x);
+      updated.height = Math.abs(p1.y - p2.y);
+    }
     return updated;
   });
 
@@ -470,4 +480,104 @@ export function syncAreaColorsWithFixtures(doc: EditorDoc): EditorDoc {
   });
 
   return changed ? { ...doc, areas: nextAreas } : doc;
+}
+
+/**
+ * Rotates an area shape around its geometric center by delta degrees.
+ * Supports lines and rectangles.
+ */
+export function rotateAreaShape(
+  doc: EditorDoc,
+  id: string,
+  deltaDegrees: number,
+): EditorDoc {
+  const target = (doc.areas ?? []).find((a) => a.id === id);
+  if (!target) {
+    return doc;
+  }
+
+  if (target.type === "line") {
+    const p1 = target.points?.[0] ?? { x: target.x, y: target.y };
+    const p2 = target.points?.[1] ?? { x: target.x + target.width, y: target.y + target.height };
+    const cx = (p1.x + p2.x) / 2;
+    const cy = (p1.y + p2.y) / 2;
+
+    const rad = (deltaDegrees * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+
+    const dx1 = p1.x - cx;
+    const dy1 = p1.y - cy;
+    const np1 = {
+      x: roundPlanCoord(cx + dx1 * cos - dy1 * sin),
+      y: roundPlanCoord(cy + dx1 * sin + dy1 * cos),
+    };
+
+    const dx2 = p2.x - cx;
+    const dy2 = p2.y - cy;
+    const np2 = {
+      x: roundPlanCoord(cx + dx2 * cos - dy2 * sin),
+      y: roundPlanCoord(cy + dx2 * sin + dy2 * cos),
+    };
+
+    const currentAngle = Math.round((Math.atan2(np2.y - np1.y, np2.x - np1.x) * 180) / Math.PI);
+    const normalizedAngle = ((currentAngle % 360) + 360) % 360;
+
+    return updateArea(doc, id, {
+      points: [np1, np2],
+      rotation: normalizedAngle,
+    });
+  }
+
+  if (target.type === "rectangle") {
+    const cx = target.x + target.width / 2;
+    const cy = target.y + target.height / 2;
+    const normalizedDelta = ((Math.round(deltaDegrees) % 360) + 360) % 360;
+    const swap = normalizedDelta === 90 || normalizedDelta === 270;
+    const nextWidth = swap ? target.height : target.width;
+    const nextHeight = swap ? target.width : target.height;
+    const nextX = roundPlanCoord(cx - nextWidth / 2);
+    const nextY = roundPlanCoord(cy - nextHeight / 2);
+    const nextRotation = (((target.rotation ?? 0) + deltaDegrees) % 360 + 360) % 360;
+
+    return updateArea(doc, id, {
+      x: nextX,
+      y: nextY,
+      width: nextWidth,
+      height: nextHeight,
+      rotation: nextRotation,
+    });
+  }
+
+  return doc;
+}
+
+/**
+ * Sets the exact rotation angle for an area shape.
+ */
+export function setAreaShapeRotation(
+  doc: EditorDoc,
+  id: string,
+  targetDegrees: number,
+): EditorDoc {
+  const target = (doc.areas ?? []).find((a) => a.id === id);
+  if (!target) {
+    return doc;
+  }
+
+  if (target.type === "line") {
+    const p1 = target.points?.[0] ?? { x: target.x, y: target.y };
+    const p2 = target.points?.[1] ?? { x: target.x + target.width, y: target.y + target.height };
+    const currentAngle = ((Math.round((Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI) % 360) + 360) % 360;
+    const delta = targetDegrees - currentAngle;
+    return rotateAreaShape(doc, id, delta);
+  }
+
+  if (target.type === "rectangle") {
+    const current = target.rotation ?? 0;
+    const delta = targetDegrees - current;
+    return rotateAreaShape(doc, id, delta);
+  }
+
+  return doc;
 }

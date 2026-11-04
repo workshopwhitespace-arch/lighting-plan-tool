@@ -175,6 +175,15 @@ describe("AlignmentToolbar (Phase 8C)", () => {
     expect(html).toContain('data-testid="panel-align-bottom-btn"');
     expect(html).toContain('data-testid="panel-distribute-horizontal-btn"');
     expect(html).toContain('data-testid="panel-distribute-vertical-btn"');
+    expect(html).toContain('data-testid="panel-rotate-ccw-btn"');
+    expect(html).toContain('data-testid="panel-rotate-cw-btn"');
+  });
+
+  it("renders rotate buttons in floating toolbar when 2+ fixtures are selected", () => {
+    const editor = createMockEditor(["fx_1", "fx_2"]);
+    const html = renderToString(<AlignmentToolbar editor={editor} variant="floating" />);
+    expect(html).toContain('data-testid="rotate-ccw-btn"');
+    expect(html).toContain('data-testid="rotate-cw-btn"');
   });
 
   it("hides the floating toolbar when fewer than 2 fixtures are selected", () => {

@@ -14,6 +14,8 @@ import {
   AlignEndVerticalIcon,
   AlignHorizontalDistributeCenterIcon,
   AlignVerticalDistributeCenterIcon,
+  RotateCcwIcon,
+  RotateCwIcon,
   XIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -30,6 +32,7 @@ export function AlignmentToolbar({
   className,
 }: AlignmentToolbarProps) {
   const { selection, alignSelection, distributeSelection, clearSelection } = editor;
+  const rotateSelection = editor.rotateSelection ?? (() => {});
   const count = selection.length;
   const canAlign = count >= 2;
   const canDistribute = count >= 3;
@@ -210,6 +213,43 @@ export function AlignmentToolbar({
             data-testid="distribute-vertical-btn"
           >
             <AlignVerticalDistributeCenterIcon className="size-3.5" />
+          </Button>
+        </div>
+
+        <Separator orientation="vertical" className="mx-0.5 h-4" />
+
+        <div className="flex items-center gap-0.5">
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => rotateSelection(-90)}
+            title="Rotate 90° counter-clockwise"
+            aria-label="Rotate 90° counter-clockwise"
+            data-testid="rotate-ccw-btn"
+          >
+            <RotateCcwIcon className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => rotateSelection(90)}
+            title="Rotate 90° clockwise"
+            aria-label="Rotate 90° clockwise"
+            data-testid="rotate-cw-btn"
+          >
+            <RotateCwIcon className="size-3.5" />
           </Button>
         </div>
 
@@ -427,6 +467,51 @@ export function AlignmentToolbar({
           >
             <AlignVerticalDistributeCenterIcon className="size-3.5 shrink-0" />
             <span className="truncate">Vertically</span>
+          </Button>
+        </div>
+      </div>
+
+      {/* Rotation controls */}
+      <div>
+        <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wider mb-1.5">
+          Rotate
+        </p>
+        <div className="grid grid-cols-2 gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => rotateSelection(-90)}
+            title="Rotate 90° counter-clockwise"
+            aria-label="Rotate 90° counter-clockwise"
+            data-testid="panel-rotate-ccw-btn"
+            className="h-7 text-xs justify-start gap-1.5"
+          >
+            <RotateCcwIcon className="size-3.5 shrink-0" />
+            <span className="truncate">-90° (CCW)</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => rotateSelection(90)}
+            title="Rotate 90° clockwise"
+            aria-label="Rotate 90° clockwise"
+            data-testid="panel-rotate-cw-btn"
+            className="h-7 text-xs justify-start gap-1.5"
+          >
+            <RotateCwIcon className="size-3.5 shrink-0" />
+            <span className="truncate">+90° (CW)</span>
           </Button>
         </div>
       </div>

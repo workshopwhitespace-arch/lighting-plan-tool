@@ -17,12 +17,26 @@ import {
   type FixtureSeries,
 } from "@/lib/fixtures/library";
 import {
-  deleteFixtureFromCloud,
   deleteFixtureModelFromCloud,
   fetchCustomFixturesFromCloud,
-  syncFixtureToCloud,
+  convertCloudFixtureRow,
 } from "@/lib/repositories/fixtures-repository";
-import { isCloudConfigured } from "@/lib/supabase/client";
+import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
+import {
+  enqueueFixtureSync,
+  isFixturePending,
+  processFixtureSyncQueue,
+} from "@/lib/fixtures/fixture-image-sync-queue";
+import {
+  getFixtureImage,
+  saveFixtureImage,
+  deleteFixtureImage,
+} from "@/lib/fixtures/fixture-images";
+import {
+  downloadDrawingFromCloud,
+  normalizeFixtureStoragePath,
+} from "@/lib/supabase/storage";
+import { refreshFixtureImages } from "@/hooks/use-fixture-images";
 
 const EMPTY: FixtureLibraryEntry[] = [];
 
@@ -75,6 +89,116 @@ export function saveDeletedFixtureIds(ids: Set<string>): void {
 }
 
 let cloudFixturesSyncTriggered = false;
+let realtimeSubscribed = false;
+
+export function ensureFixtureRealtimeSubscription(): void {
+  if (realtimeSubscribed || typeof window === "undefined" || !isCloudConfigured()) {
+    return;
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) return;
+
+  realtimeSubscribed = true;
+
+  supabase
+    .channel("lumen-fixtures-realtime-channel")
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "fixtures" },
+      async (payload) => {
+        try {
+          const { eventType, new: newRow, old: oldRow } = payload as {
+            eventType: string;
+            new: Record<string, unknown>;
+            old: Record<string, unknown>;
+          };
+
+          if (eventType === "DELETE" && oldRow?.id) {
+            const deletedId = String(oldRow.id);
+            const deletedSet = loadDeletedFixtureIds();
+            deletedSet.add(deletedId);
+            saveDeletedFixtureIds(deletedSet);
+
+            const current = cache ?? loadFixtureLibrary();
+            const next = current.filter((item) => item.id !== deletedId);
+            cache = next;
+            serverCache = next;
+            saveFixtureLibrary(next);
+            emit();
+
+            try {
+              await deleteFixtureImage(deletedId);
+              await refreshFixtureImages();
+            } catch {
+              // Ignore
+            }
+            return;
+          }
+
+          if ((eventType === "INSERT" || eventType === "UPDATE") && newRow?.id) {
+            const entry = convertCloudFixtureRow(newRow);
+            if (!entry) return;
+
+            const deletedIds = loadDeletedFixtureIds();
+            if (deletedIds.has(entry.id) || CLEANUP_DELETED_MODELS.has(entry.model.trim().toLowerCase())) {
+              return;
+            }
+
+            if (isFixturePending(entry.id)) {
+              // Local edit is in-flight/pending sync; prioritize local edit
+              return;
+            }
+
+            const current = cache ?? loadFixtureLibrary();
+            const existingIndex = current.findIndex((item) => item.id === entry.id);
+
+            if (existingIndex >= 0) {
+              const existing = current[existingIndex];
+              const localTime = new Date(existing.updatedAt || existing.createdAt).getTime();
+              const cloudTime = new Date(entry.updatedAt || entry.createdAt).getTime();
+              if (localTime > cloudTime) {
+                // Local is strictly newer than incoming cloud change
+                return;
+              }
+            }
+
+            const next = [...current];
+            if (existingIndex >= 0) {
+              next[existingIndex] = entry;
+            } else {
+              next.unshift(entry);
+            }
+
+            cache = next;
+            serverCache = next;
+            saveFixtureLibrary(next);
+            emit();
+
+            // Auto-cache incoming product image if clean storage path is available
+            const cleanPath = normalizeFixtureStoragePath(entry.imageUrl);
+            if (cleanPath) {
+              try {
+                const localBlob = await getFixtureImage(entry.id);
+                if (!localBlob) {
+                  const blob = await downloadDrawingFromCloud(cleanPath);
+                  if (blob) {
+                    await saveFixtureImage(entry.id, blob, blob.type, entry.model);
+                    await refreshFixtureImages();
+                  }
+                }
+              } catch (err) {
+                console.warn(`Could not cache realtime incoming cloud image for ${entry.model}:`, err);
+              }
+            }
+          }
+        } catch (err) {
+          console.warn("Realtime fixture event processing error:", err);
+        }
+      },
+    )
+    .subscribe();
+}
 
 function ensureLoaded(): void {
   if (cache === null) {
@@ -83,8 +207,11 @@ function ensureLoaded(): void {
     emit();
   }
 
+  ensureFixtureRealtimeSubscription();
+
   if (!cloudFixturesSyncTriggered && typeof window !== "undefined" && isCloudConfigured()) {
     cloudFixturesSyncTriggered = true;
+    void processFixtureSyncQueue();
 
     // Delete any targeted cleanup models from Supabase in the background
     for (const model of CLEANUP_DELETED_MODELS) {
@@ -156,16 +283,7 @@ export async function addFixtureToLibrary(
   saveFixtureLibrary(next);
   emit();
 
-  if (isCloudConfigured()) {
-    try {
-      const ok = await syncFixtureToCloud(created);
-      if (!ok) {
-        console.warn("Could not sync created fixture to cloud database.");
-      }
-    } catch (err) {
-      console.warn("Could not sync created fixture to cloud:", err);
-    }
-  }
+  enqueueFixtureSync(created.id, "upsert");
 
   return created;
 }
@@ -182,18 +300,21 @@ export async function updateLibraryFixture(
       return item;
     }
     const wattages = patch.wattages ? normalizeWattages(patch.wattages) : item.wattages;
+    const wattageLabels =
+      patch.wattageLabels !== undefined ? patch.wattageLabels : item.wattageLabels;
     const series = patch.series ? normalizeSeries(patch.series) : item.series;
     const model = patch.model !== undefined ? patch.model.trim() : item.model;
     const description =
       patch.description !== undefined
         ? patch.description
-        : `${model} · ${wattages.length > 0 ? formatWattages(wattages) : series}`;
+        : `${model} · ${wattages.length > 0 ? formatWattages(wattages, wattageLabels) : series}`;
     updated = {
       ...item,
       ...patch,
       model,
       series,
       wattages,
+      wattageLabels,
       description,
       updatedAt: now,
     };
@@ -207,17 +328,7 @@ export async function updateLibraryFixture(
   saveFixtureLibrary(next);
   emit();
 
-  if (isCloudConfigured() && updated) {
-    try {
-      const ok = await syncFixtureToCloud(updated);
-      if (!ok) {
-        throw new Error("Could not sync updated fixture to cloud database.");
-      }
-    } catch (err) {
-      console.warn("Could not sync updated fixture to cloud:", err);
-      throw err;
-    }
-  }
+  enqueueFixtureSync(id, "upsert");
 
   return updated;
 }
@@ -238,11 +349,7 @@ export function duplicateLibraryFixture(
   saveFixtureLibrary(next);
   emit();
 
-  if (isCloudConfigured()) {
-    syncFixtureToCloud(duplicated).catch((err) => {
-      console.warn("Could not sync duplicated fixture to cloud:", err);
-    });
-  }
+  enqueueFixtureSync(duplicated.id, "upsert");
 
   return duplicated;
 }
@@ -263,15 +370,7 @@ export async function deleteLibraryFixture(id: string): Promise<boolean> {
   saveFixtureLibrary(next);
   emit();
 
-  if (isCloudConfigured()) {
-    try {
-      const ok = await deleteFixtureFromCloud(id);
-      return ok;
-    } catch (err) {
-      console.warn("Could not sync fixture deletion to cloud:", err);
-      return false;
-    }
-  }
+  enqueueFixtureSync(id, "delete");
 
   return true;
 }

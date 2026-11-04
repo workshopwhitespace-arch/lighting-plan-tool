@@ -53,6 +53,53 @@ function SymbolShape({ fixture }: { fixture: FixtureInstance }) {
           <circle r={3.8} fill={color} />
         </g>
       );
+    case "square_cob":
+      return (
+        <g data-symbol="square_cob">
+          {/* Square outer housing with rounded corners */}
+          <rect
+            x={-9}
+            y={-9}
+            width={18}
+            height={18}
+            rx={2}
+            fill="white"
+            stroke={color}
+            strokeWidth={2}
+          />
+          {/* Concentric reflector ring */}
+          <circle
+            r={5.5}
+            fill="none"
+            stroke={color}
+            strokeWidth={1}
+            strokeDasharray="2 1.5"
+          />
+          {/* Central COB emitter */}
+          <circle r={3.2} fill={color} />
+        </g>
+      );
+    case "rectangle_cob":
+      return (
+        <g data-symbol="rectangle_cob">
+          {/* Rectangular outer housing with rounded corners */}
+          <rect
+            x={-14}
+            y={-8}
+            width={28}
+            height={16}
+            rx={2}
+            fill="white"
+            stroke={color}
+            strokeWidth={2}
+          />
+          {/* Dual optical chambers and emitters */}
+          <circle cx={-6} cy={0} r={4.5} fill="none" stroke={color} strokeWidth={1} />
+          <circle cx={-6} cy={0} r={2.5} fill={color} />
+          <circle cx={6} cy={0} r={4.5} fill="none" stroke={color} strokeWidth={1} />
+          <circle cx={6} cy={0} r={2.5} fill={color} />
+        </g>
+      );
     case "surface":
     case "emergency":
       return (
@@ -210,6 +257,48 @@ function SymbolShape({ fixture }: { fixture: FixtureInstance }) {
           ))}
         </g>
       );
+    case "belt_light":
+      return (
+        <g data-symbol="belt_light">
+          {/* Outer belt strap / curved track loop */}
+          <rect
+            x={-15}
+            y={-5}
+            width={30}
+            height={10}
+            rx={5}
+            fill="white"
+            stroke={color}
+            strokeWidth={1.8}
+          />
+          {/* Inner luminous strip / core */}
+          <rect
+            x={-11}
+            y={-2}
+            width={22}
+            height={4}
+            rx={2}
+            fill={color}
+          />
+          {/* Dual buckle / clamp accents */}
+          <line
+            x1={-7}
+            y1={-5}
+            x2={-7}
+            y2={5}
+            stroke={color}
+            strokeWidth={1.2}
+          />
+          <line
+            x1={7}
+            y1={-5}
+            x2={7}
+            y2={5}
+            stroke={color}
+            strokeWidth={1.2}
+          />
+        </g>
+      );
     case "downlight":
     default:
       return (
@@ -258,7 +347,9 @@ export const FixtureSymbol = React.memo(function FixtureSymbol({
           pointerEvents="none"
         />
       )}
-      <SymbolShape fixture={fixture} />
+      <g transform={fixture.rotation ? `rotate(${fixture.rotation})` : undefined}>
+        <SymbolShape fixture={fixture} />
+      </g>
       {selected && (
         <circle
           r={2}
