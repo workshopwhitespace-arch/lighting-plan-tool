@@ -5,6 +5,10 @@ import {
   buildProject,
   loadProjects,
   saveProjects,
+  loadDeletedProjectIds,
+  markProjectAsDeleted,
+  clearDeletedProject,
+  isProjectMarkedAsDeleted,
   type Project,
   type Floor,
   type ProjectInput,
@@ -13,16 +17,15 @@ import {
   fetchProjectsFromCloud,
   syncProjectToCloud,
   deleteProjectFromCloud,
+  isUserAuthenticated,
 } from "@/lib/repositories/projects-repository";
 import { removeFloorDrawing } from "@/lib/editor/drawing-loader";
-import { isCloudConfigured } from "@/lib/supabase/client";
+import { isCloudConfigured, getBrowserSupabase } from "@/lib/supabase/client";
 
 /**
- * A tiny subscription-based store so every component (dashboard, projects
- * page, dialogs) shares one project list backed by local storage.
- *
- * Phase 1 keeps data in the browser; a future phase can swap `loadProjects`
- * / `saveProjects` for API calls without touching consumers.
+ * Subscription-based store for projects.
+ * Supports Local Mode, Supabase Cloud Synchronization, Offline Deletion Queue,
+ * and Supabase Realtime multi-PC deletion reflection.
  */
 
 const EMPTY: Project[] = [];
@@ -52,9 +55,10 @@ function getServerSnapshot(): Project[] {
   return serverCache;
 }
 
-/* ── Cloud Sync Queue & Serialization ────────────────────────────────── */
+/* ── Cloud Sync Queue & Deletion Tombstones ──────────────────────────── */
 
 const PENDING_SYNC_KEY = "lumen.plan.pending_sync.v1";
+const PENDING_DELETE_PROJECTS_KEY = "lumen.plan.pending_delete_projects.v1";
 
 function loadPendingSyncIds(): Set<string> {
   if (typeof window === "undefined") return new Set();
@@ -77,9 +81,31 @@ function persistPendingSyncIds(set: Set<string>): void {
   }
 }
 
+function loadPendingDeleteProjectIds(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(PENDING_DELETE_PROJECTS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function persistPendingDeleteProjectIds(set: Set<string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(PENDING_DELETE_PROJECTS_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
 const inFlightSync = new Map<string, Promise<void>>();
 const queuedSync = new Map<string, Project>();
 const pendingSyncIds = loadPendingSyncIds();
+const pendingDeleteProjectIds = loadPendingDeleteProjectIds();
 
 function markPendingSync(projectId: string): void {
   pendingSyncIds.add(projectId);
@@ -91,8 +117,22 @@ function clearPendingSync(projectId: string): void {
   persistPendingSyncIds(pendingSyncIds);
 }
 
+function markPendingDelete(projectId: string): void {
+  pendingDeleteProjectIds.add(projectId);
+  persistPendingDeleteProjectIds(pendingDeleteProjectIds);
+}
+
+function clearPendingDelete(projectId: string): void {
+  pendingDeleteProjectIds.delete(projectId);
+  persistPendingDeleteProjectIds(pendingDeleteProjectIds);
+}
+
 export function getPendingSyncProjectIds(): Set<string> {
   return new Set(pendingSyncIds);
+}
+
+export function getPendingDeleteProjectIds(): Set<string> {
+  return new Set(pendingDeleteProjectIds);
 }
 
 export async function waitForPendingSync(projectId?: string): Promise<void> {
@@ -107,6 +147,9 @@ export async function waitForPendingSync(projectId?: string): Promise<void> {
 
 export function queueProjectCloudSync(project: Project): void {
   if (!isCloudConfigured()) return;
+  if (isProjectMarkedAsDeleted(project.id) || pendingDeleteProjectIds.has(project.id)) {
+    return;
+  }
 
   markPendingSync(project.id);
 
@@ -116,6 +159,12 @@ export function queueProjectCloudSync(project: Project): void {
   }
 
   const runSync = async (projToSync: Project): Promise<void> => {
+    // Abort if project was deleted before sync executed
+    if (isProjectMarkedAsDeleted(projToSync.id) || pendingDeleteProjectIds.has(projToSync.id)) {
+      clearPendingSync(projToSync.id);
+      return;
+    }
+
     try {
       const ok = await syncProjectToCloud(projToSync);
       if (ok) {
@@ -128,7 +177,7 @@ export function queueProjectCloudSync(project: Project): void {
     } finally {
       inFlightSync.delete(projToSync.id);
       const nextQueued = queuedSync.get(projToSync.id);
-      if (nextQueued) {
+      if (nextQueued && !isProjectMarkedAsDeleted(nextQueued.id) && !pendingDeleteProjectIds.has(nextQueued.id)) {
         queuedSync.delete(projToSync.id);
         const p = runSync(nextQueued);
         inFlightSync.set(projToSync.id, p);
@@ -140,13 +189,125 @@ export function queueProjectCloudSync(project: Project): void {
   inFlightSync.set(project.id, promise);
 }
 
+async function cleanProjectDrawings(project: Project): Promise<void> {
+  const floors = project.floors ?? [];
+  for (const floor of floors) {
+    try {
+      await removeFloorDrawing(floor.id, floor.background?.storagePath);
+    } catch (err) {
+      console.warn(`Could not clean drawing for floor ${floor.id}:`, err);
+    }
+  }
+}
+
+let realtimeProjectsSubscribed = false;
+
+export function ensureProjectRealtimeSubscription(): void {
+  if (realtimeProjectsSubscribed || typeof window === "undefined" || !isCloudConfigured()) {
+    return;
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) return;
+
+  realtimeProjectsSubscribed = true;
+
+  supabase
+    .channel("lumen-projects-realtime-channel")
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "projects" },
+      async (payload) => {
+        try {
+          const { eventType, new: newRow, old: oldRow } = payload as {
+            eventType: string;
+            new: Record<string, unknown>;
+            old: Record<string, unknown>;
+          };
+
+          if (eventType === "DELETE" && oldRow?.id) {
+            const deletedId = String(oldRow.id);
+            markProjectAsDeleted(deletedId);
+            clearPendingSync(deletedId);
+            queuedSync.delete(deletedId);
+            inFlightSync.delete(deletedId);
+
+            const current = cache ?? loadProjects();
+            const projectToDelete = current.find((p) => p.id === deletedId);
+            if (projectToDelete) {
+              void cleanProjectDrawings(projectToDelete);
+            }
+
+            if (current.some((p) => p.id === deletedId)) {
+              const next = current.filter((p) => p.id !== deletedId);
+              cache = next;
+              serverCache = next;
+              saveProjects(next);
+              emit();
+            }
+          } else if (eventType === "INSERT" || eventType === "UPDATE") {
+            const changedId = String(newRow?.id || "");
+            if (changedId && (isProjectMarkedAsDeleted(changedId) || pendingDeleteProjectIds.has(changedId))) {
+              return;
+            }
+            void triggerBackgroundCloudSync();
+          }
+        } catch (err) {
+          console.warn("Realtime project change handler error:", err);
+        }
+      },
+    )
+    .subscribe();
+}
+
+export async function triggerBackgroundCloudSync(): Promise<void> {
+  if (!isCloudConfigured() || typeof window === "undefined") return;
+
+  try {
+    const isAuth = await isUserAuthenticated();
+    if (!isAuth) return;
+
+    // 1. Process any pending offline deletions first
+    if (pendingDeleteProjectIds.size > 0) {
+      const idsToDelete = Array.from(pendingDeleteProjectIds);
+      for (const id of idsToDelete) {
+        try {
+          const res = await deleteProjectFromCloud(id);
+          if (res.success) {
+            clearPendingDelete(id);
+          }
+        } catch {
+          // Will retry next online/sync event
+        }
+      }
+    }
+
+    // 2. Fetch authoritative cloud projects
+    const cloudProjects = await fetchProjectsFromCloud();
+    if (cloudProjects !== null) {
+      const currentLocal = cache ?? loadProjects();
+      const reconciled = reconcileProjects(currentLocal, cloudProjects);
+      cache = reconciled;
+      serverCache = reconciled;
+      saveProjects(reconciled);
+      emit();
+    }
+  } catch (err) {
+    console.warn("Background cloud projects sync warning:", err);
+  }
+}
+
 if (typeof window !== "undefined") {
   window.addEventListener("online", () => {
+    void triggerBackgroundCloudSync();
+
     if (isCloudConfigured() && cache) {
       for (const id of pendingSyncIds) {
-        const proj = cache.find((p) => p.id === id);
-        if (proj) {
-          queueProjectCloudSync(proj);
+        if (!isProjectMarkedAsDeleted(id) && !pendingDeleteProjectIds.has(id)) {
+          const proj = cache.find((p) => p.id === id);
+          if (proj) {
+            queueProjectCloudSync(proj);
+          }
         }
       }
     }
@@ -154,11 +315,22 @@ if (typeof window !== "undefined") {
 }
 
 function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): Project[] {
-  const localMap = new Map(localProjects.map((p) => [p.id, p]));
+  const deletedIds = loadDeletedProjectIds();
+  const pendingDeletes = loadPendingDeleteProjectIds();
+
+  // Strictly filter out any tombstoned / deleted projects
+  const activeLocal = localProjects.filter(
+    (p) => !deletedIds.has(p.id) && !pendingDeletes.has(p.id),
+  );
+  const activeCloud = cloudProjects.filter(
+    (p) => !deletedIds.has(p.id) && !pendingDeletes.has(p.id),
+  );
+
+  const localMap = new Map(activeLocal.map((p) => [p.id, p]));
   const merged: Project[] = [];
   const cloudIds = new Set<string>();
 
-  for (const cloudProj of cloudProjects) {
+  for (const cloudProj of activeCloud) {
     cloudIds.add(cloudProj.id);
     const localProj = localMap.get(cloudProj.id);
 
@@ -183,15 +355,15 @@ function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): 
       // Reconcile tombstones into local version
       const reconciledFloors = (localProj.floors ?? []).map((localFloor) => {
         const cloudFloor = cloudProj.floors?.find((cf) => cf.id === localFloor.id);
-        const deletedIds = new Set([
+        const deletedFixtureIds = new Set([
           ...(localFloor.deletedFixtureIds ?? []),
           ...(cloudFloor?.deletedFixtureIds ?? []),
         ]);
-        const cleanFixtures = (localFloor.fixtures ?? []).filter((f) => !deletedIds.has(f.id));
+        const cleanFixtures = (localFloor.fixtures ?? []).filter((f) => !deletedFixtureIds.has(f.id));
         return {
           ...localFloor,
           fixtures: cleanFixtures,
-          ...(deletedIds.size > 0 ? { deletedFixtureIds: Array.from(deletedIds) } : {}),
+          ...(deletedFixtureIds.size > 0 ? { deletedFixtureIds: Array.from(deletedFixtureIds) } : {}),
         };
       });
       const reconciledLocal: Project = {
@@ -201,26 +373,23 @@ function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): 
       merged.push(reconciledLocal);
       queueProjectCloudSync(reconciledLocal);
     } else {
-      // Cloud version adopted, but PRESERVE ALL TOMBSTONES and strictly filter deleted fixtures
+      // Cloud version adopted, preserving fixture tombstones
       const mergedFloors = (cloudProj.floors ?? []).map((cloudFloor) => {
         const localFloor = localProj.floors?.find((lf) => lf.id === cloudFloor.id);
         if (!localFloor) return cloudFloor;
 
-        // Collect all tombstones from local and cloud
-        const deletedIds = new Set([
+        const deletedFixtureIds = new Set([
           ...(localFloor.deletedFixtureIds ?? []),
           ...(cloudFloor.deletedFixtureIds ?? []),
         ]);
 
-        // STRICTLY FILTER OUT ANY DELETED FIXTURES
         const cleanCloudFixtures = (cloudFloor.fixtures ?? []).filter(
-          (f) => !deletedIds.has(f.id),
+          (f) => !deletedFixtureIds.has(f.id),
         );
         const cleanLocalFixtures = (localFloor.fixtures ?? []).filter(
-          (f) => !deletedIds.has(f.id),
+          (f) => !deletedFixtureIds.has(f.id),
         );
 
-        // If local floor recorded deletions, keep local fixture set
         const finalFixtures =
           localFloor.deletedFixtureIds && localFloor.deletedFixtureIds.length > 0
             ? cleanLocalFixtures
@@ -234,7 +403,7 @@ function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): 
               ? cloudFloor.areas
               : localFloor.areas ?? [],
           modelColors: localFloor.modelColors ?? cloudFloor.modelColors,
-          ...(deletedIds.size > 0 ? { deletedFixtureIds: Array.from(deletedIds) } : {}),
+          ...(deletedFixtureIds.size > 0 ? { deletedFixtureIds: Array.from(deletedFixtureIds) } : {}),
         };
 
         if (localFloor.background && cloudFloor.background) {
@@ -261,11 +430,19 @@ function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): 
     }
   }
 
-  // Preserve local projects not in cloud yet
-  for (const localProj of localProjects) {
+  // Handle local projects not found in cloud
+  for (const localProj of activeLocal) {
     if (!cloudIds.has(localProj.id)) {
-      merged.push(localProj);
-      queueProjectCloudSync(localProj);
+      // If project was created locally while offline and never synced, preserve and sync it!
+      if (pendingSyncIds.has(localProj.id)) {
+        merged.push(localProj);
+        queueProjectCloudSync(localProj);
+      } else {
+        // Project was previously synced, but no longer exists in cloud (deleted on another device/browser).
+        // Tombstone it locally and clean up drawings so it is never resurrected.
+        markProjectAsDeleted(localProj.id);
+        void cleanProjectDrawings(localProj);
+      }
     }
   }
 
@@ -281,28 +458,21 @@ function ensureLoaded(): void {
     emit();
   }
 
-  if (!cloudSyncTriggered && typeof window !== "undefined" && isCloudConfigured()) {
-    cloudSyncTriggered = true;
-    fetchProjectsFromCloud()
-      .then((cloudProjects) => {
-        if (cloudProjects && cloudProjects.length > 0) {
-          const currentLocal = cache ?? loadProjects();
-          const reconciled = reconcileProjects(currentLocal, cloudProjects);
-          cache = reconciled;
-          serverCache = reconciled;
-          saveProjects(reconciled);
-          emit();
-        }
-      })
-      .catch((err) => {
-        console.warn("Background cloud projects sync warning:", err);
-      });
+  if (typeof window !== "undefined" && isCloudConfigured()) {
+    ensureProjectRealtimeSubscription();
+
+    if (!cloudSyncTriggered) {
+      cloudSyncTriggered = true;
+      void triggerBackgroundCloudSync();
+    }
   }
 }
 
 export function addProject(input: ProjectInput): Project {
   ensureLoaded();
   const project = buildProject(input);
+  clearDeletedProject(project.id);
+
   const next = [project, ...(cache ?? EMPTY)];
   cache = next;
   serverCache = next;
@@ -327,6 +497,10 @@ export function updateProject(
   updater: (project: Project) => Project,
 ): Project | null {
   ensureLoaded();
+  if (isProjectMarkedAsDeleted(id) || pendingDeleteProjectIds.has(id)) {
+    return null;
+  }
+
   let updated: Project | null = null;
   const now = new Date().toISOString();
   const next = (cache ?? EMPTY).map((project) => {
@@ -366,56 +540,67 @@ export interface DeleteProjectResult {
 /**
  * Permanently deletes a project, cleans up its associated floor drawings,
  * and synchronizes with local storage and Supabase Cloud.
- * Awaits cloud deletion before mutating local state when cloud sync is enabled.
+ *
+ * Local Mode:
+ * Deletes immediately from local storage and cache, ensuring persistence across reloads.
+ *
+ * Cloud Mode:
+ * Deletes from Supabase Cloud. If offline, records in a persistent deletion queue.
+ * Prevents in-flight and background synchronization from resurrecting deleted projects.
  */
 export async function deleteProject(id: string): Promise<DeleteProjectResult> {
   ensureLoaded();
-  const current = cache ?? EMPTY;
+  const current = cache ?? loadProjects();
   const projectToDelete = current.find((p) => p.id === id);
-  if (!projectToDelete) {
-    return { success: false, error: "Project not found." };
-  }
 
-  // 1. If Supabase Cloud is configured, require successful cloud deletion first
-  if (isCloudConfigured()) {
-    // If browser is explicitly offline, prevent silent desync
-    if (typeof navigator !== "undefined" && !navigator.onLine) {
-      return {
-        success: false,
-        error:
-          "Cannot delete project while offline because cloud synchronization is enabled. Please connect to the internet to ensure cloud data is also removed.",
-      };
-    }
-
-    const cloudRes = await deleteProjectFromCloud(id);
-    if (!cloudRes.success) {
-      return {
-        success: false,
-        error: `Cloud deletion failed: ${cloudRes.error || "Unknown server error"}`,
-      };
-    }
-  }
-
-  // 2. Cloud deletion succeeded (or running in offline mode) -> clean up drawings
-  const floors = projectToDelete.floors ?? [];
-  for (const floor of floors) {
-    try {
-      await removeFloorDrawing(floor.id, floor.background?.storagePath);
-    } catch (err) {
-      console.warn(`Could not clean drawing for floor ${floor.id}:`, err);
-    }
-  }
-
-  // 3. Remove from local store cache and clean up sync queue
-  pendingSyncIds.delete(id);
+  // 1. Immediately mark project as deleted in persistent tombstone store
+  markProjectAsDeleted(id);
+  clearPendingSync(id);
   queuedSync.delete(id);
   inFlightSync.delete(id);
 
+  // 2. Immediately update local state, memory cache, and localStorage
   const next = current.filter((p) => p.id !== id);
   cache = next;
   serverCache = next;
   saveProjects(next);
   emit();
+
+  // 3. Clean up associated drawings locally from IndexedDB
+  if (projectToDelete) {
+    void cleanProjectDrawings(projectToDelete);
+  }
+
+  // 4. Check if authenticated with Supabase Cloud
+  const isAuth = await isUserAuthenticated();
+
+  // In Local Mode (not signed in to Supabase):
+  // Local deletion is already completely and permanently finished!
+  if (!isAuth) {
+    clearPendingDelete(id);
+    return { success: true };
+  }
+
+  // In Cloud Mode (authenticated user):
+  // If browser is offline, record deletion in offline queue for background sync
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    markPendingDelete(id);
+    return { success: true };
+  }
+
+  // Online: perform deletion on Supabase Cloud
+  try {
+    const cloudRes = await deleteProjectFromCloud(id);
+    if (!cloudRes.success) {
+      console.warn("Cloud deletion failed, queuing for offline/background retry:", cloudRes.error);
+      markPendingDelete(id);
+    } else {
+      clearPendingDelete(id);
+    }
+  } catch (err) {
+    console.warn("Unexpected cloud deletion error, queuing for retry:", err);
+    markPendingDelete(id);
+  }
 
   return { success: true };
 }
@@ -428,16 +613,27 @@ export interface UseProjectsResult {
   deleteProject: (id: string) => Promise<DeleteProjectResult>;
 }
 
+export function resetInMemoryProjectCacheForTesting(): void {
+  cache = null;
+  serverCache = EMPTY;
+  cloudSyncTriggered = false;
+}
+
 export function resetProjectStoreForTesting(): void {
   cache = null;
   serverCache = EMPTY;
   cloudSyncTriggered = false;
+  realtimeProjectsSubscribed = false;
   inFlightSync.clear();
   queuedSync.clear();
   pendingSyncIds.clear();
+  pendingDeleteProjectIds.clear();
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem(PENDING_SYNC_KEY);
+      window.localStorage.removeItem(PENDING_DELETE_PROJECTS_KEY);
+      window.localStorage.removeItem("lumen.plan.deleted_projects.v1");
+      window.localStorage.removeItem("lumen.plan.projects.v1");
     } catch {
       // ignore
     }

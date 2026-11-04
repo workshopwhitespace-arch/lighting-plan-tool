@@ -415,6 +415,23 @@ export interface CloudDeleteResult {
 }
 
 /**
+ * Checks whether an authenticated user session is active.
+ */
+export async function isUserAuthenticated(): Promise<boolean> {
+  if (!isCloudConfigured()) return false;
+  const supabase = getBrowserSupabase();
+  if (!supabase) return false;
+  try {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    return Boolean(user);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Permanently removes a project from Supabase.
  * Database foreign key cascade ensures all nested floors, drawings, and
  * fixture instances are also removed.
@@ -447,7 +464,8 @@ export async function deleteProjectFromCloud(
     const { error } = await supabase
       .from("projects")
       .delete()
-      .eq("id", projectId);
+      .eq("id", projectId)
+      .eq("user_id", user.id);
 
     if (error) {
       console.warn("Failed to delete project from cloud:", error);

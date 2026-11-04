@@ -460,13 +460,70 @@ export function parseProjects(raw: string | null): Project[] {
   }
 }
 
-/** Reads projects from local storage. Safe to call on the server (returns []). */
+export const DELETED_PROJECTS_KEY = "lumen.plan.deleted_projects.v1";
+
+export function loadDeletedProjectIds(): Set<string> {
+  if (typeof window === "undefined") {
+    return new Set();
+  }
+  try {
+    const raw = window.localStorage.getItem(DELETED_PROJECTS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveDeletedProjectIds(ids: Set<string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      DELETED_PROJECTS_KEY,
+      JSON.stringify(Array.from(ids)),
+    );
+  } catch {
+    // Ignore quota issues
+  }
+}
+
+export function markProjectAsDeleted(id: string): void {
+  const set = loadDeletedProjectIds();
+  set.add(id);
+  saveDeletedProjectIds(set);
+}
+
+export function clearDeletedProject(id: string): void {
+  const set = loadDeletedProjectIds();
+  if (set.has(id)) {
+    set.delete(id);
+    saveDeletedProjectIds(set);
+  }
+}
+
+export function isProjectMarkedAsDeleted(id: string): boolean {
+  return loadDeletedProjectIds().has(id);
+}
+
+/** Reads projects from local storage. Safe to call on the server (returns []). Automatically filters out deleted projects. */
 export function loadProjects(): Project[] {
   if (typeof window === "undefined") {
     return EMPTY_PROJECTS;
   }
   try {
-    return parseProjects(window.localStorage.getItem(STORAGE_KEY));
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const parsed = parseProjects(raw);
+    const deletedIds = loadDeletedProjectIds();
+    if (deletedIds.size === 0) {
+      return parsed;
+    }
+    const filtered = parsed.filter((p) => !deletedIds.has(p.id));
+    if (filtered.length !== parsed.length) {
+      // Evict deleted projects from local storage
+      saveProjects(filtered);
+    }
+    return filtered;
   } catch {
     // Storage unavailable (private mode, disabled, etc.)
     return EMPTY_PROJECTS;

@@ -1,4 +1,4 @@
-import { loadProjects, type Project, type Floor } from "@/lib/projects";
+import { loadProjects, loadDeletedProjectIds, type Project, type Floor } from "@/lib/projects";
 import {
   CLEANUP_DELETED_MODELS,
   loadFixtureLibrary,
@@ -221,7 +221,9 @@ export interface MigrationResult {
  * Inspects all local browser data (LocalStorage projects, custom fixture library, and IndexedDB drawing blobs).
  */
 export async function inspectLocalData(): Promise<LocalDataInventory> {
-  const projects = loadProjects();
+  const deletedProjectIds = loadDeletedProjectIds();
+  const rawProjects = loadProjects();
+  const projects = rawProjects.filter((p) => !deletedProjectIds.has(p.id));
   const allLibrary = loadFixtureLibrary();
 
   const defaultIds = new Set(DEFAULT_LIBRARY_FIXTURES.map((f) => f.id));
