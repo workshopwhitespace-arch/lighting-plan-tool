@@ -361,7 +361,8 @@ export async function exportToPdf(
 
         // RENDER VECTOR FIXTURE SYMBOLS (Circles only — no internal graphics or text beside circles)
         const fixtures = floor.fixtures ?? [];
-        const symbolRadius = 2.2; // mm
+        // Reduce circle size by 40% (new size = 60% of original 2.2mm = 1.32mm)
+        const symbolRadius = 1.32; // mm
 
         fixtures.forEach((f) => {
           if (crop && !geometry.usesSheet) {
@@ -380,12 +381,11 @@ export async function exportToPdf(
           const [r, g, b] = hexToRgb(f.color);
 
           doc.setFillColor(r, g, b);
-          doc.setDrawColor(255, 255, 255);
-          doc.setLineWidth(0.4);
-          doc.circle(fx, fy, symbolRadius, "FD");
+          // Removed outer border/stroke from circular fixture symbols (fill only)
+          doc.circle(fx, fy, symbolRadius, "F");
         });
 
-        // Side Fixture Legend Card on Drawing Page (Model Name Only — no wattage, finish, or qty)
+        // Side Fixture Legend Card on Drawing Page (Wattage + Model Name with assigned color)
         const legendX = pageWidth - 15 - legendWidth;
         const legendY = 28;
         const legendH = pageHeight - 38;
@@ -399,14 +399,31 @@ export async function exportToPdf(
         doc.setTextColor(217, 119, 6);
         doc.text("FIXTURE LEGEND", legendX + 4, legendY + 7);
 
-        // Distinct models on this floor: one entry per model with assigned model color
-        const legendModels: { model: string; color: string }[] = [];
-        const seenModels = new Set<string>();
+        // Distinct fixture entries on this floor: one entry per model+wattage with assigned color
+        interface LegendItem {
+          label: string;
+          model: string;
+          color: string;
+        }
+        const legendItems: LegendItem[] = [];
+        const seenLegendKeys = new Set<string>();
+
         for (const f of floor.fixtures ?? []) {
-          const modelName = f.model || "Unknown Fixture";
-          if (!seenModels.has(modelName)) {
-            seenModels.add(modelName);
-            legendModels.push({ model: modelName, color: f.color });
+          const entry = libraryMap?.get(f.typeId);
+          const ratedWattage = Number.isFinite(f.wattage) && f.wattage > 0 ? f.wattage : 0;
+          const wattageLabel = f.wattageLabel || entry?.wattageLabels?.[ratedWattage];
+          const wattageText = wattageLabel ? wattageLabel.trim() : (ratedWattage > 0 ? `${ratedWattage}W` : "");
+          const modelName = f.model || entry?.model || "Unknown Fixture";
+          const label = !wattageText
+            ? modelName
+            : modelName.toLowerCase().startsWith(wattageText.toLowerCase() + " ")
+            ? modelName
+            : `${wattageText} ${modelName}`;
+
+          const key = `${label}__${f.color.toLowerCase().trim()}`;
+          if (!seenLegendKeys.has(key)) {
+            seenLegendKeys.add(key);
+            legendItems.push({ label, model: modelName, color: f.color });
           }
         }
 
@@ -415,7 +432,7 @@ export async function exportToPdf(
         const rectH = 4.8; // mm
         const circleR = 1.35; // mm solid circle centered inside rectangle
 
-        legendModels.slice(0, 16).forEach((item) => {
+        legendItems.slice(0, 16).forEach((item) => {
           const [r, g, b] = hexToRgb(item.color);
           const rectOpacity = getLegendRectOpacity(floor, item.color, item.model);
           const rectX = legendX + 4;
@@ -430,20 +447,18 @@ export async function exportToPdf(
           doc.rect(rectX, rectY, rectW, rectH, "F");
           doc.restoreGraphicsState();
 
-          // 2. Exactly ONE solid circle centered in the rectangle (100% opacity, same color)
+          // 2. Exactly ONE solid circle centered in the rectangle (100% opacity, same color, no border)
           doc.saveGraphicsState();
           doc.setGState(getGState(1.0));
           doc.setFillColor(r, g, b);
-          doc.setDrawColor(255, 255, 255);
-          doc.setLineWidth(0.25);
-          doc.circle(centerX, centerY, circleR, "FD");
+          doc.circle(centerX, centerY, circleR, "F");
           doc.restoreGraphicsState();
 
-          // 3. Fixture model name immediately to the right of its rectangle
+          // 3. Fixture wattage + model name immediately to the right of its rectangle
           doc.setFont("helvetica", "bold");
           doc.setFontSize(8);
           doc.setTextColor(17, 24, 39);
-          doc.text(item.model, rectX + rectW + 2.5, centerY + 1.1);
+          doc.text(item.label, rectX + rectW + 2.5, centerY + 1.1);
 
           legY += 7.8;
         });

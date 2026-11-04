@@ -244,9 +244,9 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
       const result = await exportToPdf(project, libraryMap, baseDrawingOptions);
       expect(result.success).toBe(true);
 
-      // Verify legend contains 3 distinct models (DL-7W, SP-12W, LN-18W)
+      // Verify legend contains 3 distinct models with wattage prefix (7W DL-7W, 12W SP-12W, 18W LN-18W)
       const legendModelTexts = recordedPdfTexts.filter((t) =>
-        ["DL-7W", "SP-12W", "LN-18W"].includes(t.text),
+        ["7W DL-7W", "12W SP-12W", "18W LN-18W"].includes(t.text),
       );
       expect(legendModelTexts.length).toBe(3);
 
