@@ -103,7 +103,7 @@ export function AuthDialog({
             </div>
             <div>
               <DialogTitle className="text-base font-semibold">
-                {mode === "signin" ? "Sign In to Lumen Plan" : "Create Cloud Account"}
+                {mode === "signin" ? "Sign In to Lighting Layout Tool" : "Create Cloud Account"}
               </DialogTitle>
               <DialogDescription className="text-xs">
                 {mode === "signin"

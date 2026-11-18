@@ -136,6 +136,15 @@ function parseFixture(raw: unknown): FixtureInstance | null {
   const creationIndex = typeof raw.creationIndex === "number" && raw.creationIndex >= 1 ? raw.creationIndex : undefined;
   const includeFinish = typeof raw.includeFinish === "boolean" ? raw.includeFinish : undefined;
   const includeCct = typeof raw.includeCct === "boolean" ? raw.includeCct : undefined;
+  const wattageLabel = asTrimmedString(raw.wattageLabel) || undefined;
+  const rotation =
+    typeof raw.rotation === "number" && Number.isFinite(raw.rotation)
+      ? ((Math.round(raw.rotation) % 360) + 360) % 360
+      : undefined;
+  const scale =
+    typeof raw.scale === "number" && Number.isFinite(raw.scale) && raw.scale > 0
+      ? Math.round(Math.max(0.1, Math.min(10, raw.scale)) * 100) / 100
+      : undefined;
 
   return {
     id,
@@ -154,6 +163,9 @@ function parseFixture(raw: unknown): FixtureInstance | null {
     ...(creationIndex ? { creationIndex } : {}),
     ...(includeFinish !== undefined ? { includeFinish } : {}),
     ...(includeCct !== undefined ? { includeCct } : {}),
+    ...(wattageLabel ? { wattageLabel } : {}),
+    ...(rotation !== undefined ? { rotation } : {}),
+    ...(scale !== undefined ? { scale } : {}),
   };
 }
 

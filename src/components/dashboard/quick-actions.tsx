@@ -3,7 +3,7 @@
 import { NewProjectDialog } from "@/components/projects/new-project-dialog";
 import { Button } from "@/components/ui/button";
 import { useProjects } from "@/hooks/use-projects";
-import { CalendarClockIcon, LightbulbIcon, PlusIcon } from "lucide-react";
+import { LightbulbIcon, PlusIcon } from "lucide-react";
 import Link from "next/link";
 import type { ComponentType } from "react";
 
@@ -70,12 +70,6 @@ export function QuickActions() {
         icon={LightbulbIcon}
         title="Browse fixture library"
         description="Luminaires and accessories"
-      />
-      <QuickActionLink
-        href="/schedules"
-        icon={CalendarClockIcon}
-        title="Schedules & exports"
-        description="Schedules of record and drawing sets"
       />
     </div>
   );

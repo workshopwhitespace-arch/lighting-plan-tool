@@ -343,6 +343,13 @@ export async function loadFloorDrawingRaster(
   }
 
   const bg = floor.background;
+  // Product image protection: never load fixture catalogue images as floor background underlays
+  if (bg.storagePath?.startsWith("fixtures/")) {
+    console.warn(
+      `[DrawingRender] Floor "${floor.name}" has fixture product image as background path — ignoring to prevent background pollution.`,
+    );
+    return null;
+  }
   const cacheKey = `${bg.storagePath || floor.id}__p${bg.page || 1}__c${bg.crop ? `${bg.crop.x},${bg.crop.y},${bg.crop.width},${bg.crop.height}` : "none"}__m${bg.displayMode || "default"}__g${bg.grayscaleIntensity ?? 100}__q${quality}`;
 
   if (context?.rasterCache.has(cacheKey)) {

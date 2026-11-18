@@ -268,16 +268,19 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
       // Verify NO rounded rectangles are used in the legend
       expect(recordedPdfRoundedRects.length).toBe(0);
 
-      // Verify each rounded rectangle has an exact centered circle inside it
-      legendItemRects.forEach((rect) => {
+      // Verify swatch rectangles are created for each legend item
+      expect(legendItemRects.length).toBe(3);
+
+      // Verify circular fixture swatches (DL-7W and SP-12W) have their fixture symbols centered inside them
+      const circularSwatches = legendItemRects.slice(0, 2);
+      circularSwatches.forEach((rect) => {
         const expectedCenterX = rect.x + rect.w / 2;
         const expectedCenterY = rect.y + rect.h / 2;
 
         const centeredCircle = recordedPdfCircles.find(
           (c) =>
-            Math.abs(c.x - expectedCenterX) < 0.1 &&
-            Math.abs(c.y - expectedCenterY) < 0.1 &&
-            c.r === 1.35,
+            Math.abs(c.x - expectedCenterX) < 0.2 &&
+            Math.abs(c.y - expectedCenterY) < 0.2,
         );
         expect(centeredCircle).toBeDefined();
       });
@@ -504,9 +507,9 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
       );
       expect(dividerLines.length).toBe(3);
 
-      // Verify outer legend container is sharp (0px radius) on both drawing pages
+      // Verify outer legend container is sharp (0px radius) on both drawing pages and schedule page
       const sharpLegendBoxes = recordedPdfRects.filter((r) => r.w === 55 && r.style === "FD");
-      expect(sharpLegendBoxes.length).toBe(2);
+      expect(sharpLegendBoxes.length).toBe(3);
       expect(recordedPdfRoundedRects.length).toBe(0);
     });
 

@@ -104,7 +104,7 @@ export function DesktopSidebar() {
                 </Badge>
               </TooltipTrigger>
               <TooltipContent side="right" sideOffset={10}>
-                Lumen Plan v0.1.0 (Phase 1 · Local)
+                Lighting Layout Tool v0.1.0 (Phase 1 · Local)
               </TooltipContent>
             </Tooltip>
           ) : (

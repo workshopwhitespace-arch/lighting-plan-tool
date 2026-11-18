@@ -8,6 +8,8 @@
  */
 
 import type { AreaShape } from "@/lib/editor/area-types";
+import type { FloorBackground } from "@/lib/projects";
+import type { SheetOrientation } from "@/lib/editor/sheet";
 export * from "@/lib/editor/area-types";
 
 export type FixtureId = string;
@@ -62,6 +64,8 @@ export interface FixtureInstance {
   includeCct?: boolean;
   /** Rotation angle in degrees (0–359) */
   rotation?: number;
+  /** Uniform scale multiplier (e.g. 1.0 = 100%, 0.8 = 80%, 1.2 = 120%) */
+  scale?: number;
 }
 
 /** Mapping of model identifiers to assigned drawing colors and palette indices. */
@@ -75,6 +79,12 @@ export interface EditorDoc {
   modelColors?: ModelColorMap;
   /** Tombstones for reliably preventing deleted fixtures from reappearing */
   deletedFixtureIds?: string[];
+  /** Floor background drawing metadata (including plan layout, crop, opacity, lock, etc.) */
+  background?: FloorBackground | null;
+  /** Direct floor plan background opacity override (0 to 100) */
+  backgroundOpacity?: number;
+  /** Fixed A3 sheet orientation for this floor */
+  sheetOrientation?: SheetOrientation;
 }
 
 export type EditorTool =

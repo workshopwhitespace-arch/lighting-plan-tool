@@ -1,6 +1,5 @@
 import type { LucideIcon } from "lucide-react";
 import {
-  CalendarClock,
   FolderKanban,
   LayoutDashboard,
   Lightbulb,
@@ -48,17 +47,6 @@ export const NAV_SECTIONS: NavSection[] = [
       },
     ],
   },
-  {
-    title: "Output",
-    items: [
-      {
-        label: "Schedules & Exports",
-        href: "/schedules",
-        icon: CalendarClock,
-        description: "Schedules of record and drawing sets",
-      },
-    ],
-  },
 ];
 
 export const SETTINGS_NAV_ITEM: NavItem = {
@@ -73,10 +61,18 @@ export const ALL_NAV_ITEMS: NavItem[] = [
   SETTINGS_NAV_ITEM,
 ];
 
+/** Specific standalone route title overrides */
+const STANDALONE_PAGE_TITLES: Record<string, string> = {
+  "/schedules": "Schedules & Quantities",
+};
+
 /** Resolves the visible page title for a given pathname. */
 export function pageTitleFor(pathname: string): string {
+  if (STANDALONE_PAGE_TITLES[pathname]) {
+    return STANDALONE_PAGE_TITLES[pathname];
+  }
   const match = ALL_NAV_ITEMS.find(
     (item) => pathname === item.href || pathname.startsWith(`${item.href}/`),
   );
-  return match?.label ?? "Lumen Plan";
+  return match?.label ?? "Lighting Layout Tool";
 }

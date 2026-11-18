@@ -21,33 +21,33 @@ export interface PaletteColor {
 }
 
 /**
- * Exactly 20 distinct, high-contrast architectural colors.
- * Tested for colorblind distinguishability and readability on architectural linework.
+ * Exactly 20 distinct, visually comfortable architectural pastel colors.
+ * Tested for colorblind distinguishability, softer aesthetic, and readability on white/light-grey linework.
  */
 export const FIXED_20_PALETTE: readonly PaletteColor[] = [
-  { index: 1, hex: "#E11D48", name: "Rose Crimson", darkText: false },
-  { index: 2, hex: "#EA580C", name: "Burnt Orange", darkText: false },
-  { index: 3, hex: "#D97706", name: "Amber Orange", darkText: false },
-  { index: 4, hex: "#CA8A04", name: "Warm Yellow", darkText: true },
-  { index: 5, hex: "#65A30D", name: "Lime Olive", darkText: false },
-  { index: 6, hex: "#16A34A", name: "Emerald Green", darkText: false },
-  { index: 7, hex: "#0D9488", name: "Teal Green", darkText: false },
-  { index: 8, hex: "#0891B2", name: "Cyan Teal", darkText: false },
-  { index: 9, hex: "#0284C7", name: "Sky Blue", darkText: false },
-  { index: 10, hex: "#2563EB", name: "Sapphire Blue", darkText: false },
-  { index: 11, hex: "#4F46E5", name: "Indigo", darkText: false },
-  { index: 12, hex: "#7C3AED", name: "Vivid Violet", darkText: false },
-  { index: 13, hex: "#9333EA", name: "Purple", darkText: false },
-  { index: 14, hex: "#C026D3", name: "Fuchsia", darkText: false },
-  { index: 15, hex: "#DB2777", name: "Rose Pink", darkText: false },
-  { index: 16, hex: "#DC2626", name: "Ruby Red", darkText: false },
-  { index: 17, hex: "#059669", name: "Jade Green", darkText: false },
-  { index: 18, hex: "#475569", name: "Slate Charcoal", darkText: false },
-  { index: 19, hex: "#64748B", name: "Cool Grey", darkText: false },
-  { index: 20, hex: "#1E293B", name: "Midnight Navy", darkText: false },
+  { index: 1, hex: "#E06D85", name: "Pastel Rose", darkText: false },
+  { index: 2, hex: "#E07A50", name: "Pastel Peach", darkText: false },
+  { index: 3, hex: "#E08C42", name: "Pastel Apricot", darkText: false },
+  { index: 4, hex: "#C89432", name: "Pastel Honey", darkText: false },
+  { index: 5, hex: "#82A066", name: "Pastel Sage", darkText: false },
+  { index: 6, hex: "#529F76", name: "Pastel Mint", darkText: false },
+  { index: 7, hex: "#449E8E", name: "Pastel Seafoam", darkText: false },
+  { index: 8, hex: "#4293A7", name: "Pastel Aqua", darkText: false },
+  { index: 9, hex: "#528EC7", name: "Pastel Sky Blue", darkText: false },
+  { index: 10, hex: "#637FD5", name: "Pastel Periwinkle", darkText: false },
+  { index: 11, hex: "#777DC8", name: "Pastel Indigo", darkText: false },
+  { index: 12, hex: "#9376D0", name: "Pastel Violet", darkText: false },
+  { index: 13, hex: "#B06EBC", name: "Pastel Orchid", darkText: false },
+  { index: 14, hex: "#C26D9B", name: "Pastel Mauve", darkText: false },
+  { index: 15, hex: "#DC75A3", name: "Pastel Petal Pink", darkText: false },
+  { index: 16, hex: "#C6625B", name: "Pastel Terracotta", darkText: false },
+  { index: 17, hex: "#4F9077", name: "Pastel Forest Mint", darkText: false },
+  { index: 18, hex: "#7C7582", name: "Pastel Warm Taupe", darkText: false },
+  { index: 19, hex: "#637586", name: "Pastel Cool Slate", darkText: false },
+  { index: 20, hex: "#4A5868", name: "Pastel Muted Steel", darkText: false },
 ] as const;
 
-export const DEFAULT_PALETTE_COLOR = FIXED_20_PALETTE[0]; // #E11D48 (Color 1)
+export const DEFAULT_PALETTE_COLOR = FIXED_20_PALETTE[0]; // #E06D85 (Color 1: Pastel Rose)
 
 /** Finds a palette color by 1-based index (1-20) or fallback. */
 export function getPaletteColorByIndex(index: number): PaletteColor {

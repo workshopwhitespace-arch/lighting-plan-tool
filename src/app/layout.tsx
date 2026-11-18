@@ -13,8 +13,8 @@ const inter = Inter({
 
 export const metadata: Metadata = {
   title: {
-    default: "Lumen Plan — Lighting plan automation",
-    template: "%s · Lumen Plan",
+    default: "Lighting Layout Tool",
+    template: "%s · Lighting Layout Tool",
   },
   description:
     "Plan, schedule and export professional lighting layouts from a single workspace.",

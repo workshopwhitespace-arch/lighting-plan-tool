@@ -172,9 +172,10 @@ export async function createThumbnailDataUrl(
  * Resolves the actual product image Data URL for a fixture variant.
  * 
  * Lookup precedence:
- * 1. Locally uploaded image from IndexedDB via `getFixtureImage(variantId)`
- * 2. `entry.imageUrl` from libraryMap
- * 3. `variant.imageUrl`
+ * 1. Locally uploaded image from IndexedDB via `getFixtureImage(variantId)` or `getFixtureImage(model)`
+ * 2. Locally uploaded image in IndexedDB for matching libraryMap entry id
+ * 3. `entry.imageUrl` from libraryMap (signed URL or remote HTTPS / data: URL)
+ * 4. `variant.imageUrl`
  * 
  * Returns base64 Data URL or null if no image is available.
  */
@@ -191,7 +192,7 @@ export async function resolveVariantImageDataUrl(
   }
 
   const promise = (async (): Promise<string | null> => {
-    // 1. Check local uploaded image blob from IndexedDB (or memory store)
+    // 1. Check local uploaded image blob from IndexedDB by variantId or model
     if (variant.variantId) {
       try {
         const blob = await getFixtureImage(variant.variantId);
@@ -215,37 +216,76 @@ export async function resolveVariantImageDataUrl(
     }
 
     // 2. Check library catalog entry imageUrl or variant imageUrl
-    const entry = variant.variantId && libraryMap ? libraryMap.get(variant.variantId) : undefined;
-    const rawUrl = entry?.imageUrl || variant.imageUrl;
+    const entry =
+      libraryMap && variant.variantId ? libraryMap.get(variant.variantId) : undefined;
+    const fallbackEntry =
+      !entry && libraryMap && variant.model
+        ? libraryMap.get(variant.model) ||
+          Array.from(libraryMap.values()).find(
+            (f) => f.model.toLowerCase() === variant.model.toLowerCase(),
+          )
+        : undefined;
+
+    // Also check local IndexedDB for matching library catalog entry id
+    if (entry?.id && entry.id !== variant.variantId) {
+      try {
+        const blob = await getFixtureImage(entry.id);
+        if (blob && blob.size > 0) {
+          return await blobToDataUrl(blob);
+        }
+      } catch {}
+    }
+    if (fallbackEntry?.id && fallbackEntry.id !== variant.variantId) {
+      try {
+        const blob = await getFixtureImage(fallbackEntry.id);
+        if (blob && blob.size > 0) {
+          return await blobToDataUrl(blob);
+        }
+      } catch {}
+    }
+
+    const rawUrl = entry?.imageUrl || fallbackEntry?.imageUrl || variant.imageUrl;
 
     if (rawUrl && !rawUrl.startsWith("blob:")) {
       if (rawUrl.startsWith("data:")) {
         return rawUrl;
       }
       let urlToFetch = rawUrl;
-      if (!rawUrl.startsWith("http")) {
-        // Resolve private Supabase Storage path
+      if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {
+        // Resolve private Supabase Storage path to fresh signed URL
         try {
           const signed = await getSignedFixtureImageUrl(rawUrl);
           if (signed) {
             urlToFetch = signed;
           }
         } catch {
-          // Fallback to rawUrl
+          // Fallback
         }
       }
-      if (typeof fetch === "function" && urlToFetch.startsWith("http")) {
+      if (typeof fetch === "function" && (urlToFetch.startsWith("http://") || urlToFetch.startsWith("https://"))) {
         try {
           const resp = await fetch(urlToFetch);
           if (resp.ok) {
             const blob = await resp.blob();
+            // Cache locally in IndexedDB for subsequent offline and instant reads
+            if (variant.variantId) {
+              void getFixtureImage(variant.variantId).then((existing) => {
+                if (!existing) {
+                  void import("@/lib/fixtures/fixture-images").then(({ saveFixtureImage }) => {
+                    void saveFixtureImage(variant.variantId, blob, blob.type, variant.model);
+                  });
+                }
+              });
+            }
             return await blobToDataUrl(blob);
           }
         } catch {
-          // Fetch failed, return urlToFetch as fallback
+          // Fetch failed (e.g. offline or CORS)
         }
       }
-      return urlToFetch;
+      if (urlToFetch.startsWith("http://") || urlToFetch.startsWith("https://")) {
+        return urlToFetch;
+      }
     }
 
     return null;
@@ -256,6 +296,31 @@ export async function resolveVariantImageDataUrl(
   }
 
   return promise;
+}
+
+/**
+ * Resolves the persistent base64 Data URL for a FixtureLibraryEntry.
+ * Checks local IndexedDB first, then resolves remote URLs / Supabase Storage paths.
+ */
+export async function resolveLibraryEntryImageDataUrl(
+  entry: Pick<FixtureLibraryEntry, "id" | "model" | "imageUrl">,
+  libraryMap?: ReadonlyMap<string, FixtureLibraryEntry>,
+): Promise<string | null> {
+  const variantGroup: VariantQuantityGroup = {
+    variantId: entry.id,
+    model: entry.model,
+    imageUrl: entry.imageUrl,
+    wattage: 0,
+    wattageLabel: "",
+    color: "#000000",
+    symbol: "downlight",
+    finish: "",
+    cct: "",
+    quantity: 0,
+    automationQuantity: 0,
+    totalWattage: 0,
+  };
+  return resolveVariantImageDataUrl(variantGroup, libraryMap);
 }
 
 /**

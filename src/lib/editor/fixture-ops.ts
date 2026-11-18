@@ -639,3 +639,57 @@ export function setFixturesRotation(
     };
   });
 }
+
+/**
+ * Sets the exact uniform scale factor for the specified fixtures.
+ * Constrains scale to [0.2, 5.0] (20% to 500%) and rounds to 2 decimal places.
+ * Crucially, each fixture scales around its own center; (x, y) coordinates remain unchanged.
+ */
+export function setFixturesScale(
+  doc: EditorDoc,
+  ids: readonly FixtureId[],
+  scaleFactor: number,
+): EditorDoc {
+  if (ids.length === 0) {
+    return doc;
+  }
+  const idSet = new Set(ids);
+  const clampedScale = Math.round(Math.max(0.2, Math.min(5.0, scaleFactor)) * 100) / 100;
+  return mapFixtures(doc, idSet, (fixture) => {
+    const currentScale = fixture.scale ?? 1.0;
+    if (Math.abs(currentScale - clampedScale) < 0.001) {
+      return fixture;
+    }
+    return {
+      ...fixture,
+      scale: clampedScale,
+    };
+  });
+}
+
+/**
+ * Adjusts the uniform scale of the specified fixtures by a delta factor (e.g. +0.1 for +10%).
+ * Constrains resulting scale to [0.2, 5.0] and rounds to 2 decimal places.
+ * Each fixture scales around its own center; positions and distance between fixture centers are preserved.
+ */
+export function scaleFixtures(
+  doc: EditorDoc,
+  ids: readonly FixtureId[],
+  deltaFactor: number,
+): EditorDoc {
+  if (ids.length === 0 || deltaFactor === 0) {
+    return doc;
+  }
+  const idSet = new Set(ids);
+  return mapFixtures(doc, idSet, (fixture) => {
+    const currentScale = fixture.scale ?? 1.0;
+    const nextScale = Math.round(Math.max(0.2, Math.min(5.0, currentScale + deltaFactor)) * 100) / 100;
+    if (Math.abs(currentScale - nextScale) < 0.001) {
+      return fixture;
+    }
+    return {
+      ...fixture,
+      scale: nextScale,
+    };
+  });
+}

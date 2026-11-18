@@ -876,6 +876,113 @@ export function PropertiesPanel({
             </div>
           </div>
 
+          <Separator />
+
+          {/* Scale Controls */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="prop-scale" className="text-[11px] text-muted-foreground">
+                Scale
+              </Label>
+              <Badge variant="secondary" className="h-5 text-[10px] font-mono">
+                {`${Math.round((single.scale ?? 1.0) * 100)}%`}
+              </Badge>
+            </div>
+
+            <div className="grid grid-cols-4 gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const current = single.scale ?? 1.0;
+                  const next = Math.round(Math.max(0.2, current - 0.1) * 100) / 100;
+                  patch({ scale: next }, `props:${single.id}:scale`);
+                }}
+                title="Decrease size by 10%"
+                aria-label="Scale -10%"
+                data-testid="fixture-prop-scale-dec"
+                className="h-7 text-xs px-1"
+              >
+                -10%
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const current = single.scale ?? 1.0;
+                  const next = Math.round(Math.min(5.0, current + 0.1) * 100) / 100;
+                  patch({ scale: next }, `props:${single.id}:scale`);
+                }}
+                title="Increase size by 10%"
+                aria-label="Scale +10%"
+                data-testid="fixture-prop-scale-inc"
+                className="h-7 text-xs px-1"
+              >
+                +10%
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => patch({ scale: 0.8 }, `props:${single.id}:scale`)}
+                title="Set size to 80%"
+                aria-label="Set 80%"
+                data-testid="fixture-prop-scale-80"
+                className="h-7 text-xs px-1"
+              >
+                80%
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => patch({ scale: 1.0 }, `props:${single.id}:scale`)}
+                title="Reset scale to 100%"
+                aria-label="Reset scale to 100%"
+                data-testid="fixture-prop-scale-reset"
+                className="h-7 text-xs px-1 text-muted-foreground hover:text-foreground"
+              >
+                100%
+              </Button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Slider
+                value={[Math.round((single.scale ?? 1.0) * 100)]}
+                min={20}
+                max={300}
+                step={5}
+                onValueChange={([val]) =>
+                  patch({ scale: Math.round(val) / 100 }, `props:${single.id}:scale`)
+                }
+                className="flex-1"
+                data-testid="fixture-prop-scale-slider"
+              />
+              <div className="flex items-center gap-1 w-16">
+                <Input
+                  id="prop-scale"
+                  type="number"
+                  min={20}
+                  max={500}
+                  step={5}
+                  value={Math.round((single.scale ?? 1.0) * 100)}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (Number.isFinite(val) && val > 0) {
+                      const normalized = Math.round(Math.max(20, Math.min(500, val))) / 100;
+                      patch({ scale: normalized }, `props:${single.id}:scale`);
+                    }
+                  }}
+                  className="h-7 text-center font-mono text-xs px-1"
+                  data-testid="fixture-prop-scale-input"
+                />
+                <span className="text-xs text-muted-foreground select-none">%</span>
+              </div>
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-3">
             <NumberField
               label="X (plan units)"
@@ -1148,6 +1255,123 @@ export function PropertiesPanel({
                 className="h-7 flex-1 font-mono text-[11px] uppercase"
                 aria-label="Drawing colour hex for selection"
               />
+            </div>
+          </div>
+
+          <Separator />
+
+          {/* Multi-Fixture Scale Controls (Scales each fixture around its own center) */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="multi-scale" className="text-[11px] text-muted-foreground">
+                Scale (each fixture around center)
+              </Label>
+              <Badge variant="secondary" className="h-5 text-[10px] font-mono">
+                {selectedFixtures.every((f) => (f.scale ?? 1.0) === (selectedFixtures[0].scale ?? 1.0))
+                  ? `${Math.round((selectedFixtures[0].scale ?? 1.0) * 100)}%`
+                  : "Mixed"}
+              </Badge>
+            </div>
+
+            <div className="grid grid-cols-4 gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  editor.scaleSelection?.(-0.1);
+                }}
+                title="Decrease size by 10% (each around center)"
+                aria-label="Scale selection -10%"
+                data-testid="multi-fixture-scale-dec"
+                className="h-7 text-xs px-1"
+              >
+                -10%
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  editor.scaleSelection?.(0.1);
+                }}
+                title="Increase size by 10% (each around center)"
+                aria-label="Scale selection +10%"
+                data-testid="multi-fixture-scale-inc"
+                className="h-7 text-xs px-1"
+              >
+                +10%
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  editor.setSelectionScale?.(0.8);
+                }}
+                title="Set size to 80% (each around center)"
+                aria-label="Set selection 80%"
+                data-testid="multi-fixture-scale-80"
+                className="h-7 text-xs px-1"
+              >
+                80%
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  editor.setSelectionScale?.(1.0);
+                }}
+                title="Reset scale to 100% (each around center)"
+                aria-label="Reset selection scale to 100%"
+                data-testid="multi-fixture-scale-reset"
+                className="h-7 text-xs px-1 text-muted-foreground hover:text-foreground"
+              >
+                100%
+              </Button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Slider
+                value={[
+                  selectedFixtures.every((f) => (f.scale ?? 1.0) === (selectedFixtures[0].scale ?? 1.0))
+                    ? Math.round((selectedFixtures[0].scale ?? 1.0) * 100)
+                    : 100,
+                ]}
+                min={20}
+                max={300}
+                step={5}
+                onValueChange={([val]) => {
+                  editor.setSelectionScale?.(Math.round(val) / 100);
+                }}
+                className="flex-1"
+                data-testid="multi-fixture-scale-slider"
+              />
+              <div className="flex items-center gap-1 w-16">
+                <Input
+                  id="multi-scale"
+                  type="number"
+                  min={20}
+                  max={500}
+                  step={5}
+                  value={
+                    selectedFixtures.every((f) => (f.scale ?? 1.0) === (selectedFixtures[0].scale ?? 1.0))
+                      ? Math.round((selectedFixtures[0].scale ?? 1.0) * 100)
+                      : 100
+                  }
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (Number.isFinite(val) && val > 0) {
+                      const normalized = Math.round(Math.max(20, Math.min(500, val))) / 100;
+                      editor.setSelectionScale?.(normalized);
+                    }
+                  }}
+                  className="h-7 text-center font-mono text-xs px-1"
+                  data-testid="multi-fixture-scale-input"
+                />
+                <span className="text-xs text-muted-foreground select-none">%</span>
+              </div>
             </div>
           </div>
 

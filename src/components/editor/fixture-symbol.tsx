@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { FixtureInstance } from "@/lib/editor/types";
+import type { FixtureInstance, SymbolType } from "@/lib/editor/types";
 
 /**
  * Draws a single fixture symbol in plan units.
@@ -15,7 +15,11 @@ export interface FixtureSymbolProps {
 
 const SYMBOL_SIZE = 22;
 
-function SymbolShape({ fixture }: { fixture: FixtureInstance }) {
+export function SymbolShape({
+  fixture,
+}: {
+  fixture: { symbol: SymbolType; color: string; rotation?: number; scale?: number };
+}) {
   const color = fixture.color;
   switch (fixture.symbol) {
     case "trimless":
@@ -323,6 +327,15 @@ export const FixtureSymbol = React.memo(function FixtureSymbol({
   fixture,
   selected,
 }: FixtureSymbolProps) {
+  const scale = fixture.scale ?? 1.0;
+  const scaledSize = SYMBOL_SIZE * scale;
+  const innerTransform = [
+    fixture.rotation ? `rotate(${fixture.rotation})` : "",
+    scale !== 1.0 ? `scale(${scale})` : "",
+  ]
+    .filter(Boolean)
+    .join(" ") || undefined;
+
   return (
     <g
       transform={`translate(${fixture.x} ${fixture.y})`}
@@ -332,14 +345,14 @@ export const FixtureSymbol = React.memo(function FixtureSymbol({
     >
       {/* Generous invisible hit area so small symbols stay clickable. */}
       <circle
-        r={SYMBOL_SIZE / 2 + 4}
+        r={Math.max(12, scaledSize / 2 + 4)}
         fill="transparent"
         stroke="none"
         pointerEvents="all"
       />
       {selected && (
         <circle
-          r={SYMBOL_SIZE / 2 + 2}
+          r={scaledSize / 2 + 2}
           fill="none"
           stroke="#F59E0B"
           strokeWidth={2.5}
@@ -347,14 +360,14 @@ export const FixtureSymbol = React.memo(function FixtureSymbol({
           pointerEvents="none"
         />
       )}
-      <g transform={fixture.rotation ? `rotate(${fixture.rotation})` : undefined}>
+      <g transform={innerTransform}>
         <SymbolShape fixture={fixture} />
       </g>
       {selected && (
         <circle
           r={2}
-          cx={SYMBOL_SIZE / 2 + 2}
-          cy={SYMBOL_SIZE / 2 + 2}
+          cx={scaledSize / 2 + 2}
+          cy={scaledSize / 2 + 2}
           fill="#F59E0B"
           pointerEvents="none"
         />
@@ -362,7 +375,7 @@ export const FixtureSymbol = React.memo(function FixtureSymbol({
       <title>{`${fixture.model} · ${fixture.wattage} W · ${fixture.cct}\n(${fixture.x}, ${fixture.y})`}</title>
       {selected && (
         <text
-          y={-SYMBOL_SIZE / 2 - 8}
+          y={-scaledSize / 2 - 8}
           textAnchor="middle"
           className="fill-amber-600 text-[9px] font-semibold"
           pointerEvents="none"

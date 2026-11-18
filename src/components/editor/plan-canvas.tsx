@@ -216,6 +216,19 @@ interface RotateFixtureDrag {
   moved: boolean;
 }
 
+interface ScaleFixtureDrag {
+  kind: "scale-fixture";
+  fixtureId: FixtureId;
+  centerX: number;
+  centerY: number;
+  rect: DOMRect;
+  baseDoc: EditorDoc;
+  initialScale: number;
+  currentScale: number;
+  baseDistance: number;
+  moved: boolean;
+}
+
 type Drag =
   | MoveDrag
   | MoveAreaDrag
@@ -227,6 +240,7 @@ type Drag =
   | ResizePlanDrag
   | MovePlanDrag
   | RotateFixtureDrag
+  | ScaleFixtureDrag
   | CropDrag
   | PanDrag
   | MarqueeDrag;
@@ -390,7 +404,21 @@ export function PlanCanvas({
       const mod = e.ctrlKey || e.metaKey;
       if (mod) {
         const key = e.key.toLowerCase();
-        if (key === "c" && canCopy) {
+        if (key === "z") {
+          e.preventDefault();
+          if (tool === "area-polygon" && polyPoints.length > 0) {
+            setPolyPoints((prev) => prev.slice(0, -1));
+            return;
+          }
+          if (e.shiftKey) {
+            redo();
+          } else {
+            undo();
+          }
+        } else if (key === "y") {
+          e.preventDefault();
+          redo();
+        } else if (key === "c" && canCopy) {
           e.preventDefault();
           copySelected?.();
         } else if (key === "v" && canPaste) {
@@ -401,7 +429,7 @@ export function PlanCanvas({
     };
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [canCopy, canPaste, copySelected, pasteCopied]);
+  }, [canCopy, canPaste, copySelected, pasteCopied, polyPoints.length, redo, tool, undo]);
 
   const finishPolygon = React.useCallback(() => {
     if (polyPoints.length < 3) return;
@@ -788,6 +816,29 @@ export function PlanCanvas({
             baseDoc: doc,
             initialRotation: targetFixture.rotation ?? 0,
             currentRotation: targetFixture.rotation ?? 0,
+            moved: false,
+          };
+          tryCapture(svg, event.pointerId);
+          return;
+        }
+      }
+      if (handle === "fixture-scale") {
+        const fixtureId = handleTarget.getAttribute("data-fixture-id") as FixtureId | null;
+        const targetFixture = fixtureId ? doc.fixtures.find((f) => f.id === fixtureId) : null;
+        if (targetFixture) {
+          const planPoint = clientToPlan(event.clientX, event.clientY, rect, viewport);
+          const initialDist = Math.hypot(planPoint.x - targetFixture.x, planPoint.y - targetFixture.y);
+          beginInteraction();
+          dragRef.current = {
+            kind: "scale-fixture",
+            fixtureId: targetFixture.id,
+            centerX: targetFixture.x,
+            centerY: targetFixture.y,
+            rect,
+            baseDoc: doc,
+            initialScale: targetFixture.scale ?? 1.0,
+            currentScale: targetFixture.scale ?? 1.0,
+            baseDistance: Math.max(10, initialDist),
             moved: false,
           };
           tryCapture(svg, event.pointerId);
@@ -1413,6 +1464,21 @@ export function PlanCanvas({
         return;
       }
 
+      if (drag.kind === "scale-fixture") {
+        drag.moved = true;
+        const planPoint = clientToPlan(clientX, clientY, drag.rect, viewport);
+        const currentDist = Math.hypot(planPoint.x - drag.centerX, planPoint.y - drag.centerY);
+        let newScale = Math.round((drag.initialScale * (currentDist / Math.max(10, drag.baseDistance))) * 100) / 100;
+        if (shiftKey) {
+          newScale = Math.round(newScale * 10) / 10;
+        }
+        newScale = Math.max(0.2, Math.min(5.0, newScale));
+        drag.currentScale = newScale;
+        const nextDoc = updateFixture(drag.baseDoc, drag.fixtureId, { scale: newScale });
+        previewInteraction(nextDoc);
+        return;
+      }
+
       if (drag.kind === "move") {
         if (
           Math.abs(clientX - drag.startX) > 2 ||
@@ -1541,6 +1607,17 @@ export function PlanCanvas({
         cancelInteraction();
       } else {
         const nextDoc = updateFixture(drag.baseDoc, drag.fixtureId, { rotation: drag.currentRotation });
+        previewInteraction(nextDoc);
+        commitInteraction();
+      }
+      return;
+    }
+
+    if (drag.kind === "scale-fixture") {
+      if (cancelled || !drag.moved) {
+        cancelInteraction();
+      } else {
+        const nextDoc = updateFixture(drag.baseDoc, drag.fixtureId, { scale: drag.currentScale });
         previewInteraction(nextDoc);
         commitInteraction();
       }
@@ -2844,6 +2921,62 @@ export function PlanCanvas({
                   </text>
                 </g>
               )}
+              {/* Interactive Scale Handle */}
+              {(() => {
+                const currentScale = sf.scale ?? 1.0;
+                const ringR = (22 / 2 + 2) * currentScale;
+                const scaleX = sf.x + ringR * Math.SQRT1_2;
+                const scaleY = sf.y + ringR * Math.SQRT1_2;
+                const sHandleSize = Math.max(7, 7 * zoomScale);
+                return (
+                  <g
+                    data-handle="fixture-scale"
+                    data-fixture-id={sf.id}
+                    style={{ cursor: "nwse-resize" }}
+                  >
+                    {/* Expanded hit area */}
+                    <circle cx={scaleX} cy={scaleY} r={handleR + 6} fill="transparent" />
+                    {/* Visible handle square */}
+                    <rect
+                      data-testid="fixture-scale-handle"
+                      x={scaleX - sHandleSize / 2}
+                      y={scaleY - sHandleSize / 2}
+                      width={sHandleSize}
+                      height={sHandleSize}
+                      rx={1.5}
+                      fill="#FFFFFF"
+                      stroke="#F59E0B"
+                      strokeWidth={2}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    {/* Scale Readout Badge when scaled */}
+                    {sf.scale !== undefined && sf.scale !== 1.0 && (
+                      <g pointerEvents="none">
+                        <rect
+                          x={scaleX + 6 * zoomScale}
+                          y={scaleY - 7 * zoomScale}
+                          width={32 * zoomScale}
+                          height={14 * zoomScale}
+                          rx={3 * zoomScale}
+                          fill="#0F172A"
+                          fillOpacity={0.88}
+                        />
+                        <text
+                          x={scaleX + 22 * zoomScale}
+                          y={scaleY + 3 * zoomScale}
+                          textAnchor="middle"
+                          fill="#FFFFFF"
+                          fontSize={8.5 * zoomScale}
+                          fontWeight="bold"
+                          fontFamily="monospace"
+                        >
+                          {`${Math.round(sf.scale * 100)}%`}
+                        </text>
+                      </g>
+                    )}
+                  </g>
+                );
+              })()}
             </g>
           );
         })()}

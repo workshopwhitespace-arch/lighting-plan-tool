@@ -194,7 +194,7 @@ describe("BUG 2 — Sequential Fixture Color Assignment", () => {
 
       expect(assigned.paletteIndex).toBe(1);
       expect(assigned.hex).toBe(FIXED_20_PALETTE[0].hex);
-      expect(assigned.hex).toBe("#E11D48");
+      expect(assigned.hex).toBe("#E06D85");
       expect(assigned.colorMode).toBe("auto");
 
       const fixture = createFixtureFromCatalog(entry, { x: 500, y: 700 }, "first_fx", {
@@ -204,14 +204,14 @@ describe("BUG 2 — Sequential Fixture Color Assignment", () => {
         creationIndex: 1,
       });
 
-      expect(fixture.color).toBe("#E11D48");
+      expect(fixture.color).toBe("#E06D85");
       expect(fixture.color).not.toBe("#0891B2"); // Never Color 6!
       expect(fixture.paletteIndex).toBe(1);
       expect(fixture.creationIndex).toBe(1);
     }
   });
 
-  it("reproduces screenshot scenario: single DL-7W on empty floor displays Color 1 (#E11D48), never Color 6 (#0891B2)", () => {
+  it("reproduces screenshot scenario: single DL-7W on empty floor displays Color 1 (#E06D85), never Color 6 (#0891B2)", () => {
     const dl7 = FIXTURE_CATALOG.find((f) => f.model === "DL-7W");
     expect(dl7).toBeDefined();
 
@@ -225,7 +225,7 @@ describe("BUG 2 — Sequential Fixture Color Assignment", () => {
     });
 
     expect(assigned.paletteIndex).toBe(1);
-    expect(assigned.hex).toBe("#E11D48");
+    expect(assigned.hex).toBe("#E06D85");
     expect(assigned.hex).not.toBe("#0891B2"); // NOT Color 6
 
     const placedFixture = createFixtureFromCatalog(dl7!, { x: 300, y: 300 }, "dl7_1", {
@@ -235,45 +235,45 @@ describe("BUG 2 — Sequential Fixture Color Assignment", () => {
       creationIndex: 1,
     });
 
-    expect(placedFixture.color).toBe("#E11D48");
+    expect(placedFixture.color).toBe("#E06D85");
     expect(placedFixture.paletteIndex).toBe(1);
 
-    // 3. Verify Auto control resets single fixture to Color 1 (#E11D48), never Color 6
+    // 3. Verify Auto control resets single fixture to Color 1 (#E06D85), never Color 6
     const resetAssigned = computeAutomaticFixtureColor({
       targetPoint: { x: placedFixture.x, y: placedFixture.y },
       existingFixtures: [], // reset compares against other fixtures on floor
     });
 
     expect(resetAssigned.paletteIndex).toBe(1);
-    expect(resetAssigned.hex).toBe("#E11D48");
+    expect(resetAssigned.hex).toBe("#E06D85");
     expect(resetAssigned.hex).not.toBe("#0891B2");
   });
 
   it("verifies sequential progression: 1 -> Color 1, 2 -> Color 2, 3 -> Color 3, 4 -> Color 4", () => {
     let doc: EditorDoc = { fixtures: [] };
 
-    // Fixture 1: Color 1 (#E11D48)
+    // Fixture 1: Color 1 (#E06D85)
     const a1 = computeAutomaticFixtureColor({ existingFixtures: doc.fixtures });
     expect(a1.paletteIndex).toBe(1);
-    expect(a1.hex).toBe("#E11D48");
+    expect(a1.hex).toBe("#E06D85");
     doc = addFixture(doc, createTestFixture("fx_1", 10, 10, a1.hex, a1.paletteIndex)).doc;
 
-    // Fixture 2: Color 2 (#EA580C)
+    // Fixture 2: Color 2 (#E07A50)
     const a2 = computeAutomaticFixtureColor({ existingFixtures: doc.fixtures });
     expect(a2.paletteIndex).toBe(2);
-    expect(a2.hex).toBe("#EA580C");
+    expect(a2.hex).toBe("#E07A50");
     doc = addFixture(doc, createTestFixture("fx_2", 20, 20, a2.hex, a2.paletteIndex)).doc;
 
-    // Fixture 3: Color 3 (#D97706)
+    // Fixture 3: Color 3 (#E08C42)
     const a3 = computeAutomaticFixtureColor({ existingFixtures: doc.fixtures });
     expect(a3.paletteIndex).toBe(3);
-    expect(a3.hex).toBe("#D97706");
+    expect(a3.hex).toBe("#E08C42");
     doc = addFixture(doc, createTestFixture("fx_3", 30, 30, a3.hex, a3.paletteIndex)).doc;
 
-    // Fixture 4: Color 4 (#CA8A04)
+    // Fixture 4: Color 4 (#C89432)
     const a4 = computeAutomaticFixtureColor({ existingFixtures: doc.fixtures });
     expect(a4.paletteIndex).toBe(4);
-    expect(a4.hex).toBe("#CA8A04");
+    expect(a4.hex).toBe("#C89432");
     doc = addFixture(doc, createTestFixture("fx_4", 40, 40, a4.hex, a4.paletteIndex)).doc;
   });
 

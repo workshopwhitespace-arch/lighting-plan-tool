@@ -1,5 +1,7 @@
 import type { Project } from "@/lib/projects";
+import type { FinalPageContent } from "./final-page-types";
 
+export * from "./final-page-types";
 export type ExportFormat = "pptx" | "pdf";
 export type ExportQuality = "small" | "balanced" | "high";
 export type PaperSize = "A3" | "A4" | "Letter";
@@ -35,10 +37,12 @@ export interface ExportOptions {
   titleBlock: TitleBlockInfo;
   includeFinish?: boolean;
   includeCct?: boolean;
-  /** PDF export quality and compression preset (defaults to "balanced") */
+  /** PDF export quality and compression preset (defaults to "small") */
   quality?: ExportQuality;
   /** Whether to enable PDF stream compression (Flate/Deflate). Defaults to true when quality is set. */
   compress?: boolean;
+  /** Optional customized Final Page (Luminaire Schedule & Specifications) */
+  finalPageContent?: FinalPageContent;
   onProgress?: (stage: string, percent?: number) => void;
 }
 

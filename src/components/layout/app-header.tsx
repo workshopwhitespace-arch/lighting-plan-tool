@@ -1,8 +1,6 @@
-import { GlobalSearch } from "@/components/layout/global-search";
 import { HeaderTitle } from "@/components/layout/header-title";
 import { MobileNav } from "@/components/layout/mobile-nav";
 import { UserMenu } from "@/components/layout/user-menu";
-import { Separator } from "@/components/ui/separator";
 
 export function AppHeader() {
   return (
@@ -10,8 +8,6 @@ export function AppHeader() {
       <MobileNav />
       <HeaderTitle />
       <div className="ml-auto flex items-center gap-2">
-        <GlobalSearch />
-        <Separator orientation="vertical" className="mx-1 hidden h-6 sm:block" />
         <UserMenu />
       </div>
     </header>

@@ -118,6 +118,10 @@ describe("ExportCenterDialog", () => {
     // Verify Title Block metadata fields are preserved
     expect(html).toContain("Summit Corp");
     expect(html).toContain("Title Block &amp; Presentation Metadata");
+
+    // Verify Final Page customization section and action button are rendered
+    expect(html).toContain("Final Page: Luminaire Schedule &amp; Specs");
+    expect(html).toContain("Customize Final Page");
   });
 
   it("renders with balanced layout and equal height grid card classes", () => {
@@ -133,5 +137,21 @@ describe("ExportCenterDialog", () => {
     expect(html).toContain("grid-cols-1 sm:grid-cols-3 gap-3");
     // Verify dialog width uses responsive max width
     expect(html).toContain("sm:max-w-[620px]");
+  });
+
+  it("preselects Small File as the default PDF quality whenever the dialog opens", () => {
+    const html = renderToString(
+      <ExportCenterDialog project={testProject} defaultOpen={true} />,
+    );
+
+    // Find the Small File button block
+    const smallFileIndex = html.indexOf("Small File");
+    expect(smallFileIndex).toBeGreaterThan(-1);
+
+    // Verify Small File card has the active selection styling (border-amber-500 ring-amber-500)
+    // and Balanced card is unselected (border-border/80)
+    const qualitySection = html.slice(html.indexOf("PDF Quality &amp; File Size"));
+    expect(qualitySection).toMatch(/border-amber-500[\s\S]*?Small File/);
+    expect(qualitySection).toMatch(/border-border\/80[\s\S]*?Balanced/);
   });
 });

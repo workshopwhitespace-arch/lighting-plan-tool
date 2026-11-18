@@ -1,8 +1,14 @@
 import { DashboardStats } from "@/components/dashboard/dashboard-stats";
 import { QuickActions } from "@/components/dashboard/quick-actions";
-import { WorkflowCard } from "@/components/dashboard/workflow-card";
 import { RecentProjects } from "@/components/projects/recent-projects";
 import { PageHeader } from "@/components/shared/page-header";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
@@ -21,18 +27,17 @@ export default function DashboardPage() {
         <div className="lg:col-span-2">
           <RecentProjects />
         </div>
-        <div className="flex flex-col gap-6">
-          <div className="rounded-xl border bg-card p-4">
-            <h2 className="text-sm font-semibold tracking-tight">
-              Quick actions
-            </h2>
-            <p className="mb-3 text-xs text-muted-foreground">
+        <Card className="ring-border">
+          <CardHeader>
+            <CardTitle>Quick actions</CardTitle>
+            <CardDescription>
               Common starting points.
-            </p>
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
             <QuickActions />
-          </div>
-          <WorkflowCard />
-        </div>
+          </CardContent>
+        </Card>
       </div>
     </div>
   );

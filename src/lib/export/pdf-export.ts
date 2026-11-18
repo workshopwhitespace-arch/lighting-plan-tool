@@ -1,14 +1,7 @@
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
-import type { Project } from "@/lib/projects";
+import type { Project, Floor } from "@/lib/projects";
 import type { FixtureLibraryEntry } from "@/lib/fixtures/library";
-import {
-  calculateProjectMetrics,
-} from "@/lib/fixtures/calculations";
-import {
-  resolveVariantThumbnail,
-  type ResolvedFixtureThumbnail,
-} from "@/lib/export/fixture-image-resolver";
 import {
   loadFloorDrawingRaster,
   aspectFit,
@@ -22,7 +15,6 @@ import {
 } from "@/lib/editor/sheet";
 import {
   buildExportFilename,
-  getProjectExportSettings,
   type ExportOptions,
   type ExportQuality,
   type ExportResult,
@@ -32,6 +24,18 @@ import {
   KRIPTON_LOGO_BASE64,
   KRIPTON_LOGO_ASPECT_RATIO,
 } from "./kripton-logo";
+import { renderPdfFixtureSymbol } from "./pdf-fixture-symbols";
+import type { SymbolType } from "@/lib/editor/types";
+import {
+  resolveLibraryEntryImageDataUrl,
+  resolveVariantImageDataUrl,
+} from "./fixture-image-resolver";
+import {
+  buildFinalPageContentFromProject,
+  deriveEntryTitle,
+  type FinalPageContent,
+  buildLegendItemsFromFinalContent,
+} from "./final-page-types";
 
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace(/^#/, "");
@@ -44,6 +48,12 @@ function hexToRgb(hex: string): [number, number, number] {
     parseInt(clean.slice(4, 6), 16),
   ];
 }
+
+export {
+  type LegendItem,
+  resolveFixtureDrawingColorAndSymbol,
+  buildLegendItemsFromFinalContent,
+} from "./final-page-types";
 
 export async function exportToPdf(
   project: Project,
@@ -62,7 +72,7 @@ export async function exportToPdf(
 
   onProgress?.("Initializing PDF document...", 10);
 
-  const quality: ExportQuality = options.quality ?? "balanced";
+  const quality: ExportQuality = options.quality ?? "small";
   const qualityConfig = PDF_QUALITY_PRESETS[quality] ?? PDF_QUALITY_PRESETS.balanced;
   const shouldCompress = options.compress ?? (options.quality !== undefined);
   const streamComp = shouldCompress ? qualityConfig.pdfStreamCompression : "NONE";
@@ -173,6 +183,102 @@ export async function exportToPdf(
       doc.text(subText, subX, subY, {
         charSpace: subCharSpace,
       });
+    }
+
+    // Resolve Final Page Content (serves as the single source of truth for luminaire specifications & legend)
+    const finalContent: FinalPageContent =
+      options.finalPageContent ??
+      (await buildFinalPageContentFromProject(project, libraryMap, options));
+
+    const legendWidth = 55; // mm on right side
+
+    function renderSideFixtureLegendCard(currentFloor?: Floor) {
+      const legendX = pageWidth - 15 - legendWidth;
+      const legendY = 28;
+      const legendH = pageHeight - 38;
+
+      doc.setFillColor(255, 255, 255);
+      doc.setDrawColor(229, 231, 235);
+      doc.rect(legendX, legendY, legendWidth, legendH, "FD");
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8.5);
+      doc.setTextColor(217, 119, 6);
+      doc.text("FIXTURE LEGEND", legendX + 4, legendY + 7);
+
+      // finalContent (Final Page Editor content) is the SINGLE SOURCE OF TRUTH.
+      const legendItems = buildLegendItemsFromFinalContent(finalContent, project, currentFloor, libraryMap);
+
+      const rectW = 10.2; // mm
+      const legendSymbolScale = 0.14;
+      const startLegY = legendY + 14;
+      const maxLegBottom = legendY + legendH - 4;
+      const availH = maxLegBottom - startLegY;
+      const itemCount = legendItems.length;
+
+      const baseRowH = itemCount > 25 ? Math.max(5.2, availH / Math.max(1, itemCount)) : 7.8;
+      const rectH = baseRowH < 6.4 ? 4.2 : 4.8;
+      const symbolScale = baseRowH < 6.4 ? 0.11 : legendSymbolScale;
+      const fontSize = itemCount > 28 ? 7.0 : (itemCount > 20 ? 7.5 : 8.0);
+      const maxTextW = legendWidth - (4 + rectW + 2.5 + 2.5); // ~35.8 mm
+
+      let legY = startLegY;
+
+      for (const item of legendItems) {
+        if (legY + rectH > maxLegBottom) break; // Safeguard bounds
+
+        const [r, g, b] = hexToRgb(item.color);
+        const rectOpacity = currentFloor ? getLegendRectOpacity(currentFloor, item.color, item.model) : 0.20;
+        const rectX = legendX + 4;
+        const rectY = legY;
+        const centerX = rectX + rectW / 2;
+        const centerY = rectY + rectH / 2;
+
+        // 1. Translucent rectangle with sharp 90-degree corners and no border/outline
+        doc.saveGraphicsState();
+        doc.setGState(getGState(rectOpacity));
+        doc.setFillColor(r, g, b);
+        doc.rect(rectX, rectY, rectW, rectH, "F");
+        doc.restoreGraphicsState();
+
+        // 2. Corresponding fixture symbol centered in the swatch box
+        doc.saveGraphicsState();
+        doc.setGState(getGState(1.0));
+        renderPdfFixtureSymbol(
+          doc,
+          { symbol: item.symbol, color: item.color, rotation: 0 },
+          centerX,
+          centerY,
+          symbolScale,
+        );
+        doc.restoreGraphicsState();
+
+        // 3. Fixture wattage + model name immediately to the right of its rectangle with word wrapping
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(fontSize);
+        doc.setTextColor(17, 24, 39);
+
+        const lines: string[] = doc.splitTextToSize(item.label, maxTextW);
+        const textX = rectX + rectW + 2.5;
+
+        if (lines.length <= 1) {
+          doc.text(item.label, textX, centerY + (fontSize * 0.35) / 2.83);
+        } else {
+          const lineHeight = Math.min(3.0, (fontSize * 1.15) / 2.83 + 0.3);
+          const totalTextH = lines.length * lineHeight;
+          let lineY = centerY - totalTextH / 2 + lineHeight * 0.75;
+          for (const line of lines) {
+            doc.text(line, textX, lineY);
+            lineY += lineHeight;
+          }
+        }
+
+        const lineExtra = lines.length > 1 ? (lines.length - 1) * 2.8 : 0;
+        legY += Math.max(baseRowH, baseRowH + lineExtra);
+      }
+
+      // Reset GState to 1.0
+      doc.setGState(getGState(1.0));
     }
 
     // ── 2. FOR EACH FLOOR: LIGHTING LAYOUT DRAWING PAGES ───────────────────────
@@ -359,10 +465,9 @@ export async function exportToPdf(
           doc.setGState(getGState(1.0));
         }
 
-        // RENDER VECTOR FIXTURE SYMBOLS (Circles only — no internal graphics or text beside circles)
+        // RENDER VECTOR FIXTURE SYMBOLS
+        // Renders actual vector fixture symbols matching Plan Editor geometry and rotation
         const fixtures = floor.fixtures ?? [];
-        // Reduce circle size by 40% (new size = 60% of original 2.2mm = 1.32mm)
-        const symbolRadius = 1.32; // mm
 
         fixtures.forEach((f) => {
           if (crop && !geometry.usesSheet) {
@@ -378,125 +483,102 @@ export async function exportToPdf(
 
           const fx = fit.x + (f.x - cropX) * fit.scale;
           const fy = fit.y + (f.y - cropY) * fit.scale;
-          const [r, g, b] = hexToRgb(f.color);
+          const unitScale = fit.scale * (f.scale ?? 1.0);
 
-          doc.setFillColor(r, g, b);
-          // Removed outer border/stroke from circular fixture symbols (fill only)
-          doc.circle(fx, fy, symbolRadius, "F");
+          renderPdfFixtureSymbol(doc, f, fx, fy, unitScale);
         });
 
-        // Side Fixture Legend Card on Drawing Page (Wattage + Model Name with assigned color)
-        const legendX = pageWidth - 15 - legendWidth;
-        const legendY = 28;
-        const legendH = pageHeight - 38;
-
-        doc.setFillColor(255, 255, 255);
-        doc.setDrawColor(229, 231, 235);
-        doc.rect(legendX, legendY, legendWidth, legendH, "FD");
-
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(8.5);
-        doc.setTextColor(217, 119, 6);
-        doc.text("FIXTURE LEGEND", legendX + 4, legendY + 7);
-
-        // Distinct fixture entries on this floor: one entry per model+wattage with assigned color
-        interface LegendItem {
-          label: string;
-          model: string;
-          color: string;
-        }
-        const legendItems: LegendItem[] = [];
-        const seenLegendKeys = new Set<string>();
-
-        for (const f of floor.fixtures ?? []) {
-          const entry = libraryMap?.get(f.typeId);
-          const ratedWattage = Number.isFinite(f.wattage) && f.wattage > 0 ? f.wattage : 0;
-          const wattageLabel = f.wattageLabel || entry?.wattageLabels?.[ratedWattage];
-          const wattageText = wattageLabel ? wattageLabel.trim() : (ratedWattage > 0 ? `${ratedWattage}W` : "");
-          const modelName = f.model || entry?.model || "Unknown Fixture";
-          const label = !wattageText
-            ? modelName
-            : modelName.toLowerCase().startsWith(wattageText.toLowerCase() + " ")
-            ? modelName
-            : `${wattageText} ${modelName}`;
-
-          const key = `${label}__${f.color.toLowerCase().trim()}`;
-          if (!seenLegendKeys.has(key)) {
-            seenLegendKeys.add(key);
-            legendItems.push({ label, model: modelName, color: f.color });
-          }
-        }
-
-        let legY = legendY + 14;
-        const rectW = 10.2; // mm (~29px, increased from 8.5mm to approx 28–30px)
-        const rectH = 4.8; // mm
-        const circleR = 1.35; // mm solid circle centered inside rectangle
-
-        legendItems.slice(0, 16).forEach((item) => {
-          const [r, g, b] = hexToRgb(item.color);
-          const rectOpacity = getLegendRectOpacity(floor, item.color, item.model);
-          const rectX = legendX + 4;
-          const rectY = legY;
-          const centerX = rectX + rectW / 2;
-          const centerY = rectY + rectH / 2;
-
-          // 1. Translucent rectangle with sharp 90-degree corners and no border/outline
-          doc.saveGraphicsState();
-          doc.setGState(getGState(rectOpacity));
-          doc.setFillColor(r, g, b);
-          doc.rect(rectX, rectY, rectW, rectH, "F");
-          doc.restoreGraphicsState();
-
-          // 2. Exactly ONE solid circle centered in the rectangle (100% opacity, same color, no border)
-          doc.saveGraphicsState();
-          doc.setGState(getGState(1.0));
-          doc.setFillColor(r, g, b);
-          doc.circle(centerX, centerY, circleR, "F");
-          doc.restoreGraphicsState();
-
-          // 3. Fixture wattage + model name immediately to the right of its rectangle
-          doc.setFont("helvetica", "bold");
-          doc.setFontSize(8);
-          doc.setTextColor(17, 24, 39);
-          doc.text(item.label, rectX + rectW + 2.5, centerY + 1.1);
-
-          legY += 7.8;
-        });
-
-        // Reset GState to 1.0
-        doc.setGState(getGState(1.0));
+        // Side Fixture Legend Card on Drawing Page (Wattage + Model Name with assigned color and symbol)
+        renderSideFixtureLegendCard(floor);
       }
     }
 
-    // ── 3. COMBINED PROJECT LUMINAIRE SCHEDULE ──────────────────────────────────
+    // ── 3. COMBINED PROJECT LUMINAIRE SCHEDULE & FINAL PAGE ─────────────────────
     if (includeSchedules) {
       onProgress?.("Resolving fixture schedule images...", 80);
       ensurePage();
 
-      const projectMetrics = calculateProjectMetrics(project, libraryMap);
+      // Pre-resolve any option images that are not yet base64 Data URLs
+      for (const entry of finalContent.entries) {
+        for (const opt of entry.options ?? []) {
+          if (
+            !opt.imageDataUrl ||
+            (!opt.imageDataUrl.startsWith("data:") &&
+              !opt.imageDataUrl.startsWith("blob:"))
+          ) {
+            const libEntry =
+              (opt.libraryFixtureId && libraryMap?.get(opt.libraryFixtureId)) ||
+              (opt.name && libraryMap?.get(opt.name)) ||
+              (opt.name &&
+                Array.from(libraryMap?.values() ?? []).find(
+                  (f) => f.model.toLowerCase() === opt.name.toLowerCase(),
+                ));
 
-      // Page Heading (White background, left-aligned title, thin divider line across content width)
+            if (libEntry) {
+              const resolvedDataUrl = await resolveLibraryEntryImageDataUrl(
+                libEntry,
+                libraryMap,
+              );
+              if (resolvedDataUrl) {
+                opt.imageDataUrl = resolvedDataUrl;
+                opt.imageFormat = resolvedDataUrl.startsWith("data:image/jpeg")
+                  ? "JPEG"
+                  : "PNG";
+              }
+            } else if (opt.name) {
+              const resolvedDataUrl = await resolveVariantImageDataUrl(
+                {
+                  variantId: "",
+                  model: opt.name,
+                  wattage: 0,
+                  wattageLabel: "",
+                  color: "#000000",
+                  symbol: "downlight",
+                  finish: "",
+                  cct: "",
+                  quantity: 0,
+                  automationQuantity: 0,
+                  totalWattage: 0,
+                },
+                libraryMap,
+              );
+              if (resolvedDataUrl) {
+                opt.imageDataUrl = resolvedDataUrl;
+                opt.imageFormat = resolvedDataUrl.startsWith("data:image/jpeg")
+                  ? "JPEG"
+                  : "PNG";
+              }
+            }
+          }
+        }
+      }
+
+      // Page Heading
       doc.setFont("helvetica", "bold");
       doc.setFontSize(11);
       doc.setTextColor(17, 24, 39);
-      const scheduleTitle = "LIGHTING FIXTURE DETAIL";
+      const scheduleTitle = finalContent.title || "LIGHTING FIXTURE DETAIL";
       doc.text(scheduleTitle, 15, 16);
+
+      // Subtitle if provided
+      if (finalContent.subtitle) {
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.5);
+        doc.setTextColor(107, 114, 128);
+        doc.text(`— ${finalContent.subtitle}`, 15 + doc.getTextWidth(scheduleTitle) + 3, 16);
+      }
 
       // Thin horizontal divider line directly below the title extending across available content width
       doc.setDrawColor(229, 231, 235);
       doc.setLineWidth(0.4);
       doc.line(15, 20, pageWidth - 15, 20);
 
-      // Dynamic columns based on export visibility settings
-      const { includeFinish, includeCct } = getProjectExportSettings(project, options);
+      const maxOptions = Math.max(1, ...finalContent.entries.map((e) => e.options?.length || 1));
+      const hasMultiOptions = maxOptions > 1;
 
-      // Cache thumbnails across variants to avoid duplicate IndexedDB reads and image processing
-      const thumbnailCache = new Map<string, Promise<ResolvedFixtureThumbnail | null>>();
-      const resolvedThumbnails = await Promise.all(
-        projectMetrics.combinedByVariant.map((v) =>
-          resolveVariantThumbnail(v, libraryMap, thumbnailCache, quality),
-        ),
-      );
+      // Dynamic columns based on export visibility settings
+      const includeFinish = finalContent.includeFinish ?? true;
+      const includeCct = finalContent.includeCct ?? true;
 
       const headers = [
         "Sr.",
@@ -514,6 +596,7 @@ export async function exportToPdf(
           content: h,
           styles: {
             halign: h === "Model" ? ("left" as const) : ("center" as const),
+            fontSize: h === "Fixture Legend" ? 10.5 : 12,
             ...(h === "Model"
               ? { cellPadding: { top: 2.5, bottom: 2.5, left: 5.0, right: 3 } }
               : {}),
@@ -521,32 +604,46 @@ export async function exportToPdf(
         })),
       ];
 
-      const body = projectMetrics.combinedByVariant.map((v, idx) => [
-        String(idx + 1),
-        "",
-        resolvedThumbnails[idx] ? "" : "—",
-        v.model,
-        v.wattageLabel || `${v.wattage} W`,
-        ...(includeFinish ? [v.finish] : []),
-        ...(includeCct ? [v.cct] : []),
-        String(v.quantity),
-      ]);
+      const body = finalContent.entries.map((entry, idx) => {
+        const title = entry.title || deriveEntryTitle(entry.options);
+        return [
+          String(entry.srNumber ?? idx + 1),
+          "",
+          "",
+          title,
+          entry.wattage || "—",
+          ...(includeFinish ? [entry.finish || "—"] : []),
+          ...(includeCct ? [entry.cct || "—"] : []),
+          String(entry.quantity ?? "—"),
+        ];
+      });
 
       const baseColWidths: Record<string, number> = {
         "Sr.": 16,
-        "Fixture Legend": 40,
-        "Image": 42,
-        "Model": 144,
+        "Fixture Legend": 45,
+        "Image": hasMultiOptions ? Math.min(84, 42 + (maxOptions - 1) * 24) : 42,
+        "Model": hasMultiOptions ? Math.max(86, 139 - (maxOptions - 1) * 24) : 139,
         "Wattage": 36,
         "Body Finish": 42,
         "CCT": 36,
         "Quantity": 28,
       };
 
-      const tableWidth = pageWidth - 30;
+      const tableWidth = pageWidth - 30 - legendWidth - 5;
       const totalBaseW = headers.reduce((acc, h) => acc + (baseColWidths[h] || 30), 0);
       const scaleFactor = tableWidth / totalBaseW;
-      const colWidth = (h: string) => Math.round((baseColWidths[h] || 30) * scaleFactor * 10) / 10;
+      let allocatedW = 0;
+      const colWidths: Record<string, number> = {};
+      headers.forEach((h, idx) => {
+        if (idx === headers.length - 1) {
+          colWidths[h] = Math.round((tableWidth - allocatedW) * 10) / 10;
+        } else {
+          const w = Math.floor((baseColWidths[h] || 30) * scaleFactor * 10) / 10;
+          colWidths[h] = w;
+          allocatedW += w;
+        }
+      });
+      const colWidth = (h: string) => colWidths[h] || 30;
 
       const columnStyles: Record<
         number,
@@ -588,15 +685,19 @@ export async function exportToPdf(
 
       onProgress?.("Generating luminaire schedule...", 88);
 
+      // Render side Fixture Legend card on Final Page (matching drawing page and editor preview)
+      renderSideFixtureLegendCard();
+
       autoTable(doc, {
         head,
         body,
         startY: 28,
-        margin: { left: 15, right: 15 },
+        margin: { left: 15, right: 15 + legendWidth + 5 },
+        tableWidth,
         styles: {
           fontSize: 11.5,
           cellPadding: { top: 2.5, bottom: 2.5, left: 3, right: 3 },
-          minCellHeight: 18,
+          minCellHeight: hasMultiOptions ? 22 : 18,
           valign: "middle",
           textColor: [17, 24, 39],
           lineColor: [229, 231, 235],
@@ -619,13 +720,21 @@ export async function exportToPdf(
         didDrawCell: (data) => {
           if (data.section === "body") {
             const rowIdx = data.row.index;
-            const variant = projectMetrics.combinedByVariant[rowIdx];
-            if (!variant) return;
+            const entry = finalContent.entries[rowIdx];
+            if (!entry) return;
 
-            // Column 1: Fixture Legend — light-tinted rectangular background with one solid colored circle centered inside
+            // Ensure jsPDF draws on the exact page of this table cell
+            if (typeof data.pageNumber === "number") {
+              doc.setPage(data.pageNumber);
+            }
+
+            // Column 1: Fixture Legend swatch & vector symbol (one indicator per parent entry)
             if (data.column.index === 1) {
-              const [r, g, b] = hexToRgb(variant.color);
-              const swatchW = 10.2; // mm (~29px)
+              const optColor = entry.color || "#F59E0B";
+              const optSymbol = (entry.symbol as SymbolType) || "downlight";
+              const [r, g, b] = hexToRgb(optColor);
+
+              const swatchW = 10.2; // mm
               const swatchH = 5.0; // mm
               const swatchX = data.cell.x + (data.cell.width - swatchW) / 2;
               const swatchY = data.cell.y + (data.cell.height - swatchH) / 2;
@@ -633,60 +742,154 @@ export async function exportToPdf(
               const centerY = swatchY + swatchH / 2;
               const circleR = 1.35; // mm
 
-              // 1. Light-tinted rectangle with sharp 90-degree corners (0px radius)
+              // 1. Light-tinted rectangle
               doc.saveGraphicsState();
               doc.setGState(getGState(0.20));
               doc.setFillColor(r, g, b);
               doc.rect(swatchX, swatchY, swatchW, swatchH, "F");
               doc.restoreGraphicsState();
 
-              // 2. Exactly one solid colored circle centered inside (NO border or outline)
+              // 2. Vector Symbol or Solid Circle
               doc.saveGraphicsState();
               doc.setGState(getGState(1.0));
-              doc.setFillColor(r, g, b);
-              doc.circle(centerX, centerY, circleR, "F");
+              if (optSymbol) {
+                renderPdfFixtureSymbol(
+                  doc,
+                  { symbol: optSymbol, color: optColor, rotation: 0 },
+                  centerX,
+                  centerY,
+                  0.12,
+                );
+              } else {
+                doc.setFillColor(r, g, b);
+                doc.circle(centerX, centerY, circleR, "F");
+              }
               doc.restoreGraphicsState();
             }
 
-            // Column 2: Fixture Product Image
+            // Column 2: Product Image(s) (supports 1, 2, or more side-by-side)
             if (data.column.index === 2) {
-              const thumb = resolvedThumbnails[rowIdx];
-              if (thumb) {
-                try {
-                  const maxW = Math.max(2, data.cell.width - 6);
-                  const maxH = 13.0; // mm slightly reduced
-                  let imgW = maxW;
-                  let imgH = maxH;
-                  if (thumb.width > 0 && thumb.height > 0) {
-                    const ratio = thumb.width / thumb.height;
-                    if (ratio > maxW / maxH) {
-                      imgW = maxW;
-                      imgH = maxW / ratio;
-                    } else {
-                      imgH = maxH;
-                      imgW = maxH * ratio;
-                    }
-                  }
-                  const imgX = data.cell.x + (data.cell.width - imgW) / 2;
-                  const imgY = data.cell.y + (data.cell.height - imgH) / 2;
-                  doc.addImage(
-                    thumb.dataUrl,
-                    thumb.format,
-                    imgX,
-                    imgY,
-                    imgW,
-                    imgH,
-                    thumb.alias,
-                    streamComp,
-                  );
-                } catch {
-                  // fallback gracefully
+              const optionsList = entry.options;
+              if (optionsList && optionsList.length > 0) {
+                doc.saveGraphicsState();
+                if (typeof data.pageNumber === "number") {
+                  doc.setPage(data.pageNumber);
                 }
+                // Strict clipping to cell bounds: product photos NEVER bleed across cells, pages, or background
+                doc.rect(data.cell.x, data.cell.y, data.cell.width, data.cell.height);
+                doc.clip();
+
+                const count = optionsList.length;
+                const totalW = data.cell.width - 4; // 2mm padding on each side
+                const slotW = totalW / count;
+                const maxH = Math.max(8, data.cell.height - 4);
+
+                optionsList.forEach((opt, optIdx) => {
+                  const slotX = data.cell.x + 2 + optIdx * slotW;
+                  if (opt.imageDataUrl) {
+                    try {
+                      const availW = Math.max(4, slotW - 2);
+                      let imgW = availW;
+                      let imgH = maxH;
+                      const naturalW = opt.imageWidth || 100;
+                      const naturalH = opt.imageHeight || 100;
+                      const ratio = naturalW / naturalH;
+                      if (ratio > availW / maxH) {
+                        imgW = availW;
+                        imgH = availW / ratio;
+                      } else {
+                        imgH = maxH;
+                        imgW = maxH * ratio;
+                      }
+                      const imgX = slotX + (slotW - imgW) / 2;
+                      const imgY = data.cell.y + (data.cell.height - imgH) / 2;
+                      const isJpeg =
+                        opt.imageDataUrl.startsWith("data:image/jpeg") ||
+                        opt.imageDataUrl.startsWith("data:image/jpg");
+                      const isWebp = opt.imageDataUrl.startsWith("data:image/webp");
+                      const imgFormat = isJpeg
+                        ? "JPEG"
+                        : isWebp
+                          ? "WEBP"
+                          : opt.imageFormat || "PNG";
+                      const optImageAlias = `prod_img_${entry.id}_${opt.id}_${optIdx}`;
+                      doc.addImage(
+                        opt.imageDataUrl,
+                        imgFormat,
+                        imgX,
+                        imgY,
+                        imgW,
+                        imgH,
+                        optImageAlias,
+                        streamComp,
+                      );
+                    } catch {
+                      // fallback
+                    }
+                  } else {
+                    doc.setFont("helvetica", "normal");
+                    doc.setFontSize(8);
+                    doc.setTextColor(156, 163, 175);
+                    const label = count > 1 ? (opt.name ? opt.name.slice(0, 10) : "—") : "—";
+                    doc.text(label, slotX + slotW / 2, data.cell.y + data.cell.height / 2 + 1, { align: "center" });
+                  }
+
+                  // Vertical divider line between multiple side-by-side options
+                  if (count > 1 && optIdx < count - 1) {
+                    doc.setDrawColor(229, 231, 235);
+                    doc.setLineWidth(0.2);
+                    const divX = slotX + slotW;
+                    doc.line(divX, data.cell.y + 2, divX, data.cell.y + data.cell.height - 2);
+                  }
+                });
+
+                doc.restoreGraphicsState();
               }
             }
           }
         },
       });
+
+      // Custom Texts / Notes below table
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const lastTable = (doc as any).lastAutoTable;
+      const finalY = lastTable ? lastTable.finalY : pageHeight - 30;
+
+      if (finalContent.notes || (finalContent.customTexts && finalContent.customTexts.length > 0)) {
+        let textY = finalY + 8;
+        if (textY + 15 > pageHeight - 15) {
+          doc.addPage(paperSize.toLowerCase(), orientation);
+          textY = 20;
+        }
+
+        const notesWidth = tableWidth;
+
+        if (finalContent.notes) {
+          doc.setFont("helvetica", "normal");
+          doc.setFontSize(9);
+          doc.setTextColor(107, 114, 128);
+          const splitNotes = doc.splitTextToSize(finalContent.notes, notesWidth);
+          doc.text(splitNotes, 15, textY);
+          textY += splitNotes.length * 4.5 + 4;
+        }
+
+        for (const ct of finalContent.customTexts || []) {
+          if (!ct.text?.trim()) continue;
+          if (textY + 10 > pageHeight - 15) {
+            doc.addPage(paperSize.toLowerCase(), orientation);
+            textY = 20;
+          }
+          doc.setFont("helvetica", ct.fontWeight === "bold" ? "bold" : "normal");
+          doc.setFontSize(ct.fontSize || 9.5);
+          const [r, g, b] = ct.color ? hexToRgb(ct.color) : [55, 65, 81];
+          doc.setTextColor(r, g, b);
+          const split = doc.splitTextToSize(ct.text, notesWidth);
+          const align = ct.align ?? "left";
+          const xPos = align === "center" ? 15 + notesWidth / 2 : align === "right" ? 15 + notesWidth : 15;
+          doc.text(split, xPos, textY, { align });
+          textY += split.length * ((ct.fontSize || 9.5) * 0.45) + 3;
+        }
+      }
     }
 
     onProgress?.("Compiling PDF file...", 95);

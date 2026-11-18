@@ -59,18 +59,6 @@ function ProjectActions({ project }: { project: Project }) {
     router.push(`/projects/${project.id}/floors/${floor.id}`);
   };
 
-  /** Adds the next floor and opens it in the editor. */
-  const addFloor = () => {
-    const floor = buildFloor(
-      floors.length === 0 ? "Ground floor" : `Floor ${floors.length + 1}`,
-    );
-    updateProject(project.id, (current) => ({
-      ...current,
-      floors: [...(current.floors ?? []), floor],
-    }));
-    router.push(`/projects/${project.id}/floors/${floor.id}`);
-  };
-
   return (
     <>
       <div className="flex items-center justify-end gap-1.5">
@@ -84,17 +72,6 @@ function ProjectActions({ project }: { project: Project }) {
         >
           <PencilRulerIcon aria-hidden />
           <span className="hidden sm:inline">Open editor</span>
-        </Button>
-        <Button
-          type="button"
-          size="xs"
-          variant="ghost"
-          onClick={addFloor}
-          title="Add another floor and edit it"
-          aria-label="Add floor"
-        >
-          <PlusIcon aria-hidden />
-          <span className="hidden sm:inline">Floor</span>
         </Button>
         <Button
           type="button"

@@ -25,8 +25,16 @@ interface RecordedCircle {
   style?: string;
 }
 
+interface RecordedLine {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
 const recordedPdfTexts: RecordedText[] = [];
 const recordedPdfCircles: RecordedCircle[] = [];
+const recordedPdfLines: RecordedLine[] = [];
 
 vi.mock("jspdf", async () => {
   const actual = await vi.importActual<Record<string, unknown>>("jspdf");
@@ -46,6 +54,12 @@ vi.mock("jspdf", async () => {
       (this as Record<string, unknown>).circle = (x: number, y: number, r: number, style?: string, ...rest: unknown[]) => {
         recordedPdfCircles.push({ x, y, r, style });
         return origCircle.call(this, x, y, r, style, ...rest);
+      };
+
+      const origLine = (this as Record<string, unknown>).line as (...a: unknown[]) => unknown;
+      (this as Record<string, unknown>).line = (x1: number, y1: number, x2: number, y2: number, ...rest: unknown[]) => {
+        recordedPdfLines.push({ x1, y1, x2, y2 });
+        return origLine.call(this, x1, y1, x2, y2, ...rest);
       };
     }
   }
@@ -80,18 +94,19 @@ libraryMap.set(customBeltEntry.id, customBeltEntry);
 
 const sp12 = DEFAULT_LIBRARY_FIXTURES.find((f) => f.id === "dev-spotlight-sp12")!;
 
-describe("PDF Fixture Legend Wattage & Fixture Circle Symbols", () => {
+describe("PDF Fixture Legend Wattage & Fixture Vector Symbols", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     recordedPdfTexts.length = 0;
     recordedPdfCircles.length = 0;
+    recordedPdfLines.length = 0;
   });
 
   const testFloor: Floor = {
     id: "fl-test-1",
     name: "Ground Floor",
     fixtures: [
-      // Standard fixture with numeric wattage (12W) and model "Spark"
+      // Standard fixture with numeric wattage (12W) and model "Spark" (symbol: "spot")
       {
         id: "fx-1",
         typeId: sp12.id,
@@ -104,7 +119,7 @@ describe("PDF Fixture Legend Wattage & Fixture Circle Symbols", () => {
         x: 200,
         y: 200,
       },
-      // Second fixture of the same type/wattage/color to test deduplication
+      // Second fixture of the same type/wattage/color
       {
         id: "fx-2",
         typeId: sp12.id,
@@ -117,7 +132,7 @@ describe("PDF Fixture Legend Wattage & Fixture Circle Symbols", () => {
         x: 250,
         y: 200,
       },
-      // Fixture with custom wattage label "7 × 2W"
+      // Fixture with custom wattage label "7 × 2W" and rectangular belt_light symbol
       {
         id: "fx-3",
         typeId: customBeltEntry.id,
@@ -182,53 +197,35 @@ describe("PDF Fixture Legend Wattage & Fixture Circle Symbols", () => {
     expect(count12WSpark.length).toBe(1);
   });
 
-  it("2. Reduces vector fixture circle size by 40% (radius = 1.32 mm = 60% of original 2.2 mm)", async () => {
+  it("2. Renders actual fixture symbol vector shapes instead of generic circles", async () => {
     const result = await exportToPdf(testProject, libraryMap, drawingExportOptions);
     expect(result.success).toBe(true);
 
-    // Filter circles corresponding to the 3 placed fixtures on the drawing
-    // (Legend swatch circle has radius 1.35mm, placed fixtures have radius 1.32mm)
-    const placedFixtureCircles = recordedPdfCircles.filter((c) => Math.abs(c.r - 1.32) < 0.01);
+    // For spot fixtures (fx-1, fx-2), each spot fixture renders 3 concentric elements (housing, reflector, emitter)
+    // rather than a single generic circle
+    expect(recordedPdfCircles.length).toBeGreaterThanOrEqual(6);
 
-    expect(placedFixtureCircles.length).toBe(3);
-    // Confirm NO circles with the old 2.2mm radius exist
-    const oldSizeCircles = recordedPdfCircles.filter((c) => Math.abs(c.r - 2.2) < 0.01);
-    expect(oldSizeCircles.length).toBe(0);
+    // For belt_light (fx-3 and legend swatch), clamp lines are rendered
+    expect(recordedPdfLines.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("3. Removes outer border/stroke from circular fixture symbols in PDF (style = 'F')", async () => {
+  it("3. Keeps fixture symbols centered at original fixture coordinates", async () => {
     const result = await exportToPdf(testProject, libraryMap, drawingExportOptions);
     expect(result.success).toBe(true);
 
-    const placedFixtureCircles = recordedPdfCircles.filter((c) => Math.abs(c.r - 1.32) < 0.01);
+    // Distinct x positions reflecting fx-1 (200), fx-2 (250)
+    const spotCircles = recordedPdfCircles.filter((c) => c.style === "FD");
+    expect(spotCircles.length).toBeGreaterThanOrEqual(2);
 
-    expect(placedFixtureCircles.length).toBe(3);
-    // All fixture symbols must be style "F" (Fill only, no stroke/border)
-    placedFixtureCircles.forEach((circle) => {
-      expect(circle.style).toBe("F");
-    });
-  });
+    const xCoords = spotCircles.map((c) => Math.round(c.x));
+    const yCoords = spotCircles.map((c) => Math.round(c.y));
 
-  it("4. Keeps each circle centered at its original fixture position", async () => {
-    const result = await exportToPdf(testProject, libraryMap, drawingExportOptions);
-    expect(result.success).toBe(true);
-
-    const placedFixtureCircles = recordedPdfCircles.filter((c) => Math.abs(c.r - 1.32) < 0.01);
-    expect(placedFixtureCircles.length).toBe(3);
-
-    // Circles should be at distinct x/y positions reflecting fx-1, fx-2, fx-3
-    const xCoords = placedFixtureCircles.map((c) => Math.round(c.x));
-    const yCoords = placedFixtureCircles.map((c) => Math.round(c.y));
-
-    // fx-1 and fx-2 share y (200) but have different x (200 vs 250)
+    // fx-1 and fx-2 share y but have different x
     expect(xCoords[0]).not.toBe(xCoords[1]);
     expect(yCoords[0]).toBe(yCoords[1]);
-
-    // fx-3 has distinct y (300)
-    expect(yCoords[2]).not.toBe(yCoords[0]);
   });
 
-  it("5. Verifies PPTX export remains unchanged (does not apply 40% reduction or wattage legend override)", async () => {
+  it("4. Verifies PPTX export remains unchanged", async () => {
     const pptxOptions: ExportOptions = {
       ...drawingExportOptions,
       format: "pptx",

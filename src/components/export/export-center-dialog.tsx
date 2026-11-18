@@ -18,6 +18,14 @@ import { updateProject } from "@/hooks/use-projects";
 import { useAuth } from "@/lib/supabase/auth-context";
 import { uploadExportToCloud } from "@/lib/supabase/storage";
 import type { Project } from "@/lib/projects";
+import { Badge } from "@/components/ui/badge";
+import {
+  FinalPageEditorDialog,
+} from "./final-page-editor-dialog";
+import {
+  buildFinalPageContentFromProject,
+  type FinalPageContent,
+} from "@/lib/export/final-page-types";
 import type {
   ExportFormat,
   ExportOptions,
@@ -33,6 +41,7 @@ import {
   PresentationIcon,
   PrinterIcon,
   Share2Icon,
+  SlidersHorizontalIcon,
 } from "lucide-react";
 
 export interface ExportCenterDialogProps {
@@ -40,6 +49,39 @@ export interface ExportCenterDialogProps {
   trigger?: React.ReactNode;
   defaultFloorId?: string;
   defaultOpen?: boolean;
+}
+
+// Final Page Draft localStorage persistence helpers
+const FINAL_PAGE_DRAFT_KEY = (projectId: string) =>
+  `lumen.final_page_draft.${projectId}`;
+
+export function loadFinalPageDraft(projectId: string): FinalPageContent | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(FINAL_PAGE_DRAFT_KEY(projectId));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveFinalPageDraft(
+  projectId: string,
+  content: FinalPageContent | null,
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (content) {
+      window.localStorage.setItem(
+        FINAL_PAGE_DRAFT_KEY(projectId),
+        JSON.stringify(content),
+      );
+    } else {
+      window.localStorage.removeItem(FINAL_PAGE_DRAFT_KEY(projectId));
+    }
+  } catch {
+    // Ignore storage quota
+  }
 }
 
 export function ExportCenterDialog({
@@ -63,9 +105,7 @@ export function ExportCenterDialog({
 
   // Export settings state
   const [format, setFormat] = React.useState<ExportFormat>("pdf");
-  const [quality, setQuality] = React.useState<ExportQuality>(
-    project.exportSettings?.quality ?? "balanced",
-  );
+  const [quality, setQuality] = React.useState<ExportQuality>("small");
   const [includeFinish, setIncludeFinish] = React.useState<boolean>(
     project.exportSettings?.includeFinish ?? true,
   );
@@ -82,6 +122,20 @@ export function ExportCenterDialog({
     notes: project.notes || "",
   });
 
+  // Final Page Custom Content State with draft persistence
+  const [prevProjectId, setPrevProjectId] = React.useState(project.id);
+  const [finalPageContent, setFinalPageContent] =
+    React.useState<FinalPageContent | null>(() =>
+      loadFinalPageDraft(project.id),
+    );
+  const [finalPageEditorOpen, setFinalPageEditorOpen] = React.useState(false);
+
+  // Sync draft when switching projects
+  if (project.id !== prevProjectId) {
+    setPrevProjectId(project.id);
+    setFinalPageContent(loadFinalPageDraft(project.id));
+  }
+
   // Progress and status
   const [isExporting, setIsExporting] = React.useState(false);
   const [progressStage, setProgressStage] = React.useState("");
@@ -89,11 +143,34 @@ export function ExportCenterDialog({
   const [exportError, setExportError] = React.useState<string | null>(null);
   const [lastExportedBlob, setLastExportedBlob] = React.useState<{ blob: Blob; filename: string } | null>(null);
 
+  const openFinalPageEditor = async () => {
+    let current = finalPageContent;
+    if (!current) {
+      current = await buildFinalPageContentFromProject(project, libraryMap, {
+        quality,
+        includeFinish,
+        includeCct,
+      });
+      setFinalPageContent(current);
+    }
+    setFinalPageEditorOpen(true);
+  };
+
+  const handleApplyFinalPageChanges = (nextContent: FinalPageContent, andExportNow?: boolean) => {
+    setFinalPageContent(nextContent);
+    saveFinalPageDraft(project.id, nextContent);
+    setFinalPageEditorOpen(false);
+    if (andExportNow) {
+      // Direct PDF export with edited content
+      handleStartExport(nextContent);
+    }
+  };
+
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
     if (nextOpen) {
       setFormat("pdf");
-      setQuality(project.exportSettings?.quality ?? "balanced");
+      setQuality("small");
       setIncludeFinish(project.exportSettings?.includeFinish ?? true);
       setIncludeCct(project.exportSettings?.includeCct ?? true);
       setExportError(null);
@@ -104,7 +181,7 @@ export function ExportCenterDialog({
     }
   };
 
-  const handleStartExport = async () => {
+  const handleStartExport = async (explicitFinalPageContent?: FinalPageContent) => {
     if (isExporting) return;
     setIsExporting(true);
     setExportError(null);
@@ -136,6 +213,7 @@ export function ExportCenterDialog({
       paperSize: "A3",
       orientation: "landscape",
       quality,
+      finalPageContent: explicitFinalPageContent ?? finalPageContent ?? undefined,
       titleBlock: {
         ...titleBlock,
         projectName: project.name,
@@ -433,6 +511,58 @@ export function ExportCenterDialog({
             </div>
           </div>
 
+          {/* ── 3.5. Final Page Customization (Luminaire Schedule & Specifications) ── */}
+          {format === "pdf" && (
+            <div className="flex flex-col gap-2 rounded-xl border border-border/80 bg-card p-3.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <div className="size-8 rounded-lg bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
+                    <SlidersHorizontalIcon className="size-4" />
+                  </div>
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-xs font-semibold text-foreground flex items-center gap-2">
+                      Final Page: Luminaire Schedule & Specs
+                      {finalPageContent && (
+                        <Badge variant="outline" className="text-[10px] px-1.5 py-0 text-amber-600 border-amber-500/30">
+                          Customized
+                        </Badge>
+                      )}
+                    </span>
+                    <span className="text-[11px] text-muted-foreground leading-normal mt-0.5">
+                      Edit text, add multiple fixture options under one entry (e.g. YOHAN / COLT), and customize product photos.
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {finalPageContent && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        setFinalPageContent(null);
+                        saveFinalPageDraft(project.id, null);
+                      }}
+                      className="h-7.5 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      Reset
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={openFinalPageEditor}
+                    className="h-7.5 px-3 text-xs font-medium gap-1.5 border-amber-500/40 hover:border-amber-500 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+                  >
+                    <SlidersHorizontalIcon className="size-3.5 text-amber-600" />
+                    {finalPageContent ? "Edit Final Page" : "Customize Final Page"}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* ── 4. Title Block & Presentation Metadata ──────────────────── */}
           <div className="flex flex-col gap-2">
             <Label className="text-xs font-semibold text-foreground">Title Block & Presentation Metadata</Label>
@@ -524,39 +654,69 @@ export function ExportCenterDialog({
         </div>
 
         {/* ── Dialog Footer ────────────────────────────────────────────── */}
-        <DialogFooter className="pt-4 border-t border-border/60 flex flex-row items-center justify-end gap-2.5">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => setOpen(false)}
-            disabled={isExporting}
-            className="h-8.5 px-3.5 text-xs font-medium"
-          >
-            Close
-          </Button>
-          <Button
-            type="button"
-            onClick={handleStartExport}
-            disabled={isExporting}
-            className="h-8.5 px-4 text-xs font-medium gap-1.5 bg-amber-500 hover:bg-amber-600 text-white shadow-xs"
-          >
-            {isExporting ? (
-              <>
-                <Loader2Icon className="size-3.5 animate-spin" /> Generating...
-              </>
-            ) : (
-              <>
-                {format === "pptx" ? (
-                  <PresentationIcon className="size-3.5" />
-                ) : (
-                  <FileTextIcon className="size-3.5" />
-                )}
-                Export {format.toUpperCase()}
-              </>
+        <DialogFooter className="pt-4 border-t border-border/60 flex flex-row items-center justify-between sm:justify-between gap-2.5">
+          <div>
+            {format === "pdf" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={openFinalPageEditor}
+                disabled={isExporting}
+                className="h-8.5 px-3 text-xs font-medium gap-1.5 border-amber-500/40 hover:border-amber-500 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+              >
+                <SlidersHorizontalIcon className="size-3.5 text-amber-600" />
+                {finalPageContent ? "Edit Final Page" : "Customize Final Page"}
+              </Button>
             )}
-          </Button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setOpen(false)}
+              disabled={isExporting}
+              className="h-8.5 px-3.5 text-xs font-medium"
+            >
+              Close
+            </Button>
+            <Button
+              type="button"
+              onClick={() => handleStartExport()}
+              disabled={isExporting}
+              className="h-8.5 px-4 text-xs font-medium gap-1.5 bg-amber-500 hover:bg-amber-600 text-white shadow-xs"
+            >
+              {isExporting ? (
+                <>
+                  <Loader2Icon className="size-3.5 animate-spin" /> Generating...
+                </>
+              ) : (
+                <>
+                  {format === "pptx" ? (
+                    <PresentationIcon className="size-3.5" />
+                  ) : (
+                    <FileTextIcon className="size-3.5" />
+                  )}
+                  Export {format.toUpperCase()}
+                </>
+              )}
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
+
+      {/* ── Final Page Visual Editor Modal ───────────────────────────── */}
+      {finalPageEditorOpen && finalPageContent && (
+        <FinalPageEditorDialog
+          open={finalPageEditorOpen}
+          onOpenChange={setFinalPageEditorOpen}
+          project={project}
+          libraryMap={libraryMap}
+          initialContent={finalPageContent}
+          onApplyChanges={handleApplyFinalPageChanges}
+        />
+      )}
     </Dialog>
   );
 }

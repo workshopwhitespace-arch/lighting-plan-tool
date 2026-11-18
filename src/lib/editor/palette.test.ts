@@ -50,13 +50,13 @@ describe("Fixed 20-Color Palette (Phase 8E)", () => {
   });
 
   it("finds colors by HEX case-insensitively", () => {
-    const crimson = findPaletteColorByHex("#e11d48");
-    expect(crimson?.name).toBe("Rose Crimson");
-    expect(crimson?.index).toBe(1);
+    const rose = findPaletteColorByHex("#e06d85");
+    expect(rose?.name).toBe("Pastel Rose");
+    expect(rose?.index).toBe(1);
 
-    const sapphire = findPaletteColorByHex("#2563eb");
-    expect(sapphire?.name).toBe("Sapphire Blue");
-    expect(sapphire?.index).toBe(10);
+    const periwinkle = findPaletteColorByHex("#637fd5");
+    expect(periwinkle?.name).toBe("Pastel Periwinkle");
+    expect(periwinkle?.index).toBe(10);
 
     const unknown = findPaletteColorByHex("#000000");
     expect(unknown).toBeUndefined();
@@ -64,12 +64,12 @@ describe("Fixed 20-Color Palette (Phase 8E)", () => {
 });
 
 describe("Sequential Automatic Fixture Color Assignment", () => {
-  it("assigns Color 1 (#E11D48) for the very first fixture", () => {
+  it("assigns Color 1 (#E06D85) for the very first fixture", () => {
     const result = computeAutomaticFixtureColor({
       existingFixtures: [],
     });
     expect(result.hex).toBe(DEFAULT_PALETTE_COLOR.hex);
-    expect(result.hex).toBe("#E11D48");
+    expect(result.hex).toBe("#E06D85");
     expect(result.paletteIndex).toBe(1);
     expect(result.colorMode).toBe("auto");
     expect(result.isAllAssigned).toBe(false);

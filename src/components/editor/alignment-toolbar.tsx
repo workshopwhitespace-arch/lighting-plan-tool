@@ -16,6 +16,8 @@ import {
   AlignVerticalDistributeCenterIcon,
   RotateCcwIcon,
   RotateCwIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
   XIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -33,6 +35,8 @@ export function AlignmentToolbar({
 }: AlignmentToolbarProps) {
   const { selection, alignSelection, distributeSelection, clearSelection } = editor;
   const rotateSelection = editor.rotateSelection ?? (() => {});
+  const scaleSelection = editor.scaleSelection ?? (() => {});
+  const setSelectionScale = editor.setSelectionScale ?? (() => {});
   const count = selection.length;
   const canAlign = count >= 2;
   const canDistribute = count >= 3;
@@ -250,6 +254,60 @@ export function AlignmentToolbar({
             data-testid="rotate-cw-btn"
           >
             <RotateCwIcon className="size-3.5" />
+          </Button>
+        </div>
+
+        <Separator orientation="vertical" className="mx-0.5 h-4" />
+
+        <div className="flex items-center gap-0.5">
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => scaleSelection(-0.1)}
+            title="Scale down 10% (each around center)"
+            aria-label="Scale -10%"
+            data-testid="scale-dec-btn"
+          >
+            <ZoomOutIcon className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => scaleSelection(0.1)}
+            title="Scale up 10% (each around center)"
+            aria-label="Scale +10%"
+            data-testid="scale-inc-btn"
+          >
+            <ZoomInIcon className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => setSelectionScale(1.0)}
+            title="Reset scale to 100% (each around center)"
+            aria-label="Reset scale 100%"
+            data-testid="scale-reset-btn"
+            className="h-5 px-1 text-[10px] text-muted-foreground hover:text-foreground font-mono"
+          >
+            100%
           </Button>
         </div>
 
@@ -512,6 +570,68 @@ export function AlignmentToolbar({
           >
             <RotateCwIcon className="size-3.5 shrink-0" />
             <span className="truncate">+90° (CW)</span>
+          </Button>
+        </div>
+      </div>
+
+      {/* Scale controls */}
+      <div>
+        <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wider mb-1.5">
+          Scale (each around center)
+        </p>
+        <div className="grid grid-cols-3 gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => scaleSelection(-0.1)}
+            title="Scale down 10%"
+            aria-label="Scale down 10%"
+            data-testid="panel-scale-dec-btn"
+            className="h-7 text-xs justify-center gap-1"
+          >
+            <ZoomOutIcon className="size-3.5 shrink-0" />
+            <span>-10%</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => scaleSelection(0.1)}
+            title="Scale up 10%"
+            aria-label="Scale up 10%"
+            data-testid="panel-scale-inc-btn"
+            className="h-7 text-xs justify-center gap-1"
+          >
+            <ZoomInIcon className="size-3.5 shrink-0" />
+            <span>+10%</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={() => setSelectionScale(1.0)}
+            title="Reset to 100%"
+            aria-label="Reset to 100%"
+            data-testid="panel-scale-reset-btn"
+            className="h-7 text-xs justify-center"
+          >
+            100%
           </Button>
         </div>
       </div>
