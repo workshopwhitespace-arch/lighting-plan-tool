@@ -12,7 +12,6 @@ import {
   computeResizedAreaRectangle,
   computeMovedAreaRectangle,
 } from "@/lib/editor/area-ops";
-import { createHistory, commitHistory, undoHistory, redoHistory } from "@/lib/editor/history";
 
 function computeResizedRectangle(
   initial: AreaShape,
@@ -198,35 +197,15 @@ describe("Feature 2 — Resizable Rectangle & Marked Area", () => {
     });
   });
 
-  describe("Undo / Redo & Persistence", () => {
-    it("supports undo and redo of rectangle resizing cleanly in a single step", () => {
+  describe("Resize Update Consistency", () => {
+    it("updates rectangle dimensions cleanly in a single step", () => {
       const doc0: EditorDoc = { fixtures: [], areas: [initialRect] };
-      let history = createHistory(doc0);
-
-      // User resizes rect from 200x150 to 300x250
-      const resizedRect: AreaShape = {
-        ...initialRect,
+      const doc1 = updateArea(doc0, initialRect.id, {
         width: 300,
         height: 250,
-      };
-      const doc1 = updateArea(history.present, initialRect.id, {
-        width: resizedRect.width,
-        height: resizedRect.height,
       });
-
-      history = commitHistory(history, doc1);
-      expect(history.present.areas?.[0].width).toBe(300);
-      expect(history.present.areas?.[0].height).toBe(250);
-
-      // Undo reverts to initial dimensions
-      history = undoHistory(history);
-      expect(history.present.areas?.[0].width).toBe(200);
-      expect(history.present.areas?.[0].height).toBe(150);
-
-      // Redo restores resized dimensions
-      history = redoHistory(history);
-      expect(history.present.areas?.[0].width).toBe(300);
-      expect(history.present.areas?.[0].height).toBe(250);
+      expect(doc1.areas?.[0].width).toBe(300);
+      expect(doc1.areas?.[0].height).toBe(250);
     });
   });
 

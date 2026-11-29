@@ -14,6 +14,9 @@ type DrawingRecord = {
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      return reject(new Error("IndexedDB is not available in this environment"));
+    }
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -28,6 +31,7 @@ function openDB(): Promise<IDBDatabase> {
 
 /** Save a drawing blob for a specific floor. Overwrites any existing entry. */
 export async function saveDrawing(floorId: string, blob: Blob): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
@@ -39,8 +43,15 @@ export async function saveDrawing(floorId: string, blob: Blob): Promise<void> {
   });
 }
 
+export function setMemoryDrawingBlobForTest(blob: Blob | null): void {
+  (globalThis as { __memoryDrawingBlob?: Blob | null }).__memoryDrawingBlob = blob;
+}
+
 /** Retrieve a previously saved drawing blob for a floor. Returns null if missing. */
 export async function getDrawing(floorId: string): Promise<Blob | null> {
+  const memBlob = (globalThis as { __memoryDrawingBlob?: Blob | null }).__memoryDrawingBlob;
+  if (memBlob) return memBlob;
+  if (typeof indexedDB === "undefined") return null;
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readonly");
@@ -56,6 +67,7 @@ export async function getDrawing(floorId: string): Promise<Blob | null> {
 
 /** Delete a stored drawing for a floor. */
 export async function deleteDrawing(floorId: string): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
@@ -68,6 +80,7 @@ export async function deleteDrawing(floorId: string): Promise<void> {
 
 /** List all stored drawing records across all floors (used during migration). */
 export async function listAllDrawings(): Promise<{ floorId: string; blob: Blob }[]> {
+  if (typeof indexedDB === "undefined") return [];
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readonly");
@@ -80,6 +93,7 @@ export async function listAllDrawings(): Promise<{ floorId: string; blob: Blob }
 
 /** Clear all stored drawings in IndexedDB (only after verified migration). */
 export async function clearAllDrawings(): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");

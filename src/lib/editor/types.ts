@@ -94,6 +94,9 @@ export type EditorTool =
   | "crop"
   | "area-rect"
   | "area-polygon"
-  | "line";
+  | "area-circle"
+  | "line"
+  | "arrow"
+  | "text";
 
 export const EMPTY_DOC: EditorDoc = { fixtures: [], areas: [] };

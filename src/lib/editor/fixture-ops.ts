@@ -7,10 +7,11 @@ import type { EditorDoc, FixtureId, FixtureInstance, SymbolType } from "@/lib/ed
 import {
   computeAutomaticFixtureColor,
   DEFAULT_PALETTE_COLOR,
-  getModelKey,
+  getModelWattageKey,
   resolveFloorModelColors,
   findPaletteColorByHex,
 } from "@/lib/editor/palette";
+import type { Floor } from "@/lib/projects";
 
 /**
  * Pure, immutable operations on the editor document. Every function returns
@@ -80,7 +81,7 @@ export function addFixture(
   doc: EditorDoc,
   fixture: FixtureInstance,
 ): { doc: EditorDoc; id: FixtureId } {
-  const modelKey = getModelKey(fixture);
+  const modelKey = getModelWattageKey(fixture);
   const currentModelColors = doc.modelColors ?? {};
   let nextModelColors = doc.modelColors;
   if (modelKey && fixture.colorMode !== "manual" && !currentModelColors[modelKey]) {
@@ -185,12 +186,13 @@ export function duplicateFixtures(
     let assignedIndex = fixture.paletteIndex ?? 1;
     let colorMode = fixture.colorMode ?? "auto";
 
-    // If manual, preserve manual color! If auto, reuse model's color
+    // If manual, preserve manual color! If auto, reuse Model + Wattage color
     if (colorMode !== "manual") {
       const assigned = computeAutomaticFixtureColor({
         existingFixtures: workingFixtures,
-        modelKey: getModelKey(fixture),
+        modelKey: getModelWattageKey(fixture),
         entry: fixture,
+        wattage: fixture.wattageLabel || fixture.wattage,
         modelColors: currentModelColors,
       });
       assignedHex = assigned.hex;
@@ -692,4 +694,133 @@ export function scaleFixtures(
       scale: nextScale,
     };
   });
+}
+
+export interface VariantColorUpdate {
+  hex: string;
+  paletteIndex: number;
+  colorMode: "auto" | "manual";
+}
+
+function findModelColorUpdate(
+  updates: Readonly<Record<string, VariantColorUpdate>>,
+  fixture: FixtureInstance,
+): VariantColorUpdate | undefined {
+  const modelKey = getModelWattageKey(fixture);
+  return modelKey ? updates[modelKey] : undefined;
+}
+
+/**
+ * Applies Model + Wattage variant color mappings across all matching instances
+ * on an EditorDoc and updates doc.modelColors without affecting other models
+ * or other wattage variants.
+ */
+export function applyVariantColorMappingToDoc(
+  doc: EditorDoc,
+  variantUpdates: Readonly<Record<string, VariantColorUpdate>>,
+): EditorDoc {
+  const keys = Object.keys(variantUpdates);
+  if (keys.length === 0) {
+    return doc;
+  }
+
+  const nextModelColors = { ...(doc.modelColors ?? {}) };
+  for (const [key, update] of Object.entries(variantUpdates)) {
+    nextModelColors[key] = { hex: update.hex, paletteIndex: update.paletteIndex };
+  }
+
+  let fixturesChanged = false;
+  const nextFixtures = doc.fixtures.map((f) => {
+    const update = findModelColorUpdate(variantUpdates, f);
+    if (!update) {
+      return f;
+    }
+    if (
+      f.color === update.hex &&
+      f.paletteIndex === update.paletteIndex &&
+      f.colorMode === update.colorMode
+    ) {
+      return f;
+    }
+    fixturesChanged = true;
+    return {
+      ...f,
+      color: update.hex,
+      paletteIndex: update.paletteIndex,
+      colorMode: update.colorMode,
+    };
+  });
+
+  return {
+    ...doc,
+    fixtures: fixturesChanged ? nextFixtures : doc.fixtures,
+    modelColors: nextModelColors,
+  };
+}
+
+/**
+ * Propagates Model + Wattage variant color mappings to other floors in a project
+ * so the same Model + Wattage combination retains one consistent color across all floors.
+ */
+export function applyVariantColorMappingToOtherFloors(
+  floors: readonly Floor[],
+  excludeFloorId: string,
+  variantUpdates: Readonly<Record<string, VariantColorUpdate>>,
+): { floors: Floor[]; changed: boolean } {
+  if (Object.keys(variantUpdates).length === 0) {
+    return { floors: [...floors], changed: false };
+  }
+
+  let changed = false;
+  const nextFloors = floors.map((fl) => {
+    if (fl.id === excludeFloorId) {
+      return fl;
+    }
+
+    let floorChanged = false;
+    const nextModelColors = { ...(fl.modelColors ?? {}) };
+    for (const [key, update] of Object.entries(variantUpdates)) {
+      const hasVariantOnFloor =
+        Boolean(nextModelColors[key]) ||
+        (fl.fixtures ?? []).some((f) => getModelWattageKey(f) === key);
+      if (!hasVariantOnFloor) continue;
+
+      const prev = nextModelColors[key];
+      if (!prev || prev.hex !== update.hex || prev.paletteIndex !== update.paletteIndex) {
+        nextModelColors[key] = { hex: update.hex, paletteIndex: update.paletteIndex };
+        floorChanged = true;
+      }
+    }
+
+    const nextFixtures = (fl.fixtures ?? []).map((f) => {
+      const update = findModelColorUpdate(variantUpdates, f);
+      if (!update) return f;
+      if (
+        f.color === update.hex &&
+        f.paletteIndex === update.paletteIndex &&
+        f.colorMode === update.colorMode
+      ) {
+        return f;
+      }
+      floorChanged = true;
+      return {
+        ...f,
+        color: update.hex,
+        paletteIndex: update.paletteIndex,
+        colorMode: update.colorMode,
+      };
+    });
+
+    if (!floorChanged) {
+      return fl;
+    }
+    changed = true;
+    return {
+      ...fl,
+      fixtures: nextFixtures,
+      modelColors: nextModelColors,
+    };
+  });
+
+  return { floors: nextFloors, changed };
 }

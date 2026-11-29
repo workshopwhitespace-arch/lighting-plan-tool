@@ -1,6 +1,7 @@
 import {
   loadProjects as loadLocalProjects,
   saveProjects as saveLocalProjects,
+  parseArea,
   type Project,
   type Floor,
   type FloorBackground,
@@ -9,10 +10,179 @@ import type { FixtureInstance } from "@/lib/editor/types";
 import { findPaletteColorByHex, DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
 import { normalizeSymbolType, toLegacyDatabaseSymbol, VALID_SYMBOLS, type SymbolType } from "@/lib/fixtures/library";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
+import { upsertDrawingMetadata } from "@/lib/supabase/drawings-sync";
 import type { Database } from "@/lib/supabase/types";
 
+type DbProject = Database["public"]["Tables"]["projects"]["Row"];
+type DbFloor = Database["public"]["Tables"]["floors"]["Row"];
 type DbDrawing = Database["public"]["Tables"]["drawings"]["Row"];
 type DbFixtureInstance = Database["public"]["Tables"]["fixture_instances"]["Row"];
+
+export interface CloudSyncResult {
+  success: boolean;
+  revision?: number;
+  updatedAt?: string;
+  error?: string;
+}
+
+interface FloorMetaPayload {
+  areas?: Floor["areas"];
+  modelColors?: Floor["modelColors"];
+  sheetOrientation?: Floor["sheetOrientation"];
+  backgroundOpacity?: Floor["backgroundOpacity"];
+  plan?: FloorBackground["plan"];
+  crop?: FloorBackground["crop"];
+  displayMode?: FloorBackground["displayMode"];
+  grayscaleIntensity?: FloorBackground["grayscaleIntensity"];
+  locked?: FloorBackground["locked"];
+  deletedFixtureIds?: Floor["deletedFixtureIds"];
+}
+
+/**
+ * Parses raw Supabase database records into the frontend Project data structure.
+ */
+function parseSingleCloudProject(
+  p: DbProject,
+  dbFloors: DbFloor[],
+  dbDrawings: DbDrawing[],
+  dbFixtures: DbFixtureInstance[],
+): Project {
+  let userNotes = p.notes || "";
+  let revision = 1;
+  let floorsMeta: Record<string, FloorMetaPayload> = {};
+  let finalPageContent: Project["finalPageContent"] = undefined;
+  let exportSettings: Project["exportSettings"] = undefined;
+
+  if (typeof p.notes === "string" && p.notes.startsWith('{"__lumen_v1":true')) {
+    try {
+      const env = JSON.parse(p.notes);
+      userNotes = env.userNotes ?? "";
+      revision = env.revision ?? 1;
+      floorsMeta = (env.floorsMeta as Record<string, FloorMetaPayload>) ?? {};
+      finalPageContent = env.finalPageContent ?? undefined;
+      exportSettings = env.exportSettings ?? undefined;
+    } catch {
+      userNotes = p.notes;
+    }
+  }
+
+  const drawingsByFloor = new Map<string, FloorBackground>();
+  for (const d of dbDrawings) {
+    const bg: FloorBackground = {
+      kind: d.kind,
+      name: d.name,
+      mime: d.mime,
+      sizeBytes: Number(d.size_bytes),
+      width: Number(d.width),
+      height: Number(d.height),
+      storagePath: d.storage_path,
+      importedAt: d.imported_at,
+    };
+    if (d.page_count) bg.pageCount = d.page_count;
+    if (d.page) bg.page = d.page;
+    drawingsByFloor.set(d.floor_id, bg);
+  }
+
+  const fixturesByFloor = new Map<string, FixtureInstance[]>();
+  for (const f of dbFixtures) {
+    const list = fixturesByFloor.get(f.floor_id) || [];
+    const color = f.color || DEFAULT_PALETTE_COLOR.hex;
+    const match = findPaletteColorByHex(color);
+    let canonicalSymbol = normalizeSymbolType(f.symbol);
+    let cctValue = f.cct || "";
+    let rotation = 0;
+    let scale = 1.0;
+    let wattageLabel: string | undefined = undefined;
+    let colorMode: "auto" | "manual" = "auto";
+    let parsedPaletteIndex: number | undefined = undefined;
+
+    if (typeof f.cct === "string" && f.cct.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(f.cct);
+        if (typeof parsed.cct === "string") cctValue = parsed.cct;
+        if (parsed.symbol && VALID_SYMBOLS.has(parsed.symbol)) {
+          canonicalSymbol = normalizeSymbolType(parsed.symbol);
+        }
+        if (typeof parsed.rotation === "number") rotation = parsed.rotation;
+        if (typeof parsed.scale === "number") scale = parsed.scale;
+        if (typeof parsed.wattageLabel === "string") wattageLabel = parsed.wattageLabel;
+        if (parsed.colorMode === "manual" || parsed.colorMode === "auto") {
+          colorMode = parsed.colorMode;
+        }
+        if (typeof parsed.paletteIndex === "number") {
+          parsedPaletteIndex = parsed.paletteIndex;
+        }
+      } catch {
+        // Ignore JSON parse error
+      }
+    }
+
+    list.push({
+      id: f.id,
+      typeId: f.type_id,
+      model: f.model,
+      wattage: Number(f.wattage),
+      wattageLabel,
+      finish: f.finish,
+      cct: cctValue,
+      color,
+      symbol: canonicalSymbol,
+      rotation,
+      scale,
+      x: Number(f.x),
+      y: Number(f.y),
+      isAutomated: f.is_automated,
+      colorMode,
+      paletteIndex: match ? match.index : parsedPaletteIndex,
+      creationIndex: list.length + 1,
+    });
+    fixturesByFloor.set(f.floor_id, list);
+  }
+
+  const floors: Floor[] = dbFloors.map((f) => {
+    const floorMeta = floorsMeta[f.id];
+    const rawAreas = Array.isArray(floorMeta?.areas) ? floorMeta.areas : [];
+    const areas: Floor["areas"] = rawAreas
+      .map(parseArea)
+      .filter((a): a is NonNullable<typeof a> => a !== null);
+    const floor: Floor = {
+      id: f.id,
+      name: f.name,
+      fixtures: fixturesByFloor.get(f.id) || [],
+      areas,
+      modelColors: floorMeta?.modelColors,
+      sheetOrientation: floorMeta?.sheetOrientation,
+      backgroundOpacity: floorMeta?.backgroundOpacity,
+      deletedFixtureIds: floorMeta?.deletedFixtureIds,
+    };
+    const bg = drawingsByFloor.get(f.id);
+    if (bg) {
+      floor.background = {
+        ...bg,
+        plan: floorMeta?.plan,
+        crop: floorMeta?.crop,
+        displayMode: floorMeta?.displayMode,
+        grayscaleIntensity: floorMeta?.grayscaleIntensity,
+        opacity: floorMeta?.backgroundOpacity,
+        ...(typeof floorMeta?.locked === "boolean" ? { locked: floorMeta.locked } : {}),
+      };
+    }
+    return floor;
+  });
+
+  return {
+    id: p.id,
+    name: p.name,
+    client: p.client || "",
+    notes: userNotes,
+    revision,
+    createdAt: p.created_at,
+    updatedAt: p.updated_at || p.created_at,
+    floors,
+    finalPageContent,
+    exportSettings,
+  };
+}
 
 /**
  * Maps Supabase database records to the frontend Project data structure.
@@ -78,102 +248,38 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
     dbFixtures = fixturesRes.data || [];
   }
 
-  // Group drawings by floor_id
-  const drawingsByFloor = new Map<string, FloorBackground>();
-  for (const d of dbDrawings) {
-    const bg: FloorBackground = {
-      kind: d.kind,
-      name: d.name,
-      mime: d.mime,
-      sizeBytes: Number(d.size_bytes),
-      width: Number(d.width),
-      height: Number(d.height),
-      storagePath: d.storage_path,
-      importedAt: d.imported_at,
-    };
-    if (d.page_count) bg.pageCount = d.page_count;
-    if (d.page) bg.page = d.page;
-    drawingsByFloor.set(d.floor_id, bg);
-  }
-
-  // Group fixtures by floor_id
-  const fixturesByFloor = new Map<string, FixtureInstance[]>();
-  for (const f of dbFixtures) {
-    const list = fixturesByFloor.get(f.floor_id) || [];
-    const color = f.color || DEFAULT_PALETTE_COLOR.hex;
-    const match = findPaletteColorByHex(color);
-    let canonicalSymbol = normalizeSymbolType(f.symbol);
-    if (typeof f.cct === "string" && f.cct.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(f.cct);
-        if (parsed.symbol && VALID_SYMBOLS.has(parsed.symbol)) {
-          canonicalSymbol = normalizeSymbolType(parsed.symbol);
-        }
-      } catch {
-        // Ignore JSON parse error
-      }
-    }
-    list.push({
-      id: f.id,
-      typeId: f.type_id,
-      model: f.model,
-      wattage: Number(f.wattage),
-      finish: f.finish,
-      cct: f.cct,
-      color,
-      symbol: canonicalSymbol,
-      x: Number(f.x),
-      y: Number(f.y),
-      isAutomated: f.is_automated,
-      colorMode: "auto",
-      paletteIndex: match ? match.index : undefined,
-      creationIndex: list.length + 1,
-    });
-    fixturesByFloor.set(f.floor_id, list);
-  }
-
-  // Group floors by project_id
-  const floorsByProject = new Map<string, Floor[]>();
+  const floorsByProjectId = new Map<string, DbFloor[]>();
   for (const f of dbFloors || []) {
-    const list = floorsByProject.get(f.project_id) || [];
-    const floor: Floor = {
-      id: f.id,
-      name: f.name,
-      fixtures: fixturesByFloor.get(f.id) || [],
-    };
-    const bg = drawingsByFloor.get(f.id);
-    if (bg) {
-      floor.background = bg;
-    }
-    list.push(floor);
-    floorsByProject.set(f.project_id, list);
+    const list = floorsByProjectId.get(f.project_id) || [];
+    list.push(f);
+    floorsByProjectId.set(f.project_id, list);
   }
 
-  // Assemble full projects
-  const projects: Project[] = dbProjects.map((p) => ({
-    id: p.id,
-    name: p.name,
-    client: p.client || "",
-    notes: p.notes || "",
-    createdAt: p.created_at,
-    updatedAt: p.updated_at || p.created_at,
-    floors: floorsByProject.get(p.id) || [],
-  }));
+  const projects: Project[] = dbProjects.map((p) => {
+    const pFloors = floorsByProjectId.get(p.id) || [];
+    const pFloorIds = new Set(pFloors.map((f) => f.id));
+    const pDrawings = dbDrawings.filter((d) => pFloorIds.has(d.floor_id));
+    const pFixtures = dbFixtures.filter((f) => pFloorIds.has(f.floor_id));
+    return parseSingleCloudProject(p, pFloors, pDrawings, pFixtures);
+  });
 
   return projects;
 }
 
 /**
- * Persists a project and its nested floors and fixture instances to Supabase.
+ * Direct cloud fetch for a single project by ID.
+ * Returns the authoritative server Project, or null if not found.
  */
-export async function syncProjectToCloud(project: Project): Promise<boolean> {
+export async function fetchProjectByIdFromCloud(
+  projectId: string,
+): Promise<Project | null> {
   if (!isCloudConfigured()) {
-    return false;
+    return null;
   }
 
   const supabase = getBrowserSupabase();
   if (!supabase) {
-    return false;
+    return null;
   }
 
   const {
@@ -181,30 +287,147 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
   } = await supabase.auth.getUser();
 
   if (!user) {
-    return false;
+    return null;
+  }
+
+  const { data: dbProject, error: projErr } = await supabase
+    .from("projects")
+    .select("*")
+    .eq("id", projectId)
+    .maybeSingle();
+
+  if (projErr || !dbProject) {
+    return null;
+  }
+
+  const { data: dbFloors } = await supabase
+    .from("floors")
+    .select("*")
+    .eq("project_id", projectId)
+    .order("sort_order", { ascending: true });
+
+  const floorIds = (dbFloors || []).map((f) => f.id);
+  let dbDrawings: DbDrawing[] = [];
+  let dbFixtures: DbFixtureInstance[] = [];
+
+  if (floorIds.length > 0) {
+    const [drawingsRes, fixturesRes] = await Promise.all([
+      supabase.from("drawings").select("*").in("floor_id", floorIds),
+      supabase
+        .from("fixture_instances")
+        .select("*")
+        .in("floor_id", floorIds)
+        .order("created_at", { ascending: true }),
+    ]);
+    dbDrawings = drawingsRes.data || [];
+    dbFixtures = fixturesRes.data || [];
+  }
+
+  return parseSingleCloudProject(
+    dbProject,
+    dbFloors || [],
+    dbDrawings,
+    dbFixtures,
+  );
+}
+
+/**
+ * Persists a project and its nested floors and fixture instances to Supabase.
+ * Returns detailed CloudSyncResult for reliable server persistence confirmation.
+ */
+export async function syncProjectToCloudWithResult(
+  project: Project,
+): Promise<CloudSyncResult> {
+  if (!isCloudConfigured()) {
+    return { success: false, error: "Cloud is not configured." };
+  }
+
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
+    return { success: false, error: "Supabase client not initialized." };
+  }
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return { success: false, error: "User is not authenticated." };
   }
 
   try {
     const updatedAt = project.updatedAt || new Date().toISOString();
+    const floors = project.floors ?? [];
+
+    // Pack floor-level layout metadata (areas, modelColors, sheetOrientation, background opacity & plan rects)
+    const floorsMeta: Record<string, unknown> = {};
+    for (const fl of floors) {
+      floorsMeta[fl.id] = {
+        areas: fl.areas ?? [],
+        modelColors: fl.modelColors,
+        sheetOrientation: fl.sheetOrientation,
+        backgroundOpacity: fl.backgroundOpacity,
+        plan: fl.background?.plan,
+        crop: fl.background?.crop,
+        displayMode: fl.background?.displayMode,
+        grayscaleIntensity: fl.background?.grayscaleIntensity,
+        locked: fl.background?.locked,
+        deletedFixtureIds: fl.deletedFixtureIds,
+      };
+    }
+
+    const nextRevision = (project.revision ?? 0) + 1;
+    const notesPayload = JSON.stringify({
+      __lumen_v1: true,
+      userNotes: project.notes || "",
+      revision: nextRevision,
+      floorsMeta,
+      finalPageContent: project.finalPageContent ?? null,
+      exportSettings: project.exportSettings ?? null,
+    });
 
     // 1. Upsert project
-    const { error: projErr } = await supabase.from("projects").upsert(
+    const upsertQuery = supabase.from("projects").upsert(
       {
         id: project.id,
         user_id: user.id,
         name: project.name,
         client: project.client || "",
-        notes: project.notes || "",
+        notes: notesPayload,
         created_at: project.createdAt,
         updated_at: updatedAt,
       },
       { onConflict: "id" },
     );
 
+    let projData: { updated_at?: string } | null = null;
+    let projErr: { message: string } | null = null;
+
+    if (typeof (upsertQuery as unknown as { select?: unknown }).select === "function") {
+      const res = await (
+        upsertQuery as unknown as {
+          select: (cols: string) => {
+            maybeSingle: () => Promise<{
+              data: { updated_at?: string } | null;
+              error: { message: string } | null;
+            }>;
+          };
+        }
+      )
+        .select("updated_at")
+        .maybeSingle();
+      projData = res.data;
+      projErr = res.error;
+    } else {
+      const res = await upsertQuery;
+      projErr = res.error;
+    }
+
     if (projErr) throw projErr;
 
+    const confirmedUpdatedAt = projData?.updated_at || updatedAt;
+
     // 2. Sync floors
-    const floors = project.floors ?? [];
     const currentFloorIds = new Set(floors.map((f) => f.id));
 
     // Delete any floors from Supabase that are no longer in project.floors
@@ -243,27 +466,30 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
 
       // Upsert drawing metadata if present
       if (floor.background && floor.background.storagePath) {
-        await supabase.from("drawings").upsert(
-          {
-            id: floor.id,
-            floor_id: floor.id,
-            kind: floor.background.kind,
-            name: floor.background.name,
-            mime: floor.background.mime,
-            size_bytes: floor.background.sizeBytes,
-            width: floor.background.width,
-            height: floor.background.height,
-            page_count: floor.background.pageCount ?? null,
-            page: floor.background.page ?? null,
-            storage_path: floor.background.storagePath,
-            imported_at: floor.background.importedAt,
-            updated_at: updatedAt,
-          },
-          { onConflict: "floor_id" },
-        );
+        const { error: drawingErr } = await upsertDrawingMetadata(supabase, {
+          id: floor.id,
+          floor_id: floor.id,
+          project_id: project.id,
+          kind: floor.background.kind,
+          name: floor.background.name,
+          mime: floor.background.mime,
+          size_bytes: floor.background.sizeBytes,
+          width: floor.background.width,
+          height: floor.background.height,
+          page_count: floor.background.pageCount ?? null,
+          page: floor.background.page ?? null,
+          storage_path: floor.background.storagePath,
+          imported_at: floor.background.importedAt,
+          updated_at: updatedAt,
+        });
+        if (drawingErr) throw drawingErr;
       } else {
         // If drawing removed, delete drawing record from Supabase
-        await supabase.from("drawings").delete().eq("floor_id", floor.id);
+        const { error: delDrawErr } = await supabase
+          .from("drawings")
+          .delete()
+          .eq("floor_id", floor.id);
+        if (delDrawErr) throw delDrawErr;
       }
 
       // Sync fixture instances
@@ -306,6 +532,17 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
       // Upsert current fixtures (strictly filtering out any tombstoned IDs)
       const validFixtures = fixtures.filter((f) => !tombstonedIds.has(f.id));
       for (const fix of validFixtures) {
+        const fixtureMeta = {
+          cct: fix.cct || "",
+          symbol: fix.symbol,
+          rotation: fix.rotation ?? 0,
+          scale: fix.scale ?? 1.0,
+          wattageLabel: fix.wattageLabel,
+          ...(fix.colorMode ? { colorMode: fix.colorMode } : {}),
+          ...(typeof fix.paletteIndex === "number" ? { paletteIndex: fix.paletteIndex } : {}),
+        };
+        const packedCct = JSON.stringify(fixtureMeta);
+
         let { error: upsertErr } = await supabase.from("fixture_instances").upsert(
           {
             id: fix.id,
@@ -314,7 +551,7 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
             model: fix.model,
             wattage: fix.wattage || 0,
             finish: fix.finish || "",
-            cct: fix.cct || "",
+            cct: packedCct,
             color: fix.color || DEFAULT_PALETTE_COLOR.hex,
             symbol: fix.symbol,
             x: fix.x || 0,
@@ -340,7 +577,7 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
               model: fix.model,
               wattage: fix.wattage || 0,
               finish: fix.finish || "",
-              cct: fix.cct || "",
+              cct: packedCct,
               color: fix.color || DEFAULT_PALETTE_COLOR.hex,
               symbol: legacySymbol as SymbolType,
               x: fix.x || 0,
@@ -359,11 +596,27 @@ export async function syncProjectToCloud(project: Project): Promise<boolean> {
       }
     }
 
-    return true;
+    return {
+      success: true,
+      revision: nextRevision,
+      updatedAt: confirmedUpdatedAt,
+    };
   } catch (err) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
     console.warn("Failed to sync project to cloud:", err);
-    return false;
+    return {
+      success: false,
+      error: errorMsg,
+    };
   }
+}
+
+/**
+ * Backward-compatible helper returning boolean success.
+ */
+export async function syncProjectToCloud(project: Project): Promise<boolean> {
+  const result = await syncProjectToCloudWithResult(project);
+  return result.success;
 }
 
 /**

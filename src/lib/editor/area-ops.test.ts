@@ -6,6 +6,8 @@ import {
   getAreaBounds,
   pointInArea,
   syncAreaColorsWithFixtures,
+  computeMovedAreaRectangle,
+  computeResizedAreaRectangle,
 } from "./area-ops";
 import type { AreaShape, EditorDoc } from "./types";
 
@@ -117,6 +119,47 @@ describe("Area Operations (Phase 8E)", () => {
 
     const synced = syncAreaColorsWithFixtures(doc);
     expect(synced.areas?.[0].color).toBe("#DC2626");
+  });
+
+  it("supports hit-testing, moving, and proportional resizing of circle areas", () => {
+    const circle: AreaShape = {
+      id: "area_circle_1",
+      type: "circle",
+      x: 100,
+      y: 100,
+      width: 100,
+      height: 100,
+      color: "#E06D85",
+      opacity: 0.25,
+      fillStyle: "outline",
+      strokeWidth: 2,
+      strokeOpacity: 1,
+    };
+
+    // Center (150, 150) is inside; corner (102, 102) is outside the circle radius 50
+    expect(pointInArea({ x: 150, y: 150 }, circle)).toBe(true);
+    expect(pointInArea({ x: 102, y: 102 }, circle)).toBe(false);
+
+    // Move circle by (60, 40)
+    const moved = computeMovedAreaRectangle(circle, 60, 40, { snapEnabled: false });
+    expect(moved.x).toBe(160);
+    expect(moved.y).toBe(140);
+    expect(moved.width).toBe(100);
+    expect(moved.height).toBe(100);
+
+    // Resize SE handle by (+50, +30) -> keeps circle proportional (width === height === 150)
+    const resizedSe = computeResizedAreaRectangle(circle, "se", 50, 30, { snapEnabled: false });
+    expect(resizedSe.x).toBe(100);
+    expect(resizedSe.y).toBe(100);
+    expect(resizedSe.width).toBe(150);
+    expect(resizedSe.height).toBe(150);
+
+    // Resize NW handle by (-20, -20) -> expands toward top-left, keeping bottom-right anchored at (200, 200)
+    const resizedNw = computeResizedAreaRectangle(circle, "nw", -20, -20, { snapEnabled: false });
+    expect(resizedNw.x).toBe(80);
+    expect(resizedNw.y).toBe(80);
+    expect(resizedNw.width).toBe(120);
+    expect(resizedNw.height).toBe(120);
   });
 });
 

@@ -13,7 +13,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import { updateProject } from "@/hooks/use-projects";
 import { updateProjectDetails, type Project } from "@/lib/projects";
 import { CheckIcon, Loader2Icon } from "lucide-react";
@@ -36,8 +35,6 @@ function EditProjectForm({
   onUpdated?: (project: Project) => void;
 }) {
   const [name, setName] = React.useState(project.name);
-  const [client, setClient] = React.useState(project.client || "");
-  const [notes, setNotes] = React.useState(project.notes || "");
   const [isSaving, setIsSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
@@ -57,8 +54,8 @@ function EditProjectForm({
       const updated = updateProject(project.id, (curr) =>
         updateProjectDetails(curr, {
           name: name.trim(),
-          client: client.trim(),
-          notes: notes.trim(),
+          client: curr.client ?? "",
+          notes: curr.notes ?? "",
         }),
       );
 
@@ -76,7 +73,7 @@ function EditProjectForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+    <form onSubmit={handleSubmit} className="flex flex-col gap-3.5">
       {error && (
         <div className="rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-xs text-destructive">
           {error}
@@ -94,27 +91,6 @@ function EditProjectForm({
           placeholder="e.g. Commercial Office — Floor 3"
           required
           autoFocus
-        />
-      </div>
-
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={`edit-proj-client-${project.id}`}>Client</Label>
-        <Input
-          id={`edit-proj-client-${project.id}`}
-          value={client}
-          onChange={(e) => setClient(e.target.value)}
-          placeholder="Client / Company name"
-        />
-      </div>
-
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={`edit-proj-notes-${project.id}`}>Notes</Label>
-        <Textarea
-          id={`edit-proj-notes-${project.id}`}
-          value={notes}
-          onChange={(e) => setNotes(e.target.value)}
-          placeholder="Specification requirements, revision history..."
-          rows={3}
         />
       </div>
 
@@ -160,11 +136,11 @@ export function EditProjectDialog({
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       {trigger && <DialogTrigger asChild>{trigger}</DialogTrigger>}
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-[420px] gap-3.5">
         <DialogHeader>
           <DialogTitle>Edit project details</DialogTitle>
           <DialogDescription>
-            Update project name, client, and notes. Changes will be saved across all floors.
+            Update project name. Changes will be saved across all floors.
           </DialogDescription>
         </DialogHeader>
 

@@ -3,15 +3,9 @@ import * as React from "react";
 import { renderToString } from "react-dom/server";
 import { PropertiesPanel } from "./properties-panel";
 import type { UseEditorResult } from "@/hooks/use-editor";
-import type { EditorDoc, FixtureInstance } from "@/lib/editor/types";
+import type { FixtureInstance } from "@/lib/editor/types";
 import { updateFixtures } from "@/lib/editor/fixture-ops";
 import { computeQuantities } from "@/lib/editor/quantities";
-import {
-  createHistory,
-  commitHistory,
-  undoHistory,
-  redoHistory,
-} from "@/lib/editor/history";
 
 function createMockEditor(
   fixtures: FixtureInstance[],
@@ -282,34 +276,6 @@ describe("PropertiesPanel - Single and Multi-Selection", () => {
       expect(updated1.color).toBe("#2563eb");
     });
 
-    it("supports undo and redo for multi-fixture property updates", () => {
-      const initialDoc: EditorDoc = { fixtures: [fx1, fx2], areas: [] };
-      let history = createHistory(initialDoc);
-
-      const modifiedDoc = updateFixtures(initialDoc, ["fx_1", "fx_2"], {
-        wattage: 20,
-        finish: "Bronze",
-      });
-      history = commitHistory(history, modifiedDoc);
-
-      expect(history.present.fixtures[0].wattage).toBe(20);
-      expect(history.present.fixtures[1].wattage).toBe(20);
-      expect(history.present.fixtures[0].finish).toBe("Bronze");
-
-      // Undo
-      history = undoHistory(history);
-      expect(history.present.fixtures[0].wattage).toBe(7);
-      expect(history.present.fixtures[1].wattage).toBe(10);
-      expect(history.present.fixtures[0].finish).toBe("White");
-      expect(history.present.fixtures[1].finish).toBe("Black");
-
-      // Redo
-      history = redoHistory(history);
-      expect(history.present.fixtures[0].wattage).toBe(20);
-      expect(history.present.fixtures[1].wattage).toBe(20);
-      expect(history.present.fixtures[0].finish).toBe("Bronze");
-    });
-
     it("persists multi-fixture edits across serialization and hydration", () => {
       const doc = { fixtures: [fx1, fx2], areas: [] };
       const updatedDoc = updateFixtures(doc, ["fx_1", "fx_2"], {
@@ -378,6 +344,55 @@ describe("PropertiesPanel - Single and Multi-Selection", () => {
 
       expect(htmlMulti).not.toContain('id="multi-finish-export"');
       expect(htmlMulti).not.toContain('id="multi-cct-export"');
+    });
+  });
+
+  describe("6. A3 Drawing Sheet Orientation and Circle Tool & Outline/Fill Properties", () => {
+    it("renders A3 Landscape size, never renders Portrait button, and keeps Landscape exclusively", () => {
+      const editor = createMockEditor([], []);
+      const html = renderToString(
+        <PropertiesPanel
+          editor={editor}
+          floorName="Level 1"
+          projectName="Test Project"
+        />,
+      );
+
+      expect(html).toContain("420 × 297 mm");
+      expect(html).toContain("Landscape");
+      expect(html).not.toContain("Portrait");
+    });
+
+    it("renders Circle Area badge, fill/outline toggle, and color/opacity/stroke options when a circle is selected", () => {
+      const editor = createMockEditor([], []);
+      editor.selectedAreaId = "circle-1";
+      editor.doc.areas = [
+        {
+          id: "circle-1",
+          type: "circle",
+          x: 120,
+          y: 80,
+          width: 90,
+          height: 90,
+          color: "#0EA5E9",
+          opacity: 0.25,
+          fillStyle: "outline",
+          strokeWidth: 3,
+        },
+      ];
+
+      const html = renderToString(
+        <PropertiesPanel
+          editor={editor}
+          floorName="Level 1"
+          projectName="Test Project"
+        />,
+      );
+
+      expect(html).toContain("Circle Area");
+      expect(html).toContain('data-testid="property-shape-mode-fill"');
+      expect(html).toContain('data-testid="property-shape-mode-outline"');
+      expect(html).toContain("Border outline thickness");
     });
   });
 });

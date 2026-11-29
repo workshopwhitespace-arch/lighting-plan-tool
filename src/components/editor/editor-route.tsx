@@ -4,7 +4,8 @@ import * as React from "react";
 import { EditorShell } from "@/components/editor/editor-shell";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useProjects, updateProject } from "@/hooks/use-projects";
+import { useProjects, updateProject, triggerBackgroundCloudSync, fetchAndAdoptCloudProject } from "@/hooks/use-projects";
+import { isCloudConfigured } from "@/lib/supabase/client";
 import { EmptyState } from "@/components/shared/empty-state";
 import { buildFloor, findFloor, type Project } from "@/lib/projects";
 import { FolderKanbanIcon, LayersIcon, PlusIcon } from "lucide-react";
@@ -62,7 +63,7 @@ export function EditorRoute() {
   // `false` during SSR + the hydration render, `true` afterwards; the
   // snapshot pair keeps the first client render identical to the server HTML.
   const isMounted = React.useSyncExternalStore(
-    () => () => {},
+    () => () => { },
     () => true,
     () => false,
   );
@@ -80,19 +81,48 @@ function EditorRouteClient() {
     floorId: string;
   }>();
   const { projects, isLoaded } = useProjects();
+  const [isCloudFetching, setIsCloudFetching] = React.useState(false);
+  const cloudCheckedRef = React.useRef(false);
 
-  if (!isLoaded) {
+  React.useEffect(() => {
+    void triggerBackgroundCloudSync();
+  }, []);
+
+  const project = projects.find((entry) => entry.id === projectId);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    if (!project && isLoaded && !cloudCheckedRef.current && isCloudConfigured()) {
+      cloudCheckedRef.current = true;
+      void (async () => {
+        await Promise.resolve();
+        if (cancelled) return;
+        setIsCloudFetching(true);
+        try {
+          await fetchAndAdoptCloudProject(projectId);
+        } finally {
+          if (!cancelled) {
+            setIsCloudFetching(false);
+          }
+        }
+      })();
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [project, isLoaded, projectId]);
+
+  if (!isLoaded || (isCloudFetching && !project)) {
     return <EditorLoading />;
   }
 
-  const project = projects.find((entry) => entry.id === projectId);
   if (!project) {
     return (
       <div className="-mx-4 -my-6 flex min-h-[60vh] items-center justify-center p-6 lg:-mx-8">
         <EmptyState
           icon={FolderKanbanIcon}
           title="Project not found"
-          description="This project does not exist in this browser's local storage. It may have been deleted or created in a different browser profile."
+          description="This project does not exist or may have been deleted."
         >
           <Button asChild variant="outline">
             <Link href="/projects">Back to projects</Link>

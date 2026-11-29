@@ -115,6 +115,7 @@ export interface Database {
         Row: {
           id: string;
           floor_id: string;
+          project_id?: string | null;
           kind: DrawingKind;
           name: string;
           mime: string;
@@ -131,6 +132,7 @@ export interface Database {
         Insert: {
           id: string;
           floor_id: string;
+          project_id?: string | null;
           kind: DrawingKind;
           name: string;
           mime: string;
@@ -147,6 +149,7 @@ export interface Database {
         Update: {
           id?: string;
           floor_id?: string;
+          project_id?: string | null;
           kind?: DrawingKind;
           name?: string;
           mime?: string;
@@ -169,7 +172,7 @@ export interface Database {
           family: string;
           model: string;
           description: string;
-          wattage: number;
+          wattage: number | null;
           finish: string;
           cct: string;
           color: string;
@@ -186,7 +189,7 @@ export interface Database {
           family: string;
           model: string;
           description?: string;
-          wattage?: number;
+          wattage?: number | null;
           finish?: string;
           cct?: string;
           color?: string;
@@ -203,7 +206,7 @@ export interface Database {
           family?: string;
           model?: string;
           description?: string;
-          wattage?: number;
+          wattage?: number | null;
           finish?: string;
           cct?: string;
           color?: string;

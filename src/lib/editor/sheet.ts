@@ -359,8 +359,9 @@ export function resetPlanScale(layout: PlanLayout): PlanLayout {
   return { ...layout, scale: 100, offsetX: 0, offsetY: 0 };
 }
 
-export function normalizeSheetOrientation(raw: unknown): SheetOrientation {
-  return raw === "portrait" ? "portrait" : DEFAULT_SHEET_ORIENTATION;
+export function normalizeSheetOrientation(raw?: unknown): SheetOrientation {
+  void raw;
+  return "landscape";
 }
 
 /**

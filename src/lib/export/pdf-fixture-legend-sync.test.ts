@@ -349,6 +349,29 @@ describe("PDF Fixture Legend Combined Options & Synchronization", () => {
   });
 
   it("4. Adding a new parent entry creates a new distinct legend row", () => {
+    const floorWithSpark: Floor = {
+      ...testFloor,
+      fixtures: [
+        ...(testFloor.fixtures ?? []),
+        {
+          id: "fx-spark-1",
+          typeId: "lib-spark",
+          model: "SPARK",
+          wattage: 12,
+          finish: "White",
+          cct: "3000K",
+          color: "#9C27B0",
+          symbol: "cob",
+          x: 400,
+          y: 100,
+        },
+      ],
+    };
+    const projectWithSpark: Project = {
+      ...testProject,
+      floors: [floorWithSpark],
+    };
+
     const contentWithNewEntry: FinalPageContent = {
       ...sampleFinalContent,
       entries: [
@@ -377,7 +400,7 @@ describe("PDF Fixture Legend Combined Options & Synchronization", () => {
       ],
     };
 
-    const items = buildLegendItemsFromFinalContent(contentWithNewEntry, testProject, testFloor, libraryMap);
+    const items = buildLegendItemsFromFinalContent(contentWithNewEntry, projectWithSpark, floorWithSpark, libraryMap);
     expect(items.length).toBe(4);
     expect(items[3].label).toBe("12W SPARK");
     expect(items[3].color).toBe("#9C27B0");

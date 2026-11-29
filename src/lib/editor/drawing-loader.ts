@@ -15,12 +15,34 @@ export interface StoredDrawingData {
 /**
  * Loads a floor drawing file, checking local IndexedDB cache first,
  * and falling back to Supabase Cloud Storage if not in local cache.
+ * If `options.forceCloud` is true, fetches fresh bytes directly from cloud storage.
  */
 export async function loadFloorDrawing(
   floorId: string,
   storagePath?: string | null,
+  options?: { forceCloud?: boolean },
 ): Promise<StoredDrawingData | null> {
-  // 1. Try local IndexedDB first for fastest response
+  const forceCloud = options?.forceCloud === true;
+
+  // 1. If forceCloud is requested and storagePath is provided, fetch directly from cloud
+  if (forceCloud && storagePath && isCloudConfigured()) {
+    try {
+      const cloudBlob = await downloadDrawingFromCloud(storagePath);
+      if (cloudBlob && cloudBlob.size > 0) {
+        // Cache locally in IndexedDB for subsequent renders
+        try {
+          await saveDrawing(floorId, cloudBlob);
+        } catch {
+          // Non-fatal if IndexedDB caching fails
+        }
+        return { blob: cloudBlob, source: "cloud" };
+      }
+    } catch (err) {
+      console.warn("Cloud storage drawing fetch failed (forceCloud):", err);
+    }
+  }
+
+  // 2. Try local IndexedDB first for fastest response
   try {
     const localBlob = await getDrawing(floorId);
     if (localBlob && localBlob.size > 0) {
@@ -30,7 +52,7 @@ export async function loadFloorDrawing(
     console.warn("IndexedDB drawing read warning:", err);
   }
 
-  // 2. If not found locally, try downloading from Supabase Cloud Storage
+  // 3. If not found locally, try downloading from Supabase Cloud Storage
   if (storagePath && isCloudConfigured()) {
     try {
       const cloudBlob = await downloadDrawingFromCloud(storagePath);

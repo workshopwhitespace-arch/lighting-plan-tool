@@ -11,18 +11,21 @@ export interface PdfFixtureSymbolOptions {
 const BEZIER_ARC_K = 0.5522847498307935;
 
 function hexToRgb(hex: string): [number, number, number] {
-  const clean = hex.replace("#", "");
+  const clean = (hex || "#F59E0B").trim().replace(/^#/, "");
   if (clean.length === 3) {
     return [
-      parseInt(clean[0] + clean[0], 16),
-      parseInt(clean[1] + clean[1], 16),
-      parseInt(clean[2] + clean[2], 16),
+      parseInt(clean[0] + clean[0], 16) || 0,
+      parseInt(clean[1] + clean[1], 16) || 0,
+      parseInt(clean[2] + clean[2], 16) || 0,
     ];
   }
+  if (!/^[0-9A-Fa-f]{6}$/.test(clean)) {
+    return [245, 158, 11];
+  }
   return [
-    parseInt(clean.slice(0, 2), 16) || 0,
-    parseInt(clean.slice(2, 4), 16) || 0,
-    parseInt(clean.slice(4, 6), 16) || 0,
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
   ];
 }
 

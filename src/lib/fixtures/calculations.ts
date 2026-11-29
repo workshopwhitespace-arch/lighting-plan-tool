@@ -103,26 +103,51 @@ export function calculateVariantGroups(
   const map = new Map<string, VariantQuantityGroup>();
 
   for (const f of fixtures) {
-    const entry = libraryMap?.get(f.typeId);
+    const rawTypeId =
+      f.typeId ||
+      ((f as unknown as Record<string, unknown>).type_id as string) ||
+      ((f as unknown as Record<string, unknown>).fixture_id as string) ||
+      "";
+    const typeIdStr = typeof rawTypeId === "string" ? rawTypeId.trim() : "";
+    const rawModel = (f.model || "").trim();
+    const entry =
+      (typeIdStr ? libraryMap?.get(typeIdStr) : undefined) ||
+      (rawModel ? libraryMap?.get(rawModel) : undefined) ||
+      (rawModel
+        ? Array.from(libraryMap?.values() ?? []).find(
+          (e) => e.model?.toLowerCase() === rawModel.toLowerCase(),
+        )
+        : undefined);
+
     const automated = isInstanceAutomated(f, libraryMap);
-    const ratedWattage = Number.isFinite(f.wattage) && f.wattage > 0 ? f.wattage : 0;
-    const wattageLabel = f.wattageLabel || entry?.wattageLabels?.[ratedWattage];
-    // A model can offer several wattage variants. They share a `typeId` but
+    const ratedWattage =
+      Number.isFinite(f.wattage) && f.wattage > 0
+        ? f.wattage
+        : 0;
+    const wattageLabel = f.wattageLabel || (ratedWattage > 0 ? entry?.wattageLabels?.[ratedWattage] : undefined);
+    const resolvedModel = (f.model || entry?.model || typeIdStr || "Fixture").trim();
+    const resolvedTypeId = typeIdStr || entry?.id || resolvedModel;
+    const resolvedSymbol = f.symbol || entry?.symbol || "downlight";
+    const resolvedColor = f.color || "#F59E0B";
+
+    // A model can offer several wattage variants. They share a model name but
     // must remain separate schedule rows so their connected loads never mix.
-    const key = `${f.typeId || f.model}__${ratedWattage}__${wattageLabel ?? ""}`;
+    const key = entry?.id
+      ? `${entry.id.toLowerCase()}__${ratedWattage}__${wattageLabel ?? ""}`
+      : `${resolvedModel.toLowerCase()}__${ratedWattage}__${wattageLabel ?? ""}`;
 
     let group = map.get(key);
     if (!group) {
       group = {
-        variantId: f.typeId,
-        model: f.model || (entry?.model ?? "Unknown Model"),
+        variantId: resolvedTypeId,
+        model: resolvedModel,
         series: entry?.series,
         wattage: ratedWattage,
         wattageLabel,
-        finish: f.finish || "Standard",
-        cct: f.cct || "3000K",
-        color: f.color || "#F59E0B",
-        symbol: f.symbol || (entry?.symbol ?? "downlight"),
+        finish: f.finish?.trim() || "Standard",
+        cct: f.cct?.trim() || "3000K",
+        color: resolvedColor,
+        symbol: resolvedSymbol,
         imageUrl: entry?.imageUrl,
         quantity: 0,
         automationQuantity: 0,
@@ -253,8 +278,16 @@ export function calculateFloorMetrics(
 export function calculateProjectMetrics(
   project: Project,
   libraryMap?: ReadonlyMap<string, FixtureLibraryEntry>,
+  selectedFloorIds?: readonly string[],
 ): ProjectScheduleMetrics {
-  const floors = project.floors ?? [];
+  const allFloors = project.floors ?? [];
+  let floors =
+    selectedFloorIds && selectedFloorIds.length > 0 && !selectedFloorIds.includes("combined")
+      ? allFloors.filter((f) => selectedFloorIds.includes(f.id))
+      : allFloors;
+  if (floors.length === 0 && allFloors.length > 0) {
+    floors = allFloors;
+  }
   const allFixtures: FixtureInstance[] = [];
   const floorMetrics: FloorScheduleMetrics[] = [];
 

@@ -1,13 +1,59 @@
 import type { Project, Floor } from "@/lib/projects";
-import type { FixtureLibraryEntry } from "@/lib/fixtures/library";
+import { DEFAULT_LIBRARY_FIXTURES, type FixtureLibraryEntry } from "@/lib/fixtures/library";
 import { calculateProjectMetrics } from "@/lib/fixtures/calculations";
 import {
   resolveVariantThumbnail,
+  resolveLibraryEntryImageDataUrl,
   type ResolvedFixtureThumbnail,
 } from "@/lib/export/fixture-image-resolver";
-import type { SymbolType } from "@/lib/editor/types";
+import type { SymbolType, FixtureInstance } from "@/lib/editor/types";
 import { FIXED_20_PALETTE } from "@/lib/editor/palette";
 import { getProjectExportSettings, type ExportOptions, type ExportQuality } from "@/lib/export/types";
+
+export interface CustomLegendDefinition {
+  readonly id: "m10_magnetic_track" | "m20_magnetic_track" | "profile_light" | "cove_light";
+  readonly label: string;
+  readonly color: string;
+}
+
+export const CUSTOM_LEGEND_DEFINITIONS: readonly CustomLegendDefinition[] = [
+  {
+    id: "m10_magnetic_track",
+    label: "M10 MAGNETIC TRACK",
+    color: "#8E1523",
+  },
+  {
+    id: "m20_magnetic_track",
+    label: "M20 MAGNETIC TRACK",
+    color: "#CE4F2F",
+  },
+  {
+    id: "profile_light",
+    label: "PROFILE LIGHT",
+    color: "#2F4A63",
+  },
+  {
+    id: "cove_light",
+    label: "COVE LIGHT",
+    color: "#FFCB3D",
+  },
+] as const;
+
+export type CustomLegendId = (typeof CUSTOM_LEGEND_DEFINITIONS)[number]["id"];
+
+export type CustomLegendSelections = Partial<Record<string, boolean>>;
+
+export function isCustomLegendItemEnabled(
+  customLegend: CustomLegendSelections | undefined,
+  id: string,
+): boolean {
+  if (!customLegend) return false;
+  if (customLegend[id] === true) return true;
+  // Also check camelCase variant, e.g. "m10MagneticTrack" for "m10_magnetic_track"
+  const camelCase = id.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+  if (customLegend[camelCase] === true) return true;
+  return false;
+}
 
 export interface LegendItem {
   label: string;
@@ -15,6 +61,7 @@ export interface LegendItem {
   color: string;
   symbol: SymbolType;
   wattageText: string;
+  isLineOnly?: boolean;
 }
 
 /**
@@ -114,43 +161,97 @@ export function buildLegendItemsFromFinalContent(
   project: Project,
   currentFloor?: Floor,
   libraryMap?: ReadonlyMap<string, FixtureLibraryEntry>,
+  scopeFloorIds?: readonly string[],
 ): LegendItem[] {
-  const legendItems: LegendItem[] = [];
-  const seenLegendKeys = new Set<string>();
+  // Sets of placed fixtures on currentFloor vs other floors
+  const currentFloorModels = new Set<string>();
+  const currentFloorTypeIds = new Set<string>();
+  const otherFloorModels = new Set<string>();
+  const otherFloorTypeIds = new Set<string>();
 
-  // Map of project fixtures and modelColors for fast lookup
-  const projectFixtureMap = new Map<string, { color: string; symbol: SymbolType }>();
-  const projectModelColorMap = new Map<string, string>();
+  const currentFloorFixtures = currentFloor?.fixtures ?? [];
+  for (const f of currentFloorFixtures) {
+    if (f.model) currentFloorModels.add(f.model.trim().toLowerCase());
+    if (f.typeId) currentFloorTypeIds.add(f.typeId.trim().toLowerCase());
+  }
 
   for (const fl of project.floors ?? []) {
-    if (fl.modelColors) {
-      for (const [key, val] of Object.entries(fl.modelColors)) {
-        if (val?.hex) {
-          projectModelColorMap.set(key.toLowerCase().trim(), val.hex);
-        }
-      }
-    }
+    if (currentFloor && fl.id === currentFloor.id) continue;
     for (const f of fl.fixtures ?? []) {
-      if (f.model) {
-        const k = f.model.trim().toLowerCase();
-        if ((currentFloor && fl.id === currentFloor.id) || !projectFixtureMap.has(k)) {
-          projectFixtureMap.set(k, {
-            color: f.color || "#F59E0B",
-            symbol: (f.symbol as SymbolType) || "downlight",
-          });
+      if (f.model) otherFloorModels.add(f.model.trim().toLowerCase());
+      if (f.typeId) otherFloorTypeIds.add(f.typeId.trim().toLowerCase());
+    }
+  }
+
+  // Build lookup map of placed fixtures (prioritize current floor, else scoped/project floors)
+  const placedModelMap = new Map<
+    string,
+    { color: string; symbol: SymbolType; wattage?: number; wattageLabel?: string }
+  >();
+
+  const relevantFloors = currentFloor
+    ? [currentFloor]
+    : scopeFloorIds && scopeFloorIds.length > 0
+      ? (project.floors ?? []).filter((f) => scopeFloorIds.includes(f.id))
+      : project.floors ?? [];
+  const relevantFloorIds = new Set(relevantFloors.map((fl) => fl.id));
+
+  // Prioritize relevant/current floor fixtures first, then remaining project floors
+  for (const fl of project.floors ?? []) {
+    const isRelevant = relevantFloorIds.has(fl.id);
+    for (const f of fl.fixtures ?? []) {
+      const modelKey = (f.model || "").trim().toLowerCase();
+      const typeIdKey = (f.typeId || "").trim().toLowerCase();
+      const info = {
+        color: f.color || "#F59E0B",
+        symbol: (f.symbol as SymbolType) || "downlight",
+        wattage: f.wattage,
+        wattageLabel: f.wattageLabel,
+      };
+      const wattageNorm = formatWattage(f.wattageLabel) || formatWattage(f.wattage);
+      const wattageKeys = new Set<string>();
+      if (wattageNorm) {
+        wattageKeys.add(wattageNorm.toLowerCase());
+        const stripped = wattageNorm.replace(/\s*w$/i, "").trim().toLowerCase();
+        if (stripped) wattageKeys.add(stripped);
+      }
+
+      if (modelKey) {
+        for (const wk of wattageKeys) {
+          if (isRelevant || !placedModelMap.has(`${modelKey}::${wk}`)) {
+            placedModelMap.set(`${modelKey}::${wk}`, info);
+          }
+        }
+        if (isRelevant || !placedModelMap.has(modelKey)) {
+          placedModelMap.set(modelKey, info);
         }
       }
-      if (f.typeId) {
-        const k = f.typeId.trim().toLowerCase();
-        if ((currentFloor && fl.id === currentFloor.id) || !projectFixtureMap.has(k)) {
-          projectFixtureMap.set(k, {
-            color: f.color || "#F59E0B",
-            symbol: (f.symbol as SymbolType) || "downlight",
-          });
+      if (typeIdKey) {
+        for (const wk of wattageKeys) {
+          if (isRelevant || !placedModelMap.has(`${typeIdKey}::${wk}`)) {
+            placedModelMap.set(`${typeIdKey}::${wk}`, info);
+          }
+        }
+        if (isRelevant || !placedModelMap.has(typeIdKey)) {
+          placedModelMap.set(typeIdKey, info);
         }
       }
     }
   }
+
+  const modelColorMap = new Map<string, string>();
+  for (const fl of relevantFloors) {
+    if (fl.modelColors) {
+      for (const [key, val] of Object.entries(fl.modelColors)) {
+        if (val?.hex) {
+          modelColorMap.set(key.trim().toLowerCase(), val.hex);
+        }
+      }
+    }
+  }
+
+  const legendItems: LegendItem[] = [];
+  const seenLegendKeys = new Set<string>();
 
   for (let entryIdx = 0; entryIdx < (finalContent.entries ?? []).length; entryIdx++) {
     const entry = finalContent.entries[entryIdx];
@@ -183,11 +284,86 @@ export function buildLegendItemsFromFinalContent(
       ];
     }
 
-    // Resolve color and symbol for this parent entry (from first option or entry)
+    const titleParts = (entry.title || "").split(" / ").map((p) => p.trim().toLowerCase());
+    const optionNames = optionsList.map((o) => (o.name || "").trim().toLowerCase());
+    const optionLibIds = optionsList.map((o) => (o.libraryFixtureId || "").trim().toLowerCase());
+    const allIdentifiers = [...titleParts, ...optionNames, ...optionLibIds];
+
+    // Floor Plan page filtering when currentFloor is defined:
+    if (currentFloor) {
+      const isPlacedOnCurrentFloor = allIdentifiers.some(
+        (k) => currentFloorModels.has(k) || currentFloorTypeIds.has(k),
+      );
+
+      if (!isPlacedOnCurrentFloor) {
+        const isPlacedOnOtherFloors = allIdentifiers.some(
+          (k) => otherFloorModels.has(k) || otherFloorTypeIds.has(k),
+        );
+        // If it's placed on another floor, exclude from this floor's legend!
+        if (isPlacedOnOtherFloors) {
+          continue;
+        }
+
+        // If not placed on any floor: only include if explicitly manual/custom
+        const isManualOrCustom =
+          entry.isManualEntry === true ||
+          !entry.isPlanFixture ||
+          !entry.id.startsWith("entry_v_");
+        if (!isManualOrCustom) {
+          continue;
+        }
+      }
+    } else if (scopeFloorIds && scopeFloorIds.length > 0) {
+      // In scoped mode without specific floor: exclude if placed only on excluded floors
+      const scopeFloors = (project.floors ?? []).filter((f) => scopeFloorIds.includes(f.id));
+      const scopeModels = new Set(scopeFloors.flatMap((f) => (f.fixtures ?? []).map((fx) => (fx.model || "").trim().toLowerCase())));
+      const scopeTypeIds = new Set(scopeFloors.flatMap((f) => (f.fixtures ?? []).map((fx) => (fx.typeId || "").trim().toLowerCase())));
+      const isPlacedInScope = allIdentifiers.some((k) => scopeModels.has(k) || scopeTypeIds.has(k));
+      const isPlacedOnOther = allIdentifiers.some((k) => otherFloorModels.has(k) || otherFloorTypeIds.has(k));
+      if (!isPlacedInScope && isPlacedOnOther) {
+        continue;
+      }
+    }
+
+    // Resolve color and symbol from placed fixture data (prioritize model+wattage variant match)
+    let matchedFixture:
+      | { color: string; symbol: SymbolType; wattage?: number; wattageLabel?: string }
+      | undefined = undefined;
+    let matchedModelColor: string | undefined = undefined;
+    const normalizedEntryWattage = ratedWattage
+      ? ratedWattage.split(" / ")[0].trim().replace(/\s*w$/i, "").toLowerCase()
+      : "";
+
+    if (normalizedEntryWattage) {
+      for (const key of allIdentifiers) {
+        const variantKey = `${key}::${normalizedEntryWattage}`;
+        if (placedModelMap.has(variantKey)) {
+          matchedFixture = placedModelMap.get(variantKey);
+          break;
+        }
+        if (modelColorMap.has(variantKey)) {
+          matchedModelColor = modelColorMap.get(variantKey);
+          break;
+        }
+      }
+    }
+
+    if (!matchedFixture && !matchedModelColor) {
+      for (const key of allIdentifiers) {
+        if (placedModelMap.has(key)) {
+          matchedFixture = placedModelMap.get(key);
+          break;
+        }
+        if (modelColorMap.has(key)) {
+          matchedModelColor = modelColorMap.get(key);
+          break;
+        }
+      }
+    }
+
     const firstOpt = optionsList[0];
     const firstOptModel = firstOpt?.name?.trim() || entry.title?.trim() || "";
     const firstOptKey = firstOptModel.toLowerCase();
-    const firstLibIdKey = firstOpt?.libraryFixtureId?.toLowerCase();
 
     const libEntry =
       (firstOpt?.libraryFixtureId && libraryMap?.get(firstOpt.libraryFixtureId)) ||
@@ -196,85 +372,67 @@ export function buildLegendItemsFromFinalContent(
         (f) => f.model.toLowerCase() === firstOptKey,
       );
 
-    const matchedFixture =
-      (firstLibIdKey && projectFixtureMap.get(firstLibIdKey)) ||
-      projectFixtureMap.get(firstOptKey);
-
-    const matchedModelColor =
-      (firstLibIdKey && projectModelColorMap.get(firstLibIdKey)) ||
-      projectModelColorMap.get(firstOptKey);
-
-    // Resolve color:
-    // Prioritize:
-    // 1. Project placed fixture color or floor modelColor (actual drawing color)
-    // 2. Explicit non-default entry color or option color
-    // 3. Fallback sequential pastel palette color
     const paletteColor = FIXED_20_PALETTE[entryIdx % FIXED_20_PALETTE.length]?.hex ?? "#E06D85";
     const parentColor: string =
       matchedFixture?.color ||
       matchedModelColor ||
+      entry.color ||
       firstOpt?.color ||
-      (entry.color && entry.color !== "#F59E0B" ? entry.color : undefined) ||
       paletteColor;
 
-    // Resolve symbol:
-    // Prioritize:
-    // 1. Placed fixture symbol
-    // 2. Library entry symbol
-    // 3. Option symbol
-    // 4. Entry symbol
-    // 5. "downlight"
     const parentSymbol: SymbolType =
       matchedFixture?.symbol ||
+      entry.symbol ||
       (libEntry?.symbol as SymbolType) ||
       firstOpt?.symbol ||
-      entry.symbol ||
       "downlight";
 
     // Build the formatted label for each option under this parent entry
-    // Format: "7W EVAN", "7W YOHAN" -> combined: "7W EVAN / 7W YOHAN"
     const optionLabels: string[] = [];
     const optionModels: string[] = [];
+    let resolvedOptionWattageText = "";
 
     for (let optIdx = 0; optIdx < optionsList.length; optIdx++) {
       const opt = optionsList[optIdx];
-      const optModel = opt.name?.trim() || (optionsList.length === 1 ? entry.title?.trim() : `Option ${optIdx + 1}`) || "Unknown Fixture";
+      const optModel =
+        opt.name?.trim() ||
+        (optionsList.length === 1 ? entry.title?.trim() : `Option ${optIdx + 1}`) ||
+        "Unknown Fixture";
       optionModels.push(optModel);
 
-      // Resolve option wattage if individually specified, else inherit entry wattage
-      let optRawWattage = (opt.wattage ? opt.wattage.trim() : "").trim();
-      if (!optRawWattage && ratedWattage) {
+      // Resolve option wattage via one shared normalizer; fall back to entry/placed instance wattage if missing
+      let optWattage = formatWattage(opt.wattage);
+      if (!optWattage && ratedWattage) {
         if (ratedWattage.includes(" / ")) {
           const wParts = ratedWattage.split(" / ").map((p) => p.trim());
-          optRawWattage = wParts[optIdx] || wParts[0];
+          optWattage = formatWattage(wParts[optIdx] ?? "");
         } else {
-          optRawWattage = ratedWattage;
+          optWattage = formatWattage(ratedWattage);
         }
       }
 
-      const pureNumMatch = /^(\d+(?:\.\d+)?)$/.exec(optRawWattage);
-      const withWMatch = /^(\d+(?:\.\d+)?)\s*[wW]$/.exec(optRawWattage);
-      const cleanWattage = pureNumMatch
-        ? `${pureNumMatch[1]}W`
-        : withWMatch
-          ? `${withWMatch[1]}W`
-          : optRawWattage;
-      const wattageText = cleanWattage
-        ? (cleanWattage.toLowerCase().endsWith("w") ? cleanWattage : `${cleanWattage}W`)
-        : "";
+      if (!optWattage && !entry.customWattage) {
+        const optPlaced =
+          (opt.libraryFixtureId && placedModelMap.get(opt.libraryFixtureId.trim().toLowerCase())) ||
+          placedModelMap.get(optModel.toLowerCase()) ||
+          matchedFixture;
+        if (optPlaced) {
+          optWattage = formatWattage(optPlaced.wattageLabel) || formatWattage(optPlaced.wattage);
+        }
+      }
 
-      const optLabel = !wattageText
-        ? optModel
-        : optModel.toLowerCase().startsWith(wattageText.toLowerCase() + " ")
-          ? optModel
-          : `${wattageText} ${optModel}`;
+      if (optIdx === 0) {
+        resolvedOptionWattageText = optWattage;
+      }
 
+      const optLabel = formatFixtureLegendLabel(optModel, optWattage);
       optionLabels.push(optLabel);
     }
 
     // Combine all options belonging to the same parent entry on a single horizontal legend row
     const combinedLabel = optionLabels.join(" / ");
     const primaryModel = optionModels.join(" / ") || entry.title;
+    const entryWattageText = resolvedOptionWattageText || formatWattage(ratedWattage);
 
     // Deduplication key: ensure identical fixtures deduplicate into single legend row
     const dedupKey = `${combinedLabel.toLowerCase()}__${parentColor.toLowerCase().trim()}__${parentSymbol}`;
@@ -285,8 +443,77 @@ export function buildLegendItemsFromFinalContent(
         model: primaryModel,
         color: parentColor,
         symbol: parentSymbol,
-        wattageText: ratedWattage,
+        wattageText: entryWattageText,
       });
+    }
+  }
+
+  // Safety net: ensure every placed fixture variant on the active scope floors appears identically in Editor and PDF
+  const safetyNetFixtures = currentFloor
+    ? currentFloorFixtures
+    : relevantFloors.flatMap((fl) => fl.fixtures ?? []);
+
+  for (const f of safetyNetFixtures) {
+    const fModel = (f.model || "").trim();
+    if (!fModel) continue;
+    const fKey = fModel.toLowerCase();
+    const fWattage = formatWattage(f.wattageLabel) || formatWattage(f.wattage);
+    const fColor = (f.color || "#F59E0B").toLowerCase().trim();
+    const alreadyIncluded = legendItems.some((item) => {
+      const itemModels = item.model
+        .toLowerCase()
+        .split(" / ")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const modelMatches = item.model.toLowerCase() === fKey || itemModels.includes(fKey);
+      if (!modelMatches) return false;
+
+      // Combined multi-option entries (e.g. "7W EVAN / 7W YOHAN") already cover all constituent options
+      const isCombined = item.model.includes(" / ") || (item.label && item.label.includes(" / "));
+      if (isCombined) return true;
+
+      // Compare normalized wattages strictly so distinct wattage variants (e.g. 1W vs 3W vs unassigned) stay separate
+      const normItemW = formatWattage(item.wattageText).toLowerCase().replace(/\s*w$/i, "").trim();
+      const normFW = fWattage.toLowerCase().replace(/\s*w$/i, "").trim();
+      if (normItemW !== normFW) {
+        return false;
+      }
+      if (item.color.toLowerCase().trim() !== fColor) {
+        return false;
+      }
+      return true;
+    });
+    if (!alreadyIncluded) {
+      const fColorOrig = f.color || "#F59E0B";
+      const fSymbol = (f.symbol as SymbolType) || "downlight";
+      const fLabel = formatFixtureLegendLabel(fModel, fWattage);
+      const dedupKey = `${fLabel.toLowerCase()}__${fColor}__${fSymbol}`;
+      if (!seenLegendKeys.has(dedupKey)) {
+        seenLegendKeys.add(dedupKey);
+        legendItems.push({
+          label: fLabel,
+          model: fModel,
+          color: fColorOrig,
+          symbol: fSymbol,
+          wattageText: fWattage,
+        });
+      }
+    }
+  }
+
+  // ── Append Custom Legend Items (Page-specific selections stored on finalContent) ──
+  if (finalContent.customLegend) {
+    for (const def of CUSTOM_LEGEND_DEFINITIONS) {
+      if (isCustomLegendItemEnabled(finalContent.customLegend, def.id)) {
+        legendItems.push({
+          label: def.label,
+          model: def.label,
+          color: def.color,
+          symbol: "magnetic_track",
+          wattageText: "",
+          isLineOnly: true,
+        });
+      }
     }
   }
 
@@ -299,6 +526,7 @@ export interface FinalPageOption {
   series?: string;
   description?: string;
   wattage?: string;
+  quantity?: number | string;
   specs?: string;
   caption?: string;
   notes?: string;
@@ -319,13 +547,17 @@ export interface FinalPageEntry {
   color: string;
   symbol?: SymbolType;
   wattage: string;
+  customWattage?: boolean;
   finish?: string;
   cct?: string;
   quantity: number | string;
+  customQuantity?: boolean;
   description?: string;
   specs?: string;
   notes?: string;
   options: FinalPageOption[];
+  isPlanFixture?: boolean;
+  isManualEntry?: boolean;
 }
 
 export interface FinalPageCustomText {
@@ -346,6 +578,7 @@ export interface FinalPageContent {
   includeFinish?: boolean;
   includeCct?: boolean;
   notes?: string;
+  customLegend?: CustomLegendSelections;
 }
 
 export interface FinalPageTemplate {
@@ -361,6 +594,134 @@ const TEMPLATE_STORAGE_KEY = "lighting_tool_final_page_templates";
 export function deriveEntryTitle(options: FinalPageOption[]): string {
   const names = options.map((opt) => opt.name.trim()).filter(Boolean);
   return names.length > 0 ? names.join(" / ") : "Fixture";
+}
+
+/**
+ * Formats an individual wattage value cleanly with a 'W' suffix.
+ * Rejects unassigned, zero, or invalid placeholders ("0", "0W", "undefinedW", "nullW", "—").
+ */
+export function formatWattage(wattage: string | number | undefined | null): string {
+  if (wattage === undefined || wattage === null) return "";
+  if (typeof wattage === "number") {
+    if (!Number.isFinite(wattage) || wattage <= 0) return "";
+    return `${wattage}W`;
+  }
+  const s = String(wattage).trim();
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  if (
+    lower === "—" ||
+    lower === "-" ||
+    lower === "n/a" ||
+    lower === "none" ||
+    lower === "undefined" ||
+    lower === "undefinedw" ||
+    lower === "null" ||
+    lower === "nullw" ||
+    lower === "nan" ||
+    lower === "nanw"
+  ) {
+    return "";
+  }
+  const pureNum = /^(\d+(?:\.\d+)?)$/.exec(s);
+  if (pureNum) {
+    const val = Number(pureNum[1]);
+    return Number.isFinite(val) && val > 0 ? `${pureNum[1]}W` : "";
+  }
+  const withW = /^(\d+(?:\.\d+)?)\s*w$/i.exec(s);
+  if (withW) {
+    const val = Number(withW[1]);
+    return Number.isFinite(val) && val > 0 ? s : "";
+  }
+  return s;
+}
+
+/**
+ * Formats a consistent Fixture Legend label (`<wattage> <model>` when wattage is assigned,
+ * or `<model>` alone when wattage is optional / unassigned).
+ */
+export function formatFixtureLegendLabel(
+  model: string,
+  wattage?: string | number | null,
+  customWattageLabel?: string | null,
+): string {
+  const cleanModel = (model || "").trim() || "Fixture";
+  const rawWattage = formatWattage(customWattageLabel) || formatWattage(wattage);
+  if (!rawWattage) return cleanModel;
+  const compactMatch = /^(\d+(?:\.\d+)?)\s*w$/i.exec(rawWattage);
+  const wattageText = compactMatch ? `${compactMatch[1]}W` : rawWattage;
+  if (cleanModel.toLowerCase().startsWith(`${wattageText.toLowerCase()} `)) {
+    return cleanModel;
+  }
+  return `${wattageText} ${cleanModel}`;
+}
+
+/**
+ * Derives combined entry wattage for a fixture entry.
+ * If multiple options exist, displays each option's wattage joined with " / " (e.g. "12W / 15W").
+ * Never uses parent wattage for options with their own wattage.
+ * Returns clean dash "—" if genuinely unavailable.
+ */
+export function deriveEntryWattage(
+  options?: FinalPageOption[],
+  fallbackWattage?: string,
+): string {
+  if (!options || options.length === 0) {
+    return formatWattage(fallbackWattage) || "—";
+  }
+  if (options.length === 1) {
+    const w = formatWattage(options[0].wattage) || formatWattage(fallbackWattage);
+    return w || "—";
+  }
+  const parts = options.map((opt) => formatWattage(opt.wattage) || "—");
+  if (parts.every((p) => p === "—")) {
+    return formatWattage(fallbackWattage) || "—";
+  }
+  return parts.join(" / ");
+}
+
+/**
+ * Checks whether a placed fixture instance matches an entry or option's wattage.
+ */
+export function matchesFixtureWattage(
+  fixture: Partial<FixtureInstance>,
+  targetWattage?: string,
+): boolean {
+  const fRated =
+    fixture.wattage != null && Number.isFinite(fixture.wattage) && fixture.wattage > 0
+      ? fixture.wattage
+      : 0;
+  const fHasLabel = Boolean(fixture.wattageLabel && fixture.wattageLabel.trim() !== "");
+
+  const hasTarget = Boolean(
+    targetWattage &&
+    targetWattage !== "—" &&
+    targetWattage.trim() !== "",
+  );
+
+  if (!hasTarget) {
+    // Empty target wattage only matches if the fixture also has no rated wattage
+    return fRated === 0 && !fHasLabel;
+  }
+
+  const cleanTargetWattages = targetWattage!
+    .split("/")
+    .map((w) => w.trim().replace(/[^\d.]/g, ""))
+    .filter(Boolean);
+
+  if (cleanTargetWattages.length === 0) {
+    return fRated === 0 && !fHasLabel;
+  }
+
+  const fWattage = fRated > 0 ? String(fRated).replace(/[^\d.]/g, "") : "";
+  const fWattageLabel = fHasLabel
+    ? fixture.wattageLabel!.replace(/[^\d.]/g, "")
+    : "";
+
+  return (
+    (fWattage !== "" && cleanTargetWattages.includes(fWattage)) ||
+    (fWattageLabel !== "" && cleanTargetWattages.includes(fWattageLabel))
+  );
 }
 
 export function createDefaultOption(
@@ -423,14 +784,22 @@ export async function buildFinalPageContentFromProject(
   libraryMap: ReadonlyMap<string, FixtureLibraryEntry>,
   options?: Partial<ExportOptions>,
 ): Promise<FinalPageContent> {
-  const projectMetrics = calculateProjectMetrics(project, libraryMap);
+  const projectMetrics = calculateProjectMetrics(project, libraryMap, options?.selectedFloorIds);
   const { includeFinish, includeCct } = getProjectExportSettings(project, options);
   const quality: ExportQuality = options?.quality ?? "small";
+
+  const targetFloors =
+    options?.selectedFloorIds &&
+      options.selectedFloorIds.length > 0 &&
+      !options.selectedFloorIds.includes("combined")
+      ? (project.floors ?? []).filter((f) => options.selectedFloorIds!.includes(f.id))
+      : (project.floors ?? []);
+  const effectiveFloors = targetFloors.length > 0 ? targetFloors : (project.floors ?? []);
 
   // Natural floor appearance ordering (preserves floor fixture placement order)
   const floorOrderMap = new Map<string, number>();
   let rank = 0;
-  for (const floor of project.floors ?? []) {
+  for (const floor of effectiveFloors) {
     for (const f of floor.fixtures ?? []) {
       const typeKey = (f.typeId || "").toLowerCase();
       if (typeKey && !floorOrderMap.has(typeKey)) {
@@ -465,35 +834,53 @@ export async function buildFinalPageContentFromProject(
 
   const entries: FinalPageEntry[] = sortedVariants.map((v, idx) => {
     const thumb = resolvedThumbnails[idx];
-    const libEntry = libraryMap.get(v.model) || Array.from(libraryMap.values()).find((f) => f.model === v.model);
+    const libEntry =
+      (v.variantId ? libraryMap.get(v.variantId) : undefined) ||
+      libraryMap.get(v.model) ||
+      Array.from(libraryMap.values()).find(
+        (f) => f.model.toLowerCase() === v.model.toLowerCase(),
+      ) ||
+      DEFAULT_LIBRARY_FIXTURES.find(
+        (f) =>
+          f.model.toLowerCase() === v.model.toLowerCase() ||
+          (v.variantId && f.id === v.variantId),
+      );
+
+    const safeKey = (v.variantId || v.model).toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+    const stableEntryId = `entry_v_${safeKey}_${v.wattage || 0}`;
+    const resolvedWattage =
+      formatWattage(v.wattageLabel) ||
+      (v.wattage > 0 ? `${v.wattage} W` : "");
 
     const initialOption: FinalPageOption = {
-      id: `opt_${v.model}_${idx}`,
+      id: `opt_v_${safeKey}_${v.wattage || 0}`,
       name: v.model,
-      series: libEntry?.series,
+      series: libEntry?.series || v.series,
       description: libEntry?.description,
-      wattage: v.wattageLabel || (v.wattage > 0 ? `${v.wattage} W` : ""),
+      wattage: resolvedWattage,
+      quantity: v.quantity,
       imageDataUrl: thumb?.dataUrl ?? null,
       imageFormat: thumb?.format ?? "PNG",
       imageWidth: thumb?.width ?? 100,
       imageHeight: thumb?.height ?? 100,
-      libraryFixtureId: libEntry?.id,
+      libraryFixtureId: libEntry?.id || v.variantId,
       color: v.color,
       symbol: v.symbol,
     };
 
     return {
-      id: `entry_${idx + 1}`,
+      id: stableEntryId,
       srNumber: idx + 1,
       title: v.model,
       color: v.color,
       symbol: v.symbol,
-      wattage: v.wattageLabel || (v.wattage > 0 ? `${v.wattage} W` : ""),
+      wattage: resolvedWattage,
       finish: v.finish,
       cct: v.cct,
       quantity: v.quantity,
       description: libEntry?.description,
       options: [initialOption],
+      isPlanFixture: true,
     };
   });
 
@@ -505,6 +892,758 @@ export async function buildFinalPageContentFromProject(
     includeCct,
     customTexts: [],
     notes: project.notes || "",
+  };
+}
+
+/**
+ * Reconciles FinalPageContent against the current project fixture placements.
+ */
+export async function reconcileFinalPageContentWithProject(
+  project: Project,
+  libraryMap: ReadonlyMap<string, FixtureLibraryEntry>,
+  existingContent?: FinalPageContent | null,
+  options?: Partial<ExportOptions>,
+): Promise<FinalPageContent> {
+  const freshContent = await buildFinalPageContentFromProject(project, libraryMap, options);
+
+  const targetFloors =
+    options?.selectedFloorIds &&
+      options.selectedFloorIds.length > 0 &&
+      !options.selectedFloorIds.includes("combined")
+      ? (project.floors ?? []).filter((f) => options.selectedFloorIds!.includes(f.id))
+      : (project.floors ?? []);
+  const effectiveFloors = targetFloors.length > 0 ? targetFloors : (project.floors ?? []);
+
+  if (!existingContent || !existingContent.entries || existingContent.entries.length === 0) {
+    return existingContent?.customLegend
+      ? { ...freshContent, customLegend: existingContent.customLegend }
+      : freshContent;
+  }
+
+  // Filter out completely blank/corrupted entries from existingContent
+  const validExistingEntries = existingContent.entries.filter((entry) => {
+    const hasTitle = Boolean(entry.title && entry.title.trim());
+    const hasOptions =
+      Array.isArray(entry.options) &&
+      entry.options.some((opt) => Boolean(opt.name && opt.name.trim()));
+    return hasTitle || hasOptions;
+  });
+
+  const mergedEntries: FinalPageEntry[] = [];
+  const coveredFreshIndices = new Set<number>();
+  const usedExistingEntryIds = new Set<string>();
+
+  // Helper to find library entry across libraryMap and DEFAULT_LIBRARY_FIXTURES
+  function findLibraryEntry(idOrName?: string): FixtureLibraryEntry | undefined {
+    if (!idOrName) return undefined;
+    const norm = idOrName.trim().toLowerCase();
+    return (
+      libraryMap.get(idOrName) ||
+      Array.from(libraryMap.values()).find(
+        (f) => f.id.toLowerCase() === norm || f.model.toLowerCase() === norm,
+      ) ||
+      DEFAULT_LIBRARY_FIXTURES.find(
+        (f) => f.id.toLowerCase() === norm || f.model.toLowerCase() === norm,
+      )
+    );
+  }
+
+  // Pass 1: Match existing entries to fresh placed variants (single source of truth for plan placements)
+  for (let fIdx = 0; fIdx < freshContent.entries.length; fIdx++) {
+    const freshEntry = freshContent.entries[fIdx];
+    const freshModel = freshEntry.title.trim().toLowerCase();
+    const freshLibId = (freshEntry.options?.[0]?.libraryFixtureId || "").trim().toLowerCase();
+    const freshEntryId = freshEntry.id;
+
+    // Find the best existing entry that corresponds to this fresh placed fixture
+    let matchedExisting: FinalPageEntry | undefined = undefined;
+
+    // Match 1: Exact stable ID
+    for (const existing of validExistingEntries) {
+      if (usedExistingEntryIds.has(existing.id)) continue;
+      if (existing.id === freshEntryId) {
+        matchedExisting = existing;
+        break;
+      }
+    }
+
+    // Match 2: Primary model title exact match AND wattage match (for multi-variant precision)
+    const freshRatedW = freshEntry.options?.[0]?.wattage
+      ? Number(String(freshEntry.options[0].wattage).replace(/[^\d.]/g, ""))
+      : undefined;
+    const freshFixtureSpec = { wattage: freshRatedW };
+
+    if (!matchedExisting) {
+      for (const existing of validExistingEntries) {
+        if (usedExistingEntryIds.has(existing.id)) continue;
+        const existingTitle = (existing.title || "").trim().toLowerCase();
+        if (
+          existingTitle === freshModel &&
+          matchesFixtureWattage(freshFixtureSpec, existing.wattage)
+        ) {
+          matchedExisting = existing;
+          break;
+        }
+      }
+    }
+
+    // Match 3: Primary model title exact match ONLY IF existing entry has unassigned wattage
+    if (!matchedExisting) {
+      for (const existing of validExistingEntries) {
+        if (usedExistingEntryIds.has(existing.id)) continue;
+        const existingTitle = (existing.title || "").trim().toLowerCase();
+        const existingWattageEmpty =
+          !existing.wattage || existing.wattage === "—" || existing.wattage.trim() === "";
+        if (existingTitle === freshModel && existingWattageEmpty) {
+          matchedExisting = existing;
+          break;
+        }
+      }
+    }
+
+    // Match 3B: Fallback single-variant model match when wattage was updated in editor or library
+    if (!matchedExisting) {
+      const hasMultipleWattageVariantsInFresh =
+        freshContent.entries.filter((e) => e.title.trim().toLowerCase() === freshModel).length > 1;
+      if (!hasMultipleWattageVariantsInFresh) {
+        for (const existing of validExistingEntries) {
+          if (usedExistingEntryIds.has(existing.id)) continue;
+          const existingTitle = (existing.title || "").trim().toLowerCase();
+          if (existingTitle === freshModel && !existing.customWattage) {
+            matchedExisting = existing;
+            break;
+          }
+        }
+      }
+    }
+
+    // Match 4: Primary option name or libraryFixtureId match AND wattage match
+    if (!matchedExisting) {
+      for (const existing of validExistingEntries) {
+        if (usedExistingEntryIds.has(existing.id)) continue;
+        const firstOpt = existing.options?.[0];
+        const firstOptName = (firstOpt?.name || "").trim().toLowerCase();
+        const firstOptLibId = (firstOpt?.libraryFixtureId || "").trim().toLowerCase();
+        const optWattage = firstOpt?.wattage || existing.wattage;
+        if (
+          (firstOptName === freshModel || (freshLibId && firstOptLibId === freshLibId)) &&
+          matchesFixtureWattage(freshFixtureSpec, optWattage)
+        ) {
+          matchedExisting = existing;
+          break;
+        }
+      }
+    }
+
+    // Match 4B: Primary option match with unassigned wattage
+    if (!matchedExisting) {
+      for (const existing of validExistingEntries) {
+        if (usedExistingEntryIds.has(existing.id)) continue;
+        const firstOpt = existing.options?.[0];
+        const firstOptName = (firstOpt?.name || "").trim().toLowerCase();
+        const firstOptLibId = (firstOpt?.libraryFixtureId || "").trim().toLowerCase();
+        const optWattageEmpty =
+          (!firstOpt?.wattage || firstOpt.wattage === "—" || firstOpt.wattage.trim() === "") &&
+          (!existing.wattage || existing.wattage === "—" || existing.wattage.trim() === "");
+        if ((firstOptName === freshModel || (freshLibId && firstOptLibId === freshLibId)) && optWattageEmpty) {
+          matchedExisting = existing;
+          break;
+        }
+      }
+    }
+
+    // Phase B: Multi-option combined title or option-level match (only if no exact match found)
+    if (!matchedExisting) {
+      for (const existing of validExistingEntries) {
+        if (usedExistingEntryIds.has(existing.id)) continue;
+
+        // Match 5: Combined title contains this fresh model (e.g. "EVAN / YOHAN" contains "evan")
+        const existingTitle = (existing.title || "").trim().toLowerCase();
+        const titleParts = existingTitle.split(" / ").map((p) => p.trim());
+        if (titleParts.includes(freshModel)) {
+          const matchesW =
+            matchesFixtureWattage(freshFixtureSpec, existing.wattage) ||
+            !existing.wattage ||
+            existing.wattage === "—" ||
+            existing.wattage.trim() === "";
+          if (matchesW) {
+            matchedExisting = existing;
+            break;
+          }
+        }
+
+        // Match 6: Any option in existing.options matches this fresh model or libId
+        const matchingOpt = existing.options?.find(
+          (opt) =>
+            (opt.name && opt.name.trim().toLowerCase() === freshModel) ||
+            (freshLibId && opt.libraryFixtureId && opt.libraryFixtureId.trim().toLowerCase() === freshLibId),
+        );
+        if (matchingOpt) {
+          const optW = matchingOpt.wattage || existing.wattage;
+          const matchesW =
+            matchesFixtureWattage(freshFixtureSpec, optW) ||
+            !optW ||
+            optW === "—" ||
+            optW.trim() === "";
+          if (matchesW) {
+            matchedExisting = existing;
+            break;
+          }
+        }
+      }
+    }
+
+    if (matchedExisting) {
+      usedExistingEntryIds.add(matchedExisting.id);
+      coveredFreshIndices.add(fIdx);
+
+      // Reconcile options: each option resolves its OWN image, wattage, and quantity
+      const reconciledOptions: FinalPageOption[] =
+        matchedExisting.options && matchedExisting.options.length > 0
+          ? await Promise.all(
+            matchedExisting.options.map(async (opt, optIdx) => {
+              const isMatchingPrimary =
+                optIdx === 0 ||
+                (opt.libraryFixtureId &&
+                  opt.libraryFixtureId === freshEntry.options?.[0]?.libraryFixtureId) ||
+                (opt.name &&
+                  freshEntry.title &&
+                  opt.name.trim().toLowerCase() === freshEntry.title.trim().toLowerCase());
+
+              let optDataUrl = opt.imageDataUrl;
+
+              // Stolen parent image protection
+              if (
+                !isMatchingPrimary &&
+                optDataUrl &&
+                freshEntry.options?.[0]?.imageDataUrl &&
+                optDataUrl === freshEntry.options[0].imageDataUrl
+              ) {
+                optDataUrl = null;
+              }
+
+              // Primary option may inherit freshEntry's thumbnail if it lacks an image
+              if (isMatchingPrimary && !optDataUrl) {
+                optDataUrl = freshEntry.options?.[0]?.imageDataUrl || null;
+              }
+
+              // If non-primary and lacking an image, resolve its OWN image directly from libraryMap
+              if (!optDataUrl) {
+                const libEntry = findLibraryEntry(opt.libraryFixtureId || opt.name);
+                if (libEntry) {
+                  try {
+                    optDataUrl = await resolveLibraryEntryImageDataUrl(libEntry, libraryMap);
+                  } catch {
+                    // Fallback
+                  }
+                }
+              }
+
+              // Derive option wattage strictly from option, matching placed fixture, or fresh variant (never unrelated library default)
+              let optWattage = formatWattage(opt.wattage);
+              if (!optWattage) {
+                for (const fl of effectiveFloors) {
+                  const match = fl.fixtures?.find(
+                    (f) =>
+                      (opt.libraryFixtureId && f.typeId === opt.libraryFixtureId) ||
+                      (opt.name && f.model?.trim().toLowerCase() === opt.name.trim().toLowerCase()),
+                  );
+                  if (match) {
+                    optWattage = formatWattage(match.wattageLabel) || formatWattage(match.wattage);
+                    break;
+                  }
+                }
+              }
+              if (!optWattage && isMatchingPrimary) {
+                optWattage = formatWattage(freshEntry.wattage) || formatWattage(matchedExisting.wattage);
+              }
+
+              // Derive option quantity if missing
+              let optQuantity = opt.quantity;
+              if (isMatchingPrimary) {
+                optQuantity = freshEntry.quantity ?? matchedExisting.quantity;
+              } else if (
+                optQuantity == null ||
+                String(optQuantity).trim() === "" ||
+                String(optQuantity).trim() === "0" ||
+                String(optQuantity).trim() === "—"
+              ) {
+                let placedCount = 0;
+                for (const fl of effectiveFloors) {
+                  for (const f of fl.fixtures ?? []) {
+                    const fModel = (f.model || "").trim().toLowerCase();
+                    const fTypeId = (f.typeId || "").trim().toLowerCase();
+                    if (
+                      (opt.name && fModel === opt.name.trim().toLowerCase()) ||
+                      (opt.libraryFixtureId && fTypeId === opt.libraryFixtureId.trim().toLowerCase())
+                    ) {
+                      placedCount++;
+                    }
+                  }
+                }
+                if (placedCount > 0) {
+                  optQuantity = placedCount;
+                } else {
+                  optQuantity = matchedExisting.quantity ?? freshEntry.quantity;
+                }
+              }
+
+              return {
+                ...opt,
+                wattage: optWattage,
+                quantity: optQuantity,
+                imageDataUrl: optDataUrl || null,
+                color: opt.color || freshEntry.color || matchedExisting?.color,
+                symbol: opt.symbol || freshEntry.symbol || matchedExisting?.symbol,
+              };
+            }),
+          )
+          : freshEntry.options;
+
+      let effectiveWattage =
+        matchedExisting.customWattage && formatWattage(matchedExisting.wattage)
+          ? formatWattage(matchedExisting.wattage)
+          : deriveEntryWattage(reconciledOptions, formatWattage(freshEntry.wattage) || formatWattage(matchedExisting.wattage));
+
+      if (!effectiveWattage || effectiveWattage === "—") {
+        effectiveWattage =
+          formatWattage(freshEntry.wattage) ||
+          formatWattage(matchedExisting.wattage);
+      }
+
+      if (!effectiveWattage || effectiveWattage === "—") {
+        for (const fl of effectiveFloors) {
+          const match = fl.fixtures?.find(
+            (f) =>
+              (freshLibId && f.typeId === freshLibId) ||
+              (freshModel && f.model?.trim().toLowerCase() === freshModel),
+          );
+          if (match) {
+            effectiveWattage = formatWattage(match.wattageLabel) || formatWattage(match.wattage);
+            break;
+          }
+        }
+      }
+
+      let effectiveQuantity: number | string = "—";
+      if (
+        matchedExisting.customQuantity &&
+        matchedExisting.quantity != null &&
+        String(matchedExisting.quantity).trim() !== ""
+      ) {
+        effectiveQuantity = matchedExisting.quantity;
+      } else if (freshEntry.quantity != null && Number(freshEntry.quantity) > 0) {
+        effectiveQuantity = freshEntry.quantity;
+      } else if (
+        matchedExisting.quantity != null &&
+        String(matchedExisting.quantity).trim() !== "" &&
+        String(matchedExisting.quantity).trim() !== "0" &&
+        String(matchedExisting.quantity).trim() !== "—"
+      ) {
+        effectiveQuantity = matchedExisting.quantity;
+      } else {
+        const count = effectiveFloors.reduce((acc, fl) => {
+          return (
+            acc +
+            (fl.fixtures ?? []).filter(
+              (f) =>
+                (f.model?.toLowerCase() === freshModel ||
+                  (freshLibId && f.typeId?.toLowerCase() === freshLibId)) &&
+                matchesFixtureWattage(f, freshEntry.wattage),
+            ).length
+          );
+        }, 0);
+        effectiveQuantity = count > 0 ? count : (matchedExisting.quantity ?? "—");
+      }
+
+      // Reconcile attributes from fresh placed data while preserving user customizations
+      mergedEntries.push({
+        ...matchedExisting,
+        quantity: effectiveQuantity,
+        color: freshEntry.color || matchedExisting.color,
+        symbol: freshEntry.symbol || matchedExisting.symbol,
+        wattage: effectiveWattage || "—",
+        finish: matchedExisting.finish || freshEntry.finish,
+        cct: matchedExisting.cct || freshEntry.cct,
+        isPlanFixture: true,
+        options: reconciledOptions,
+      });
+    } else {
+      // Check if freshEntry is already fully covered as an option of an already merged grouped entry
+      const alreadyCoveredInOption = mergedEntries.some((me) => {
+        const meTitle = (me.title || "").trim().toLowerCase();
+        const titleParts = meTitle.split(" / ").map((p) => p.trim());
+        const isCompoundGroup = titleParts.length > 1;
+        const isTitleRepresenting = titleParts.includes(freshModel);
+        const isOptionRepresenting = (me.options ?? []).some((opt) => {
+          const nameMatches =
+            (opt.name && opt.name.trim().toLowerCase() === freshModel) ||
+            (freshLibId &&
+              opt.libraryFixtureId &&
+              opt.libraryFixtureId.trim().toLowerCase() === freshLibId);
+          if (!nameMatches) return false;
+          const freshW =
+            freshEntry.options?.[0]?.wattage || freshEntry.wattage;
+          if (freshW && freshW !== "—") {
+            const optW = opt.wattage || me.wattage;
+            return matchesFixtureWattage(
+              { wattage: Number(String(freshW).replace(/[^\d.]/g, "")) || 0 },
+              optW,
+            );
+          }
+          return true;
+        });
+        return isCompoundGroup && isTitleRepresenting && isOptionRepresenting;
+      });
+
+      if (!alreadyCoveredInOption) {
+        coveredFreshIndices.add(fIdx);
+        const resolvedFreshWattage = formatWattage(freshEntry.wattage) || "—";
+        const resolvedFreshQty =
+          freshEntry.quantity && Number(freshEntry.quantity) > 0
+            ? freshEntry.quantity
+            : (project.floors ?? []).reduce((acc, fl) => {
+              return (
+                acc +
+                (fl.fixtures ?? []).filter(
+                  (f) =>
+                    f.model?.toLowerCase() === freshModel ||
+                    (freshLibId && f.typeId?.toLowerCase() === freshLibId),
+                ).length
+              );
+            }, 0) || 1;
+        mergedEntries.push({
+          ...freshEntry,
+          wattage: resolvedFreshWattage,
+          quantity: resolvedFreshQty,
+          options: (freshEntry.options ?? []).map((o) => ({
+            ...o,
+            wattage: o.wattage || resolvedFreshWattage,
+          })),
+        });
+      }
+    }
+  }
+
+  // Collect all fixture models and typeIds placed on any floor in project
+  const allProjectFixtureModels = new Set<string>();
+  const allProjectFixtureTypeIds = new Set<string>();
+  for (const fl of project.floors ?? []) {
+    for (const fx of fl.fixtures ?? []) {
+      if (fx.model) allProjectFixtureModels.add(fx.model.trim().toLowerCase());
+      if (fx.typeId) allProjectFixtureTypeIds.add(fx.typeId.trim().toLowerCase());
+    }
+  }
+
+  // Pass 2: Retain manual entries, user-customized entries (multi-option groups, custom titles/wattages),
+  // and entries that match placed fixtures anywhere in the project
+  for (const existing of validExistingEntries) {
+    if (usedExistingEntryIds.has(existing.id)) continue;
+
+    const existingTitle = (existing.title || "").trim().toLowerCase();
+    const firstOpt = existing.options?.[0];
+    const firstOptName = (firstOpt?.name || "").trim().toLowerCase();
+    const firstOptLibId = (firstOpt?.libraryFixtureId || "").trim().toLowerCase();
+
+    const hasUserCustomization =
+      existing.isManualEntry === true ||
+      existing.customTitle === true ||
+      existing.customWattage === true ||
+      existing.customQuantity === true ||
+      (existing.options && existing.options.length > 1) ||
+      existing.id.startsWith("entry_custom_") ||
+      (existing.isPlanFixture !== true &&
+        !existing.id.startsWith("entry_v_") &&
+        !/^entry_\d+$/.test(existing.id));
+
+    const isPlacedAnywhereInProject =
+      allProjectFixtureModels.has(existingTitle) ||
+      (firstOptLibId && allProjectFixtureTypeIds.has(firstOptLibId)) ||
+      (firstOptName && allProjectFixtureModels.has(firstOptName));
+
+    if (hasUserCustomization || isPlacedAnywhereInProject) {
+      const reconciledOptions =
+        existing.options && existing.options.length > 0
+          ? await Promise.all(
+            existing.options.map(async (opt) => {
+              let optDataUrl = opt.imageDataUrl;
+              if (!optDataUrl) {
+                const libEntry = findLibraryEntry(opt.libraryFixtureId || opt.name);
+                if (libEntry) {
+                  try {
+                    optDataUrl = await resolveLibraryEntryImageDataUrl(libEntry, libraryMap);
+                  } catch {
+                    // Fallback
+                  }
+                }
+              }
+              let optWattage = formatWattage(opt.wattage);
+              if (!optWattage) {
+                for (const fl of effectiveFloors) {
+                  const match = fl.fixtures?.find(
+                    (f) =>
+                      (opt.libraryFixtureId && f.typeId === opt.libraryFixtureId) ||
+                      (opt.name && f.model?.trim().toLowerCase() === opt.name.trim().toLowerCase()),
+                  );
+                  if (match) {
+                    optWattage = formatWattage(match.wattageLabel) || formatWattage(match.wattage);
+                    break;
+                  }
+                }
+              }
+              if (!optWattage && existing.options.length === 1) {
+                optWattage = formatWattage(existing.wattage);
+              }
+
+              let optQuantity = opt.quantity;
+              if (
+                optQuantity == null ||
+                String(optQuantity).trim() === "" ||
+                String(optQuantity).trim() === "0" ||
+                String(optQuantity).trim() === "—"
+              ) {
+                let placedCount = 0;
+                for (const fl of effectiveFloors) {
+                  for (const f of fl.fixtures ?? []) {
+                    const fModel = (f.model || "").trim().toLowerCase();
+                    const fTypeId = (f.typeId || "").trim().toLowerCase();
+                    if (
+                      (opt.name && fModel === opt.name.trim().toLowerCase()) ||
+                      (opt.libraryFixtureId && fTypeId === opt.libraryFixtureId.trim().toLowerCase())
+                    ) {
+                      placedCount++;
+                    }
+                  }
+                }
+                if (placedCount > 0) {
+                  optQuantity = placedCount;
+                } else {
+                  optQuantity = existing.quantity;
+                }
+              }
+
+              return {
+                ...opt,
+                wattage: optWattage,
+                quantity: optQuantity,
+                imageDataUrl: optDataUrl || null,
+                color: opt.color || existing.color,
+                symbol: opt.symbol || existing.symbol,
+              };
+            }),
+          )
+          : existing.options;
+
+      let effectiveWattage =
+        existing.customWattage && formatWattage(existing.wattage)
+          ? formatWattage(existing.wattage)
+          : deriveEntryWattage(reconciledOptions, existing.wattage);
+
+      if (!effectiveWattage || effectiveWattage === "—") {
+        for (const fl of effectiveFloors) {
+          const match = fl.fixtures?.find(
+            (f) =>
+              (firstOptLibId && f.typeId === firstOptLibId) ||
+              (firstOptName && f.model?.trim().toLowerCase() === firstOptName) ||
+              (existingTitle && f.model?.trim().toLowerCase() === existingTitle),
+          );
+          if (match) {
+            effectiveWattage = formatWattage(match.wattageLabel) || formatWattage(match.wattage);
+            break;
+          }
+        }
+      }
+
+      let effectiveQuantity: number | string = "—";
+      if (
+        existing.quantity != null &&
+        String(existing.quantity).trim() !== "" &&
+        String(existing.quantity).trim() !== "0" &&
+        String(existing.quantity).trim() !== "—"
+      ) {
+        effectiveQuantity = existing.quantity;
+      } else if (
+        existing.customQuantity &&
+        existing.quantity != null &&
+        String(existing.quantity).trim() !== ""
+      ) {
+        effectiveQuantity = existing.quantity;
+      } else if (
+        firstOpt?.quantity != null &&
+        String(firstOpt.quantity).trim() !== "" &&
+        String(firstOpt.quantity).trim() !== "0" &&
+        String(firstOpt.quantity).trim() !== "—"
+      ) {
+        effectiveQuantity = firstOpt.quantity;
+      } else {
+        const count = effectiveFloors.reduce((acc, fl) => {
+          return (
+            acc +
+            (fl.fixtures ?? []).filter(
+              (f) =>
+                (f.model?.toLowerCase() === existingTitle ||
+                  (firstOptLibId && f.typeId?.toLowerCase() === firstOptLibId) ||
+                  (firstOptName && f.model?.toLowerCase() === firstOptName)) &&
+                matchesFixtureWattage(f, effectiveWattage),
+            ).length
+          );
+        }, 0);
+        if (count > 0) {
+          effectiveQuantity = count;
+        } else {
+          for (const other of mergedEntries) {
+            const hasSameOpt = other.options?.some(
+              (o) =>
+                (o.name && o.name.toLowerCase() === existingTitle) ||
+                (firstOptName && o.name && o.name.toLowerCase() === firstOptName),
+            );
+            if (hasSameOpt && other.quantity != null && String(other.quantity).trim() !== "—") {
+              effectiveQuantity = other.quantity;
+              break;
+            }
+          }
+        }
+      }
+
+      mergedEntries.push({
+        ...existing,
+        options: reconciledOptions,
+        wattage: effectiveWattage || "—",
+        quantity: effectiveQuantity,
+      });
+    }
+  }
+
+  // Pass 3: Single Source of Truth Placed Fixtures Guarantee
+  // Every distinct fixture placed on the active export scope floors MUST appear in mergedEntries!
+  const placedDistinctMap = new Map<
+    string,
+    { fixture: FixtureInstance; count: number; ratedW: number; wLabel: string }
+  >();
+  for (const fl of effectiveFloors) {
+    for (const fx of fl.fixtures ?? []) {
+      const modelName = (fx.model || fx.typeId || "Fixture").trim();
+      const ratedW = Number.isFinite(fx.wattage) && fx.wattage > 0 ? fx.wattage : 0;
+      const wLabel = fx.wattageLabel || (ratedW > 0 ? `${ratedW}W` : "");
+      const variantKey = `${modelName.toLowerCase()}__${(fx.typeId || "").toLowerCase()}__${ratedW}__${wLabel.toLowerCase()}`;
+      const existing = placedDistinctMap.get(variantKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        placedDistinctMap.set(variantKey, { fixture: fx, count: 1, ratedW, wLabel });
+      }
+    }
+  }
+
+  for (const [, { fixture, count, ratedW }] of placedDistinctMap) {
+    const modelKey = (fixture.model || fixture.typeId || "Fixture").trim().toLowerCase();
+    const typeIdKey = (fixture.typeId || "").trim().toLowerCase();
+    const isRepresented = mergedEntries.some((me) => {
+      const title = (me.title || "").trim().toLowerCase();
+      const parts = title.split(" / ").map((p) => p.trim());
+      const modelMatches = title === modelKey || parts.includes(modelKey);
+      const optMatches = (me.options || []).some(
+        (opt) =>
+          (opt.name && opt.name.trim().toLowerCase() === modelKey) ||
+          (typeIdKey &&
+            opt.libraryFixtureId &&
+            opt.libraryFixtureId.trim().toLowerCase() === typeIdKey),
+      );
+      if (!modelMatches && !optMatches) return false;
+
+      if (ratedW > 0) {
+        const entryWattageMatches = matchesFixtureWattage(fixture, me.wattage);
+        const optionWattageMatches = (me.options || []).some((opt) => {
+          const optMatchesModel =
+            (opt.name && opt.name.trim().toLowerCase() === modelKey) ||
+            (typeIdKey &&
+              opt.libraryFixtureId &&
+              opt.libraryFixtureId.trim().toLowerCase() === typeIdKey);
+          return optMatchesModel && matchesFixtureWattage(fixture, opt.wattage);
+        });
+        return entryWattageMatches || optionWattageMatches;
+      }
+
+      return matchesFixtureWattage(fixture, me.wattage);
+    });
+
+    if (!isRepresented) {
+      const libEntry = findLibraryEntry(fixture.typeId || fixture.model);
+      const fModel = fixture.model || libEntry?.model || "Fixture";
+      const fWattage = formatWattage(fixture.wattageLabel) || formatWattage(fixture.wattage) || "—";
+      const fColor = fixture.color || "#F59E0B";
+      const fSymbol = fixture.symbol || (libEntry?.symbol as SymbolType) || "downlight";
+
+      let dataUrl: string | null = null;
+      if (libEntry) {
+        try {
+          dataUrl = await resolveLibraryEntryImageDataUrl(libEntry, libraryMap);
+        } catch { }
+      }
+
+      const safeKey = (fixture.typeId || fModel).toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+      const newOption: FinalPageOption = {
+        id: `opt_v_${safeKey}_${fixture.wattage || 0}`,
+        name: fModel,
+        series: libEntry?.series || (fixture as unknown as { series?: string }).series,
+        description: libEntry?.description,
+        wattage: fWattage,
+        quantity: count,
+        imageDataUrl: dataUrl,
+        imageFormat: "PNG",
+        imageWidth: 100,
+        imageHeight: 100,
+        libraryFixtureId: libEntry?.id || fixture.typeId,
+        color: fColor,
+        symbol: fSymbol,
+      };
+
+      mergedEntries.push({
+        id: `entry_v_${safeKey}_${fixture.wattage || 0}`,
+        srNumber: mergedEntries.length + 1,
+        title: fModel,
+        color: fColor,
+        symbol: fSymbol,
+        wattage: fWattage,
+        quantity: count,
+        finish: fixture.finish || "White",
+        cct: fixture.cct || "3000K",
+        options: [newOption],
+        isPlanFixture: true,
+      });
+    }
+  }
+
+  // Sequential srNumber
+  mergedEntries.forEach((entry, idx) => {
+    entry.srNumber = idx + 1;
+  });
+
+  // If options explicitly provides includeFinish/includeCct, respect options; otherwise fallback to existing or fresh
+  const includeFinish =
+    typeof options?.includeFinish === "boolean"
+      ? options.includeFinish
+      : typeof existingContent.includeFinish === "boolean"
+        ? existingContent.includeFinish
+        : (freshContent.includeFinish ?? false);
+
+  const includeCct =
+    typeof options?.includeCct === "boolean"
+      ? options.includeCct
+      : typeof existingContent.includeCct === "boolean"
+        ? existingContent.includeCct
+        : (freshContent.includeCct ?? false);
+
+  return {
+    ...freshContent,
+    title: existingContent.title || freshContent.title,
+    subtitle: existingContent.subtitle !== undefined ? existingContent.subtitle : freshContent.subtitle,
+    entries: mergedEntries,
+    includeFinish,
+    includeCct,
+    customTexts: existingContent.customTexts || freshContent.customTexts || [],
+    notes: existingContent.notes !== undefined ? existingContent.notes : freshContent.notes,
+    customLegend: existingContent.customLegend ?? freshContent.customLegend,
   };
 }
 

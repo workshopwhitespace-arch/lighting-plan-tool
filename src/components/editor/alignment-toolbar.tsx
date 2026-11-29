@@ -1,7 +1,9 @@
 "use client";
 
 import * as React from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import { Button } from "@/components/ui/button";
+import { fadeSlideDownVariants } from "@/lib/animations";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import type { UseEditorResult } from "@/hooks/use-editor";
@@ -42,22 +44,25 @@ export function AlignmentToolbar({
   const canDistribute = count >= 3;
 
   if (variant === "floating") {
-    if (count < 2) {
-      return null;
-    }
-
     return (
-      <div
-        role="toolbar"
-        aria-label="Fixture alignment and distribution"
-        onPointerDown={(e) => e.stopPropagation()}
-        onMouseDown={(e) => e.stopPropagation()}
-        className={cn(
-          "pointer-events-auto flex items-center gap-1 rounded-lg border bg-card/95 px-2 py-1 shadow-md backdrop-blur-sm select-none",
-          className,
-        )}
-        data-testid="alignment-toolbar-floating"
-      >
+      <AnimatePresence initial={false}>
+        {count >= 2 ? (
+          <motion.div
+            key="alignment-toolbar-floating"
+            variants={fadeSlideDownVariants}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            role="toolbar"
+            aria-label="Fixture alignment and distribution"
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            className={cn(
+              "pointer-events-auto flex items-center gap-1 rounded-lg border bg-card/95 px-2 py-1 shadow-md backdrop-blur-sm select-none",
+              className,
+            )}
+            data-testid="alignment-toolbar-floating"
+          >
         <Badge
           variant="secondary"
           className="mr-1 h-5 text-[10px] font-medium tabular-nums"
@@ -329,7 +334,9 @@ export function AlignmentToolbar({
         >
           <XIcon className="size-3" />
         </Button>
-      </div>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
     );
   }
 

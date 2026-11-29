@@ -42,7 +42,7 @@ describe("New Symbol: BELT SERIES LIGHT & Series Selection", () => {
     expect(dims.halfHeight).toBe(6);
   });
 
-  it("exposes all 6 canonical series options", () => {
+  it("exposes all canonical series options", () => {
     expect(FIXTURE_SERIES).toEqual([
       "01 THEO SERIES",
       "02 MIKRO SERIES",
@@ -50,6 +50,7 @@ describe("New Symbol: BELT SERIES LIGHT & Series Selection", () => {
       "04 SIGNATURE SERIES",
       "05 CLASSIC SERIES",
       "06 CORE SERIES",
+      "07 LUNAR STRIPS AND DRIVERS",
     ]);
   });
 

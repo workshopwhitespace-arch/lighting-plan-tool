@@ -2,13 +2,40 @@
 
 import * as React from "react"
 import { cn } from "cn"
+import { AnimatePresence, motion } from "framer-motion"
 import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
 import { CheckIcon, ChevronRightIcon } from "lucide-react"
+import { fadeScaleVariants } from "@/lib/animations"
+import {
+  useAnimatedPresence,
+  useControlledOpenState,
+} from "@/components/ui/use-radix-motion"
+
+const DropdownMenuOpenContext = React.createContext<boolean>(false)
+const DropdownSubOpenContext = React.createContext<boolean>(false)
 
 function DropdownMenu({
+  open,
+  defaultOpen,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />
+  const { isOpen, handleOpenChange } = useControlledOpenState(
+    open,
+    defaultOpen,
+    onOpenChange
+  )
+  return (
+    <DropdownMenuOpenContext.Provider value={isOpen}>
+      <DropdownMenuPrimitive.Root
+        data-slot="dropdown-menu"
+        open={open}
+        defaultOpen={defaultOpen}
+        onOpenChange={handleOpenChange}
+        {...props}
+      />
+    </DropdownMenuOpenContext.Provider>
+  )
 }
 
 function DropdownMenuPortal({
@@ -34,17 +61,48 @@ function DropdownMenuContent({
   className,
   align = "start",
   sideOffset = 4,
+  children,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Content>) {
+  const isOpen = React.useContext(DropdownMenuOpenContext)
+  const { shouldMount, handleExitComplete } = useAnimatedPresence(isOpen)
+
+  if (!shouldMount) {
+    return null
+  }
+
   return (
-    <DropdownMenuPrimitive.Portal>
+    <DropdownMenuPrimitive.Portal forceMount>
       <DropdownMenuPrimitive.Content
-        data-slot="dropdown-menu-content"
+        forceMount
         sideOffset={sideOffset}
         align={align}
-        className={cn("z-50 max-h-(--radix-dropdown-menu-content-available-height) w-(--radix-dropdown-menu-trigger-width) min-w-32 origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-[state=closed]:overflow-hidden data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95", className )}
+        className={cn("z-[60] outline-none", !isOpen && "pointer-events-none")}
         {...props}
-      />
+      >
+        <AnimatePresence onExitComplete={handleExitComplete}>
+          {isOpen ? (
+            <motion.div
+              key="dropdown-motion-content"
+              data-slot="dropdown-menu-content"
+              variants={fadeScaleVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              style={{
+                transformOrigin:
+                  "var(--radix-dropdown-menu-content-transform-origin)",
+              }}
+              className={cn(
+                "max-h-(--radix-dropdown-menu-content-available-height) w-(--radix-dropdown-menu-trigger-width) min-w-32 overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10",
+                className
+              )}
+            >
+              {children}
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
+      </DropdownMenuPrimitive.Content>
     </DropdownMenuPrimitive.Portal>
   )
 }
@@ -207,9 +265,27 @@ function DropdownMenuShortcut({
 }
 
 function DropdownMenuSub({
+  open,
+  defaultOpen,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Sub>) {
-  return <DropdownMenuPrimitive.Sub data-slot="dropdown-menu-sub" {...props} />
+  const { isOpen, handleOpenChange } = useControlledOpenState(
+    open,
+    defaultOpen,
+    onOpenChange
+  )
+  return (
+    <DropdownSubOpenContext.Provider value={isOpen}>
+      <DropdownMenuPrimitive.Sub
+        data-slot="dropdown-menu-sub"
+        open={open}
+        defaultOpen={defaultOpen}
+        onOpenChange={handleOpenChange}
+        {...props}
+      />
+    </DropdownSubOpenContext.Provider>
+  )
 }
 
 function DropdownMenuSubTrigger({
@@ -238,14 +314,45 @@ function DropdownMenuSubTrigger({
 
 function DropdownMenuSubContent({
   className,
+  children,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.SubContent>) {
+  const isOpen = React.useContext(DropdownSubOpenContext)
+  const { shouldMount, handleExitComplete } = useAnimatedPresence(isOpen)
+
+  if (!shouldMount) {
+    return null
+  }
+
   return (
     <DropdownMenuPrimitive.SubContent
-      data-slot="dropdown-menu-sub-content"
-      className={cn("z-50 min-w-[96px] origin-(--radix-dropdown-menu-content-transform-origin) overflow-hidden rounded-lg bg-popover p-1 text-popover-foreground shadow-lg ring-1 ring-foreground/10 duration-100 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95", className )}
+      forceMount
+      className={cn("z-[60] outline-none", !isOpen && "pointer-events-none")}
       {...props}
-    />
+    >
+      <AnimatePresence onExitComplete={handleExitComplete}>
+        {isOpen ? (
+          <motion.div
+            key="dropdown-sub-motion-content"
+            data-slot="dropdown-menu-sub-content"
+            variants={fadeScaleVariants}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            style={{
+              transformOrigin:
+                "var(--radix-dropdown-menu-content-transform-origin)",
+            }}
+            className={cn(
+              "min-w-[96px] overflow-hidden rounded-lg bg-popover p-1 text-popover-foreground shadow-lg ring-1 ring-foreground/10",
+              className
+            )}
+          >
+            {children}
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+    </DropdownMenuPrimitive.SubContent>
   )
 }
 

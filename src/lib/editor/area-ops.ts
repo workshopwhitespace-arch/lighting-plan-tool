@@ -35,6 +35,8 @@ export interface ResizeAreaRectangleOptions {
   staticAreas?: readonly AreaShape[];
   toleranceScreenPx?: number;
   planPerPixel?: number;
+  shiftKey?: boolean;
+  proportional?: boolean;
 }
 
 export interface ResizeAreaRectangleResult {
@@ -60,7 +62,10 @@ export function computeResizedAreaRectangle(
   const snapEnabled = options?.snapEnabled ?? true;
   const planPerPixel = options?.planPerPixel ?? 1;
 
-  if (staticAreas && staticAreas.length > 0 && snapEnabled) {
+  const isCircle = initial.type === "circle";
+  const enforceProportional = isCircle || Boolean(options?.shiftKey || options?.proportional);
+
+  if (!enforceProportional && staticAreas && staticAreas.length > 0 && snapEnabled) {
     return snapResizeHandleToAreaShapes({
       initial,
       handle,
@@ -191,6 +196,69 @@ export function computeResizedAreaRectangle(
     }
   }
 
+  if (enforceProportional) {
+    let s = effMin;
+    const initW = initRight - initLeft;
+    const initH = initBottom - initTop;
+    if (handle === "e") {
+      s = Math.max(effMin, initW + dx);
+      nextX = initLeft;
+      nextY = initTop + (initH - s) / 2;
+      nextW = s;
+      nextH = s;
+    } else if (handle === "w") {
+      s = Math.max(effMin, initW - dx);
+      nextX = initRight - s;
+      nextY = initTop + (initH - s) / 2;
+      nextW = s;
+      nextH = s;
+    } else if (handle === "s") {
+      s = Math.max(effMin, initH + dy);
+      nextX = initLeft + (initW - s) / 2;
+      nextY = initTop;
+      nextW = s;
+      nextH = s;
+    } else if (handle === "n") {
+      s = Math.max(effMin, initH - dy);
+      nextX = initLeft + (initW - s) / 2;
+      nextY = initBottom - s;
+      nextW = s;
+      nextH = s;
+    } else if (handle === "se") {
+      const candW = initW + dx;
+      const candH = initH + dy;
+      s = Math.max(effMin, Math.abs(dx) >= Math.abs(dy) ? candW : candH);
+      nextX = initLeft;
+      nextY = initTop;
+      nextW = s;
+      nextH = s;
+    } else if (handle === "sw") {
+      const candW = initW - dx;
+      const candH = initH + dy;
+      s = Math.max(effMin, Math.abs(dx) >= Math.abs(dy) ? candW : candH);
+      nextX = initRight - s;
+      nextY = initTop;
+      nextW = s;
+      nextH = s;
+    } else if (handle === "ne") {
+      const candW = initW + dx;
+      const candH = initH - dy;
+      s = Math.max(effMin, Math.abs(dx) >= Math.abs(dy) ? candW : candH);
+      nextX = initLeft;
+      nextY = initBottom - s;
+      nextW = s;
+      nextH = s;
+    } else if (handle === "nw") {
+      const candW = initW - dx;
+      const candH = initH - dy;
+      s = Math.max(effMin, Math.abs(dx) >= Math.abs(dy) ? candW : candH);
+      nextX = initRight - s;
+      nextY = initBottom - s;
+      nextW = s;
+      nextH = s;
+    }
+  }
+
   const bounds = options?.bounds;
   if (bounds && bounds.width > 0 && bounds.height > 0) {
     if (nextX < 0) {
@@ -214,6 +282,11 @@ export function computeResizedAreaRectangle(
     }
     if (maxBoundY > 0 && nextY + nextH > maxBoundY) {
       nextH = Math.max(minSize, maxBoundY - nextY);
+    }
+    if (enforceProportional) {
+      const s = Math.max(minSize, Math.min(nextW, nextH));
+      nextW = s;
+      nextH = s;
     }
   }
 
@@ -326,7 +399,12 @@ export function getAreaBounds(area: AreaShape): {
   width: number;
   height: number;
 } {
-  if (area.type === "rectangle" || !area.points || area.points.length === 0) {
+  if (
+    area.type === "rectangle" ||
+    area.type === "circle" ||
+    !area.points ||
+    area.points.length === 0
+  ) {
     return {
       x: area.x,
       y: area.y,
@@ -371,6 +449,17 @@ export function pointInArea(
     );
   }
 
+  if (area.type === "circle") {
+    const rx = area.width / 2;
+    const ry = area.height / 2;
+    if (rx <= 0 || ry <= 0) return false;
+    const cx = area.x + rx;
+    const cy = area.y + ry;
+    const dx = (point.x - cx) / rx;
+    const dy = (point.y - cy) / ry;
+    return dx * dx + dy * dy <= 1.05;
+  }
+
   // Polygon test
   const pts = area.points;
   if (!pts || pts.length < 3) {
@@ -400,9 +489,18 @@ export function pointInArea(
  * Adds an area shape to the editor document.
  */
 export function addArea(doc: EditorDoc, area: AreaShape): EditorDoc {
+  const normalizedArea =
+    area.type === "arrow"
+      ? {
+          ...area,
+          color: "#000000",
+          opacity: typeof area.opacity === "number" ? Math.min(1.0, Math.max(0.0, area.opacity)) : 0.6,
+          strokeOpacity: typeof area.opacity === "number" ? Math.min(1.0, Math.max(0.0, area.opacity)) : 0.6,
+        }
+      : area;
   return {
     ...doc,
-    areas: [...(doc.areas ?? []), area],
+    areas: [...(doc.areas ?? []), normalizedArea],
   };
 }
 
@@ -419,6 +517,16 @@ export function updateArea(
       return area;
     }
     const updated = { ...area, ...patch };
+    // Arrow base color is always 100% black (#000000). Opacity is adjustable (0% to 100%, default 60%)
+    if (updated.type === "arrow") {
+      updated.color = "#000000";
+      if (typeof patch.opacity === "number") {
+        updated.opacity = Math.min(1.0, Math.max(0.0, patch.opacity));
+      } else if (typeof updated.opacity !== "number") {
+        updated.opacity = 0.6;
+      }
+      updated.strokeOpacity = updated.opacity;
+    }
     // If polygon points changed, recalculate bounding box
     if (updated.type === "polygon" && updated.points && updated.points.length > 0) {
       const bounds = getAreaBounds(updated);
@@ -427,8 +535,8 @@ export function updateArea(
       updated.width = bounds.width;
       updated.height = bounds.height;
     }
-    // If line points changed, recalculate bounding box
-    if (updated.type === "line" && updated.points && updated.points.length >= 2) {
+    // If line or arrow points changed, recalculate bounding box
+    if ((updated.type === "line" || updated.type === "arrow") && updated.points && updated.points.length >= 2) {
       const p1 = updated.points[0];
       const p2 = updated.points[1];
       updated.x = Math.min(p1.x, p2.x);
@@ -496,7 +604,7 @@ export function rotateAreaShape(
     return doc;
   }
 
-  if (target.type === "line") {
+  if (target.type === "line" || target.type === "arrow") {
     const p1 = target.points?.[0] ?? { x: target.x, y: target.y };
     const p2 = target.points?.[1] ?? { x: target.x + target.width, y: target.y + target.height };
     const cx = (p1.x + p2.x) / 2;
@@ -565,7 +673,7 @@ export function setAreaShapeRotation(
     return doc;
   }
 
-  if (target.type === "line") {
+  if (target.type === "line" || target.type === "arrow") {
     const p1 = target.points?.[0] ?? { x: target.x, y: target.y };
     const p2 = target.points?.[1] ?? { x: target.x + target.width, y: target.y + target.height };
     const currentAngle = ((Math.round((Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI) % 360) + 360) % 360;

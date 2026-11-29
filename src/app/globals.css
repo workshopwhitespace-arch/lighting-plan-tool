@@ -135,10 +135,12 @@
 
 /**
  * Phase 2 — the plan editor opts out of the dashboard content-width cap so
- * the drawing workspace gets the full window width. The AppShell itself is
- * untouched; this rule only applies while an editor root is rendered.
+ * the drawing workspace gets the full window width. Uses descendant :has() so
+ * route wrappers like PageTransition inside AppShell's <main> never re-clamp
+ * the editor to max-w-6xl.
  */
-main:has(> [data-editor-root]) {
+[data-app-main]:has([data-editor-root]),
+main:has([data-editor-root]) {
   max-width: none;
   padding: 0;
 }

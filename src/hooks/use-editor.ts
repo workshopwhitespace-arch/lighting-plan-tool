@@ -3,7 +3,14 @@
 import * as React from "react";
 import { persistFloorDrawing, loadFloorDrawing, removeFloorDrawing } from "@/lib/editor/drawing-loader";
 import { renderPdfPage } from "@/lib/editor/pdf-import";
-import { updateProject } from "@/hooks/use-projects";
+import {
+  updateProject,
+  waitForPendingSync,
+  getPendingSyncProjectIds,
+  getProjectSyncStatus,
+} from "@/hooks/use-projects";
+import { isUserAuthenticated } from "@/lib/repositories/projects-repository";
+import { isCloudConfigured } from "@/lib/supabase/client";
 import {
   DEFAULT_WORLD,
   fitViewport,
@@ -15,7 +22,7 @@ import {
 import {
   computeAutomaticFixtureColor,
   findPaletteColorByHex,
-  getModelKey,
+  getModelWattageKey,
   resolveFloorModelColors,
 } from "@/lib/editor/palette";
 import {
@@ -30,13 +37,14 @@ import {
 import {
   addFixture,
   alignFixtures,
+  applyVariantColorMappingToDoc,
+  applyVariantColorMappingToOtherFloors,
   createFixtureFromCatalog,
   createFixtureId,
   deleteFixtures,
   distributeFixtures,
   duplicateFixtures,
   nudgeFixtures,
-  pruneSelection,
   rotateFixtures,
   setFixturesRotation,
   scaleFixtures,
@@ -46,16 +54,22 @@ import {
   type AlignmentType,
   type CreateFixtureOptions,
   type DistributionType,
+  type VariantColorUpdate,
 } from "@/lib/editor/fixture-ops";
 import {
-  canRedo,
-  canUndo,
-  commitHistory,
-  createHistory,
-  redoHistory,
-  undoHistory,
-  type HistoryState,
-} from "@/lib/editor/history";
+  areEditorDocsEqual,
+  canRedoTimeline,
+  canUndoTimeline,
+  cloneEditorDocSnapshot,
+  describeAreaMutation,
+  describeFixturePatch,
+  editorHistoryManager,
+  getCurrentHistoryEntry,
+  type CommitHistoryMeta,
+  type HistoryCategory,
+  type HistoryEntry,
+  type HistoryTimelineState,
+} from "@/lib/editor/history-manager";
 import { computeQuantities, type Quantities } from "@/lib/editor/quantities";
 import type {
   AreaShape,
@@ -94,7 +108,8 @@ import { generateId, type Floor, type FloorBackground, type Project } from "@/li
 /** How long an edit must sit idle before it is written to local storage. */
 const AUTOSAVE_DELAY_MS = 600;
 
-export type SaveStatus = "saved" | "unsaved" | "saving" | "pending_sync";
+export type SaveMode = "cloud" | "local";
+export type SaveStatus = "saved" | "unsaved" | "saving" | "pending_sync" | "error";
 
 export interface UseEditorOptions {
   project: Project;
@@ -124,6 +139,8 @@ export interface UseEditorResult {
   quantities: Quantities;
   undoAvailable: boolean;
   redoAvailable: boolean;
+  historyEntries?: readonly HistoryEntry<EditorDoc>[];
+  historyIndex?: number;
 
   /* Selection */
   selection: FixtureId[];
@@ -152,9 +169,9 @@ export interface UseEditorResult {
     at: { x: number; y: number },
     options?: CreateFixtureOptions,
   ) => FixtureId;
-  beginInteraction: () => void;
+  beginInteraction: () => EditorDoc | void;
   previewInteraction: (next: EditorDoc) => void;
-  commitInteraction: () => void;
+  commitInteraction: (action?: string, category?: HistoryCategory) => void;
   cancelInteraction: () => void;
   deleteSelection: () => void;
   duplicateSelection: () => void;
@@ -170,16 +187,24 @@ export interface UseEditorResult {
     patch: Partial<Omit<FixtureInstance, "id">>,
     coalesceKey?: string,
   ) => void;
-  updateSelectionProps: (patch: Partial<Omit<FixtureInstance, "id">>) => void;
+  updateSelectionProps: (
+    patch: Partial<Omit<FixtureInstance, "id">>,
+    opts?: { coalesceKey?: string },
+  ) => void;
   resetFixtureColorToAuto: (id: FixtureId) => void;
   undo: () => void;
   redo: () => void;
+  jumpToHistory?: (index: number) => void;
 
   /* Area Marking (Phase 8E) */
   selectedAreaId: string | null;
   setSelectedAreaId: (id: string | null) => void;
-  addArea: (area: AreaShape) => void;
-  updateArea: (id: string, patch: Partial<AreaShape>) => void;
+  addArea: (area: AreaShape, action?: string) => void;
+  updateArea: (
+    id: string,
+    patch: Partial<AreaShape>,
+    opts?: { coalesceKey?: string; action?: string; category?: HistoryCategory },
+  ) => void;
   deleteArea: (id: string) => void;
   rotateArea?: (id: string, deltaDegrees: number) => void;
   setAreaRotation?: (id: string, degrees: number) => void;
@@ -194,6 +219,14 @@ export interface UseEditorResult {
   activeLineThickness?: number;
   setActiveLineThickness?: (thickness: number) => void;
 
+  /* Arrow Tool Settings */
+  activeArrowOpacity?: number;
+  setActiveArrowOpacity?: (opacity: number) => void;
+
+  /* Text Tool Settings */
+  activeFontSize?: number;
+  setActiveFontSize?: (size: number) => void;
+
   /* Corner Radius Active Defaults */
   activeRectangleRadius?: number;
   setActiveRectangleRadius?: (r: number) => void;
@@ -205,6 +238,10 @@ export interface UseEditorResult {
   setActivePolygonRadius?: (r: number) => void;
   activePolygonRadiusLinked?: boolean;
   setActivePolygonRadiusLinked?: (linked: boolean) => void;
+
+  /* Shape Fill Style Settings */
+  activeAreaFillStyle?: "fill" | "outline" | "both";
+  setActiveAreaFillStyle?: (style: "fill" | "outline" | "both") => void;
 
   /* Drawing Display Mode & Crop (Phase 8E) */
   drawingDisplayMode: DrawingDisplayMode;
@@ -280,6 +317,8 @@ export interface UseEditorResult {
 
   /* Persistence */
   saveStatus: SaveStatus;
+  saveMode?: SaveMode;
+  saveError?: string | null;
   flushAutosave: () => void;
 }
 
@@ -306,6 +345,63 @@ function sameBackgroundMeta(a: FloorBackground, b: FloorBackground): boolean {
     a.width === b.width &&
     a.height === b.height
   );
+}
+
+function isSameBackground(
+  a: FloorBackground | null | undefined,
+  b: FloorBackground | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.storagePath === b.storagePath &&
+    a.kind === b.kind &&
+    a.name === b.name &&
+    a.sizeBytes === b.sizeBytes &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.page === b.page &&
+    a.importedAt === b.importedAt
+  );
+}
+
+function isDocStateUnchanged(
+  doc: EditorDoc,
+  backgroundMeta: FloorBackground | null,
+  saved: {
+    fixtures: FixtureInstance[];
+    areas: AreaShape[];
+    meta: FloorBackground | null;
+    modelColors?: ModelColorMap;
+  },
+): boolean {
+  if (doc.fixtures !== saved.fixtures) {
+    return false;
+  }
+  const docAreas = doc.areas;
+  const savedAreas = saved.areas;
+  const areasEqual =
+    docAreas === savedAreas ||
+    ((!docAreas || docAreas.length === 0) && (!savedAreas || savedAreas.length === 0));
+  if (!areasEqual) {
+    return false;
+  }
+  if (!isSameBackground(backgroundMeta, saved.meta)) {
+    return false;
+  }
+  if (Boolean(backgroundMeta?.locked) !== Boolean(saved.meta?.locked)) {
+    return false;
+  }
+  const docColors = doc.modelColors;
+  const savedColors = saved.modelColors;
+  const colorsEqual =
+    docColors === savedColors ||
+    ((!docColors || Object.keys(docColors).length === 0) &&
+      (!savedColors || Object.keys(savedColors).length === 0));
+  if (!colorsEqual) {
+    return false;
+  }
+  return true;
 }
 
 function persistFloor(
@@ -347,8 +443,9 @@ function persistFloor(
 }
 
 /**
- * Central editor state: document + undo history, selection, tools, viewport,
- * background and debounced persistence into the shared project store.
+ * Central editor state: document + Photoshop-style floor-scoped HistoryManager,
+ * selection, tools, viewport, background and debounced persistence into the
+ * shared project store.
  *
  * Coordinates are always plan units (never screen pixels), so zooming or
  * resizing the window never alters stored positions. Quantities are derived
@@ -375,14 +472,19 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         ? (initialBackgroundOpacity <= 1 ? Math.round(initialBackgroundOpacity * 100) : Math.round(initialBackgroundOpacity))
         : 100);
 
+  const projectFloorsRef = React.useRef(project.floors ?? []);
+  React.useEffect(() => {
+    projectFloorsRef.current = project.floors ?? [];
+  }, [project.floors]);
+
   const [backgroundOpacity, setBackgroundOpacityState] = React.useState<number>(initialOpacity);
 
-  const [history, setHistory] = React.useState<HistoryState<EditorDoc>>(() => {
+  const [timeline, setTimeline] = React.useState<HistoryTimelineState<EditorDoc>>(() => {
     const floorDeleted = project?.floors?.find((f) => f.id === floorId)?.deletedFixtureIds ?? [];
     const mergedDeleted = new Set([...(initialDeletedFixtureIds ?? []), ...floorDeleted]);
     const cleanFixtures = initialFixtures.filter((f) => !mergedDeleted.has(f.id));
     const initialOrientation = normalizeSheetOrientation(initialSheetOrientation);
-    return createHistory<EditorDoc>({
+    const initialDoc: EditorDoc = {
       fixtures: cleanFixtures,
       areas: initialAreas ?? [],
       modelColors: resolveFloorModelColors({
@@ -393,11 +495,24 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       background: initialBackground ?? null,
       backgroundOpacity: initialOpacity,
       sheetOrientation: initialOrientation,
-    });
+    };
+    editorHistoryManager.pruneOtherProjects(project.id);
+    const existing = editorHistoryManager.getTimeline(project.id, floorId, initialDoc);
+    if (!areEditorDocsEqual(getCurrentHistoryEntry(existing).snapshot, initialDoc)) {
+      return editorHistoryManager.syncExternal(project.id, floorId, initialDoc) ?? existing;
+    }
+    return existing;
   });
+  const docState = getCurrentHistoryEntry(timeline).snapshot;
   const [liveDoc, setLiveDoc] = React.useState<EditorDoc | null>(null);
   const [selection, setSelectionState] = React.useState<FixtureId[]>([]);
   const [selectedAreaId, setSelectedAreaId] = React.useState<string | null>(null);
+  const selectionRef = React.useRef<FixtureId[]>([]);
+  const selectedAreaIdRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    selectionRef.current = selection;
+    selectedAreaIdRef.current = selectedAreaId;
+  }, [selection, selectedAreaId]);
   const [planSelected, setPlanSelectedState] = React.useState(false);
   const [tool, setTool] = React.useState<EditorTool>("select");
   const [activeTypeId, setActiveTypeIdState] = React.useState<string | null>(null);
@@ -433,6 +548,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   }, [backgroundOpacity]);
   const [importError, setImportError] = React.useState<string | null>(null);
   const backgroundUrlRef = React.useRef<string | null>(null);
+  const drawingHydrationSeqRef = React.useRef(0);
 
   const [sheetOrientation, setSheetOrientationState] = React.useState<SheetOrientation>(() =>
     normalizeSheetOrientation(initialSheetOrientation),
@@ -449,6 +565,58 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   >([]);
 
   const [saveStatus, setSaveStatus] = React.useState<SaveStatus>("saved");
+  const [saveMode, setSaveMode] = React.useState<SaveMode>("local");
+  const [saveError, setSaveError] = React.useState<string | null>(null);
+  const saveStatusRef = React.useRef<SaveStatus>(saveStatus);
+  const saveModeRef = React.useRef<SaveMode>(saveMode);
+  const saveErrorRef = React.useRef<string | null>(saveError);
+  const lastHydratedProjectTimeRef = React.useRef<number>(
+    new Date(project.updatedAt || project.createdAt).getTime(),
+  );
+  React.useEffect(() => {
+    saveStatusRef.current = saveStatus;
+  }, [saveStatus]);
+  React.useEffect(() => {
+    saveModeRef.current = saveMode;
+  }, [saveMode]);
+  React.useEffect(() => {
+    saveErrorRef.current = saveError;
+  }, [saveError]);
+
+  React.useEffect(() => {
+    if (!isCloudConfigured()) {
+      return;
+    }
+
+    let mounted = true;
+    void isUserAuthenticated().then((isAuth) => {
+      if (!mounted) return;
+      if (isAuth) {
+        setSaveMode("cloud");
+        const syncStatus = getProjectSyncStatus(project.id);
+        const pending = getPendingSyncProjectIds();
+        if (syncStatus.status === "error") {
+          setSaveStatus("error");
+          setSaveError(syncStatus.error ?? "Cloud sync failed");
+        } else if (pending.has(project.id) || syncStatus.status === "pending") {
+          setSaveStatus("pending_sync");
+          setSaveError(null);
+        } else {
+          setSaveStatus("saved");
+          setSaveError(null);
+        }
+      } else {
+        setSaveMode("local");
+        setSaveError(null);
+        setSaveStatus("saved");
+      }
+    });
+
+    return () => {
+      mounted = false;
+    };
+  }, [project.id]);
+
   const [snapEnabled, setSnapEnabled] = React.useState(true);
 
   const toggleSnap = React.useCallback(() => {
@@ -457,8 +625,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   /* ── Derived ─────────────────────────────────────────────────────────── */
 
-  const doc = liveDoc ?? history.present;
-  const quantities = React.useMemo(() => computeQuantities(history.present), [history.present]);
+  const doc = liveDoc ?? docState;
+  const quantities = React.useMemo(() => computeQuantities(docState), [docState]);
   const selectedFixtures = React.useMemo(() => {
     if (selection.length === 0) {
       return [];
@@ -594,16 +762,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   /* ── Document actions ────────────────────────────────────────────────── */
 
   const liveDocRef = React.useRef<EditorDoc | null>(null);
-  React.useEffect(() => {
-    liveDocRef.current = liveDoc;
-  });
 
-  const latestDocRef = React.useRef<EditorDoc>(history.present);
-  const historyPresentRef = React.useRef<EditorDoc>(history.present);
+  const latestDocRef = React.useRef<EditorDoc>(docState);
+  const committedDocRef = React.useRef<EditorDoc>(docState);
   React.useEffect(() => {
-    latestDocRef.current = liveDoc ?? history.present;
-    historyPresentRef.current = history.present;
-  }, [liveDoc, history.present]);
+    latestDocRef.current = liveDoc ?? docState;
+    committedDocRef.current = docState;
+  }, [liveDoc, docState]);
 
   const flushSaveRef = React.useRef<(explicitDoc?: EditorDoc) => void>(() => { });
 
@@ -613,7 +778,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   );
 
   const commit = React.useCallback(
-    (next: EditorDoc, opts?: { coalesceKey?: string }) => {
+    (next: EditorDoc, meta?: Partial<CommitHistoryMeta>) => {
       const fullDoc: EditorDoc = {
         background: next.background !== undefined ? next.background : backgroundMetaRef.current,
         backgroundOpacity:
@@ -627,7 +792,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         ...next,
       };
       latestDocRef.current = fullDoc;
-      historyPresentRef.current = fullDoc;
+      committedDocRef.current = fullDoc;
       setLiveDoc(null);
       liveDocRef.current = null;
       if (next.background !== undefined && next.background !== backgroundMetaRef.current) {
@@ -648,9 +813,90 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         sheetOrientationRef.current = next.sheetOrientation;
         setSheetOrientationState(next.sheetOrientation);
       }
-      setHistory((current) => commitHistory(current, fullDoc, opts));
+      const nextTimeline = editorHistoryManager.commit(project.id, floorId, fullDoc, {
+        action: meta?.action ?? "Edit Plan",
+        category: meta?.category ?? "system",
+        coalesceKey: meta?.coalesceKey,
+        now: meta?.now,
+        selection: meta?.selection ?? {
+          fixtureIds: [...selectionRef.current],
+          areaId: selectedAreaIdRef.current,
+        },
+      });
+      setTimeline(nextTimeline);
+    },
+    [floorId, project.id],
+  );
+
+  const restoreTimelineState = React.useCallback(
+    (nextTimeline: HistoryTimelineState<EditorDoc> | null) => {
+      if (!nextTimeline) return;
+      const entry = getCurrentHistoryEntry(nextTimeline);
+      const targetDoc = cloneEditorDocSnapshot(entry.snapshot);
+      liveDocRef.current = null;
+      setLiveDoc(null);
+      latestDocRef.current = targetDoc;
+      committedDocRef.current = targetDoc;
+      setTimeline(nextTimeline);
+
+      if (targetDoc.background !== undefined) {
+        backgroundMetaRef.current = targetDoc.background;
+        setBackgroundMeta(targetDoc.background);
+        if (targetDoc.background?.locked) {
+          setPlanSelectedState(false);
+        }
+      }
+      if (targetDoc.backgroundOpacity !== undefined) {
+        backgroundOpacityRef.current = targetDoc.backgroundOpacity;
+        setBackgroundOpacityState(targetDoc.backgroundOpacity);
+      }
+      if (targetDoc.sheetOrientation !== undefined && targetDoc.sheetOrientation !== sheetOrientationRef.current) {
+        sheetOrientationRef.current = targetDoc.sheetOrientation;
+        setSheetOrientationState(targetDoc.sheetOrientation);
+        const container = containerSizeRef.current;
+        setViewportState(
+          fitViewport(
+            a3SheetSize(targetDoc.sheetOrientation),
+            container.width > 0 ? container : { width: 1200, height: 800 },
+          ),
+        );
+      }
+
+      const validFixtureIds = new Set(targetDoc.fixtures.map((f) => f.id));
+      const validAreaIds = new Set((targetDoc.areas ?? []).map((a) => a.id));
+      const candidateFixtures = (entry.selection?.fixtureIds ?? selectionRef.current).filter((id) =>
+        validFixtureIds.has(id),
+      );
+      const candidateArea =
+        entry.selection?.areaId && validAreaIds.has(entry.selection.areaId)
+          ? entry.selection.areaId
+          : selectedAreaIdRef.current && validAreaIds.has(selectedAreaIdRef.current)
+            ? selectedAreaIdRef.current
+            : null;
+      selectionRef.current = candidateFixtures;
+      selectedAreaIdRef.current = candidateArea;
+      setSelectionState(candidateFixtures);
+      setSelectedAreaId(candidateArea);
     },
     [],
+  );
+
+  const undo = React.useCallback(() => {
+    const nextTimeline = editorHistoryManager.undo(project.id, floorId);
+    restoreTimelineState(nextTimeline);
+  }, [floorId, project.id, restoreTimelineState]);
+
+  const redo = React.useCallback(() => {
+    const nextTimeline = editorHistoryManager.redo(project.id, floorId);
+    restoreTimelineState(nextTimeline);
+  }, [floorId, project.id, restoreTimelineState]);
+
+  const jumpToHistory = React.useCallback(
+    (index: number) => {
+      const nextTimeline = editorHistoryManager.jumpTo(project.id, floorId, index);
+      restoreTimelineState(nextTimeline);
+    },
+    [floorId, project.id, restoreTimelineState],
   );
 
   const setPlanLocked = React.useCallback(
@@ -666,10 +912,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         setPlanSelectedState(false);
       }
       const activeDoc = currentDoc();
-      commit({
-        ...activeDoc,
-        background: nextMeta,
-      });
+      commit(
+        {
+          ...activeDoc,
+          background: nextMeta,
+        },
+        {
+          action: "Import Floor Plan",
+          category: "plan",
+        },
+      );
     },
     [commit, currentDoc],
   );
@@ -737,12 +989,15 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       }
 
       setBackgroundMeta(nextMeta);
-      commit({
-        ...activeDoc,
-        fixtures: updatedFixtures,
-        areas: updatedAreas,
-        background: nextMeta,
-      });
+      commit(
+        {
+          ...activeDoc,
+          fixtures: updatedFixtures,
+          areas: updatedAreas,
+          background: nextMeta,
+        },
+        { action: "Adjust Floor Plan Layout", category: "plan" },
+      );
     },
     [commit, currentDoc, sheetOrientation],
   );
@@ -796,7 +1051,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       if (auto.width <= 0 || auto.height <= 0) return;
 
       const fromRect = opts?.fromRect ?? resolvePlanRect(imageSize, currentLayout, sheetOrientation);
-      const baseDoc = opts?.baseDoc ?? historyPresentRef.current;
+      const baseDoc = opts?.baseDoc ?? committedDocRef.current;
 
       const newScale = (toRect.width / auto.width) * 100;
       const newOffsetX = (toRect.x + toRect.width / 2) - (auto.x + auto.width / 2);
@@ -839,12 +1094,15 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       }
 
       setBackgroundMeta(nextMeta);
-      commit({
-        ...baseDoc,
-        fixtures: updatedFixtures,
-        areas: updatedAreas,
-        background: nextMeta,
-      });
+      commit(
+        {
+          ...baseDoc,
+          fixtures: updatedFixtures,
+          areas: updatedAreas,
+          background: nextMeta,
+        },
+        { action: "Resize / Move Floor Plan", category: "plan" },
+      );
     },
     [commit, sheetOrientation],
   );
@@ -904,13 +1162,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           container.width > 0 ? container : { width: 1200, height: 800 },
         ),
       );
-      commit({
-        ...activeDoc,
-        fixtures: updatedFixtures,
-        areas: updatedAreas,
-        background: current,
-        sheetOrientation: next,
-      });
+      commit(
+        {
+          ...activeDoc,
+          fixtures: updatedFixtures,
+          areas: updatedAreas,
+          background: current,
+          sheetOrientation: next,
+        },
+        { action: "Change Sheet Orientation", category: "plan" },
+      );
       updateProject(project.id, (currentProj) => {
         const floors = currentProj.floors ?? [];
         const index = floors.findIndex((floor) => floor.id === floorId);
@@ -932,13 +1193,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       options?: CreateFixtureOptions,
     ): FixtureId => {
       const current = currentDoc();
-      const modelKey = entry.id || entry.model;
+      const effectiveWattage = options?.wattage ?? activeWattage ?? entry.wattages?.[0] ?? null;
+      const modelKey = getModelWattageKey(entry, effectiveWattage);
       const assigned = computeAutomaticFixtureColor({
         targetPoint: at,
         existingFixtures: current.fixtures,
         modelKey,
         entry,
+        wattage: effectiveWattage,
         modelColors: current.modelColors,
+        projectFloors: projectFloorsRef.current,
       });
 
       if (assigned.isAllAssigned) {
@@ -978,53 +1242,80 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         },
         fixture,
       );
-      commit(next.doc);
       setSelectionState([next.id]);
       setSelectedAreaId(null);
+      selectionRef.current = [next.id];
+      selectedAreaIdRef.current = null;
+      commit(next.doc, {
+        action: `Add ${entry.model}`,
+        category: "fixture",
+        selection: { fixtureIds: [next.id], areaId: null },
+      });
       return next.id;
     },
     [activeWattage, commit, currentDoc, placementCct, placementFinish],
   );
 
-  const beginInteraction = React.useCallback(() => {
-    const base = history.present;
+  const beginInteraction = React.useCallback((): EditorDoc => {
+    const base = committedDocRef.current;
     liveDocRef.current = base;
     setLiveDoc(base);
-  }, [history.present]);
+    return base;
+  }, []);
 
   const previewInteraction = React.useCallback((next: EditorDoc) => {
     liveDocRef.current = next;
     setLiveDoc(next);
   }, []);
 
-  const commitInteraction = React.useCallback(() => {
-    const current = liveDocRef.current;
-    liveDocRef.current = null;
-    setLiveDoc(null);
-    if (current !== null) {
-      commit(current);
-    }
-  }, [commit]);
+  const commitInteraction = React.useCallback(
+    (action?: string, category?: HistoryCategory) => {
+      const current = liveDocRef.current;
+      liveDocRef.current = null;
+      setLiveDoc(null);
+      if (current !== null) {
+        commit(current, {
+          action: action ?? "Transform Selection",
+          category: category ?? "system",
+        });
+      }
+    },
+    [commit],
+  );
 
   const cancelInteraction = React.useCallback(() => {
     liveDocRef.current = null;
-    latestDocRef.current = historyPresentRef.current;
+    latestDocRef.current = committedDocRef.current;
     setLiveDoc(null);
   }, []);
 
   const deleteSelection = React.useCallback(() => {
+    const cDoc = currentDoc();
     if (selection.length === 0) {
       if (selectedAreaId) {
-        const next = deleteArea(currentDoc(), selectedAreaId);
-        commit(next);
+        const target = (cDoc.areas ?? []).find((a) => a.id === selectedAreaId);
+        const desc = describeAreaMutation("delete", target?.type);
+        const next = deleteArea(cDoc, selectedAreaId);
         setSelectedAreaId(null);
+        selectedAreaIdRef.current = null;
+        commit(next, {
+          action: desc.action,
+          category: desc.category,
+          selection: { fixtureIds: [], areaId: null },
+        });
         flushSaveRef.current(next);
       }
       return;
     }
-    const next = deleteFixtures(currentDoc(), selection);
-    commit(next);
+    const delCount = selection.length;
+    const next = deleteFixtures(cDoc, selection);
     setSelectionState([]);
+    selectionRef.current = [];
+    commit(next, {
+      action: delCount > 1 ? `Delete ${delCount} Fixtures` : "Delete Fixture",
+      category: "fixture",
+      selection: { fixtureIds: [], areaId: null },
+    });
     // Immediately persist deletion without waiting for autosave debounce delay
     flushSaveRef.current(next);
   }, [commit, currentDoc, selection, selectedAreaId]);
@@ -1034,8 +1325,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       return;
     }
     const { doc: next, ids } = duplicateFixtures(currentDoc(), selection);
-    commit(next);
     setSelectionState(ids);
+    selectionRef.current = ids;
+    commit(next, {
+      action: ids.length > 1 ? `Duplicate ${ids.length} Fixtures` : "Duplicate Fixture",
+      category: "fixture",
+      selection: { fixtureIds: ids, areaId: null },
+    });
   }, [commit, currentDoc, selection]);
 
   const nudgeSelection = React.useCallback(
@@ -1044,6 +1340,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         return;
       }
       commit(nudgeFixtures(currentDoc(), selection, direction, step), {
+        action: selection.length > 1 ? `Nudge ${selection.length} Fixtures` : "Nudge Fixture",
+        category: "fixture",
         coalesceKey: `nudge:${selection.join(",")}:${direction}`,
       });
     },
@@ -1058,7 +1356,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       const before = currentDoc();
       const next = alignFixtures(before, selection, alignment);
       if (next !== before) {
-        commit(next);
+        commit(next, { action: `Align Fixtures (${alignment})`, category: "fixture" });
       }
     },
     [commit, currentDoc, selection],
@@ -1072,56 +1370,227 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       const before = currentDoc();
       const next = distributeFixtures(before, selection, distribution);
       if (next !== before) {
-        commit(next);
+        commit(next, { action: `Distribute Fixtures (${distribution})`, category: "fixture" });
       }
     },
     [commit, currentDoc, selection],
+  );
+
+  const resolveWattageVariantColors = React.useCallback(
+    (doc: EditorDoc, targetIds: readonly FixtureId[]): EditorDoc => {
+      let nextDoc = doc;
+      let nextModelColors = { ...(doc.modelColors ?? {}) };
+      const idSet = new Set(targetIds);
+
+      for (const f of doc.fixtures) {
+        if (!idSet.has(f.id)) continue;
+        const variantKey = getModelWattageKey(f);
+        const assigned = computeAutomaticFixtureColor({
+          targetPoint: { x: f.x, y: f.y },
+          existingFixtures: nextDoc.fixtures.filter((other) => other.id !== f.id),
+          modelKey: variantKey,
+          entry: f,
+          wattage: f.wattageLabel || f.wattage,
+          modelColors: nextModelColors,
+          projectFloors: projectFloorsRef.current,
+        });
+        nextModelColors = assigned.modelColors ?? nextModelColors;
+        nextDoc = updateFixture(nextDoc, f.id, {
+          color: assigned.hex,
+          paletteIndex: assigned.paletteIndex,
+          colorMode: "auto",
+        });
+      }
+
+      return {
+        ...nextDoc,
+        modelColors: nextModelColors,
+      };
+    },
+    [],
+  );
+
+  const propagateVariantColorsToProject = React.useCallback(
+    (variantUpdates: Readonly<Record<string, VariantColorUpdate>>, currentFloorDoc?: EditorDoc) => {
+      if (Object.keys(variantUpdates).length === 0) return;
+
+      const updatedRef = applyVariantColorMappingToOtherFloors(
+        projectFloorsRef.current,
+        floorId,
+        variantUpdates,
+      );
+      if (updatedRef.changed) {
+        projectFloorsRef.current = updatedRef.floors;
+      }
+
+      const nowIso = new Date().toISOString();
+      const nowTime = new Date(nowIso).getTime();
+      lastHydratedProjectTimeRef.current = Math.max(lastHydratedProjectTimeRef.current, nowTime);
+
+      updateProject(project.id, (current) => {
+        const res = applyVariantColorMappingToOtherFloors(
+          current.floors ?? [],
+          floorId,
+          variantUpdates,
+        );
+        const nextFloors = [...res.floors];
+        if (currentFloorDoc) {
+          const idx = nextFloors.findIndex((f) => f.id === floorId);
+          if (idx >= 0) {
+            nextFloors[idx] = persistFloor(
+              nextFloors[idx],
+              currentFloorDoc.fixtures,
+              currentFloorDoc.areas ?? [],
+              currentFloorDoc.background ?? backgroundMetaRef.current,
+              currentFloorDoc.modelColors,
+              currentFloorDoc.deletedFixtureIds,
+              currentFloorDoc.sheetOrientation,
+            );
+          }
+        }
+        if (!res.changed && !currentFloorDoc) return current;
+        return {
+          ...current,
+          updatedAt: nowIso,
+          floors: nextFloors,
+        };
+      });
+    },
+    [floorId, project.id],
+  );
+
+  const buildVariantColorUpdatesForTargets = React.useCallback(
+    (
+      doc: EditorDoc,
+      targetIds: readonly FixtureId[],
+      hex: string,
+      colorMode: "auto" | "manual",
+      explicitPaletteIndex?: number,
+    ): Record<string, VariantColorUpdate> => {
+      const paletteCol = findPaletteColorByHex(hex);
+      const idSet = new Set(targetIds);
+      const updates: Record<string, VariantColorUpdate> = {};
+      for (const f of doc.fixtures) {
+        if (!idSet.has(f.id)) continue;
+        const key = getModelWattageKey(f);
+        if (!key) continue;
+        updates[key] = {
+          hex,
+          paletteIndex:
+            explicitPaletteIndex ??
+            paletteCol?.index ??
+            doc.modelColors?.[key]?.paletteIndex ??
+            f.paletteIndex ??
+            0,
+          colorMode,
+        };
+      }
+      return updates;
+    },
+    [],
   );
 
   const updateFixtureProps = React.useCallback(
     (id: FixtureId, patch: Partial<Omit<FixtureInstance, "id">>, coalesceKey?: string) => {
       const patchWithMode: Partial<Omit<FixtureInstance, "id">> = { ...patch };
+      const paletteCol = patch.color ? findPaletteColorByHex(patch.color) : undefined;
       if (patch.color) {
         patchWithMode.colorMode = "manual";
-        const paletteCol = findPaletteColorByHex(patch.color);
         if (paletteCol) {
           patchWithMode.paletteIndex = paletteCol.index;
         }
       }
-      const updated = updateFixture(currentDoc(), id, patchWithMode);
-      commit(syncAreaColorsWithFixtures(updated), {
-        coalesceKey: coalesceKey ?? `props:${id}`,
+      let updated = updateFixture(currentDoc(), id, patchWithMode);
+      if ((patch.wattage !== undefined || patch.wattageLabel !== undefined) && !patch.color) {
+        updated = resolveWattageVariantColors(updated, [id]);
+      }
+      let finalDoc = syncAreaColorsWithFixtures(updated);
+      if (patch.color) {
+        const variantUpdates = buildVariantColorUpdatesForTargets(
+          updated,
+          [id],
+          patch.color,
+          "manual",
+          paletteCol?.index,
+        );
+        finalDoc = syncAreaColorsWithFixtures(applyVariantColorMappingToDoc(updated, variantUpdates));
+        propagateVariantColorsToProject(variantUpdates, finalDoc);
+      }
+      const desc = describeFixturePatch(patch, 1);
+      const nextSelection = selectionRef.current.includes(id)
+        ? selectionRef.current
+        : [...selectionRef.current, id];
+      selectionRef.current = nextSelection;
+      setSelectionState(nextSelection);
+      commit(finalDoc, {
+        action: desc.action,
+        category: desc.category,
+        coalesceKey,
+        selection: { fixtureIds: nextSelection, areaId: null },
       });
-      setSelectionState((current) => (current.includes(id) ? current : [...current, id]));
     },
-    [commit, currentDoc],
+    [
+      buildVariantColorUpdatesForTargets,
+      commit,
+      currentDoc,
+      propagateVariantColorsToProject,
+      resolveWattageVariantColors,
+    ],
   );
 
   const updateSelectionProps = React.useCallback(
-    (patch: Partial<Omit<FixtureInstance, "id">>) => {
+    (patch: Partial<Omit<FixtureInstance, "id">>, opts?: { coalesceKey?: string }) => {
       if (selection.length === 0) {
         return;
       }
       const patchWithMode: Partial<Omit<FixtureInstance, "id">> = { ...patch };
+      const paletteCol = patch.color ? findPaletteColorByHex(patch.color) : undefined;
       if (patch.color) {
         patchWithMode.colorMode = "manual";
-        const paletteCol = findPaletteColorByHex(patch.color);
         if (paletteCol) {
           patchWithMode.paletteIndex = paletteCol.index;
         }
       }
-      const updated = updateFixtures(currentDoc(), selection, patchWithMode);
-      commit(syncAreaColorsWithFixtures(updated), {
-        coalesceKey: `props:multi:${selection.join(",")}`,
+      let updated = updateFixtures(currentDoc(), selection, patchWithMode);
+      if ((patch.wattage !== undefined || patch.wattageLabel !== undefined) && !patch.color) {
+        updated = resolveWattageVariantColors(updated, selection);
+      }
+      let finalDoc = syncAreaColorsWithFixtures(updated);
+      if (patch.color) {
+        const variantUpdates = buildVariantColorUpdatesForTargets(
+          updated,
+          selection,
+          patch.color,
+          "manual",
+          paletteCol?.index,
+        );
+        finalDoc = syncAreaColorsWithFixtures(applyVariantColorMappingToDoc(updated, variantUpdates));
+        propagateVariantColorsToProject(variantUpdates, finalDoc);
+      }
+      const desc = describeFixturePatch(patch, selection.length);
+      commit(finalDoc, {
+        action: desc.action,
+        category: desc.category,
+        coalesceKey: opts?.coalesceKey,
       });
     },
-    [commit, currentDoc, selection],
+    [
+      buildVariantColorUpdatesForTargets,
+      commit,
+      currentDoc,
+      propagateVariantColorsToProject,
+      resolveWattageVariantColors,
+      selection,
+    ],
   );
 
   const rotateSelection = React.useCallback(
     (deltaDegrees: number) => {
       if (selection.length === 0) return;
-      commit(rotateFixtures(currentDoc(), selection, deltaDegrees));
+      commit(rotateFixtures(currentDoc(), selection, deltaDegrees), {
+        action: selection.length > 1 ? `Rotate ${selection.length} Fixtures` : "Rotate Fixture",
+        category: "fixture",
+      });
     },
     [commit, currentDoc, selection],
   );
@@ -1129,7 +1598,11 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const setSelectionRotation = React.useCallback(
     (degrees: number) => {
       if (selection.length === 0) return;
-      commit(setFixturesRotation(currentDoc(), selection, degrees));
+      commit(setFixturesRotation(currentDoc(), selection, degrees), {
+        action: selection.length > 1 ? `Rotate ${selection.length} Fixtures` : "Rotate Fixture",
+        category: "fixture",
+        coalesceKey: `fx-rot:${selection.join(",")}`,
+      });
     },
     [commit, currentDoc, selection],
   );
@@ -1137,7 +1610,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const scaleSelection = React.useCallback(
     (deltaFactor: number) => {
       if (selection.length === 0) return;
-      commit(scaleFixtures(currentDoc(), selection, deltaFactor));
+      commit(scaleFixtures(currentDoc(), selection, deltaFactor), {
+        action: selection.length > 1 ? `Resize ${selection.length} Fixtures` : "Resize Fixture",
+        category: "fixture",
+      });
     },
     [commit, currentDoc, selection],
   );
@@ -1145,7 +1621,11 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const setSelectionScale = React.useCallback(
     (scale: number) => {
       if (selection.length === 0) return;
-      commit(setFixturesScale(currentDoc(), selection, scale));
+      commit(setFixturesScale(currentDoc(), selection, scale), {
+        action: selection.length > 1 ? `Resize ${selection.length} Fixtures` : "Resize Fixture",
+        category: "fixture",
+        coalesceKey: `fx-scale:${selection.join(",")}`,
+      });
     },
     [commit, currentDoc, selection],
   );
@@ -1155,70 +1635,149 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       const current = currentDoc();
       const target = current.fixtures.find((f) => f.id === id);
       if (!target) return;
-      const modelKey = getModelKey(target);
+      const modelKey = getModelWattageKey(target);
+
+      const clearedModelColors = { ...(current.modelColors ?? {}) };
+      if (modelKey) delete clearedModelColors[modelKey];
+      const clearedProjectFloors = projectFloorsRef.current.map((fl) => {
+        const nextFloorModelColors = { ...(fl.modelColors ?? {}) };
+        if (modelKey) delete nextFloorModelColors[modelKey];
+        return {
+          fixtures: (fl.fixtures ?? []).filter((f) => !modelKey || getModelWattageKey(f) !== modelKey),
+          modelColors: nextFloorModelColors,
+        };
+      });
+
       const assigned = computeAutomaticFixtureColor({
         targetPoint: { x: target.x, y: target.y },
-        existingFixtures: current.fixtures.filter((f) => f.id !== id),
+        existingFixtures: current.fixtures.filter((f) =>
+          modelKey ? getModelWattageKey(f) !== modelKey : f.id !== id,
+        ),
         modelKey,
         entry: target,
-        modelColors: current.modelColors,
+        wattage: target.wattageLabel || target.wattage,
+        modelColors: clearedModelColors,
+        projectFloors: clearedProjectFloors,
       });
-      const updated = updateFixture(current, id, {
+
+      const nextDoc = updateFixture(current, id, {
         color: assigned.hex,
         colorMode: "auto",
         paletteIndex: assigned.paletteIndex,
       });
-      const nextDoc = {
-        ...updated,
-        modelColors: assigned.modelColors ?? current.modelColors,
-      };
-      commit(syncAreaColorsWithFixtures(nextDoc));
+      let syncedDoc: EditorDoc;
+      if (modelKey) {
+        const variantUpdates: Record<string, VariantColorUpdate> = {
+          [modelKey]: {
+            hex: assigned.hex,
+            paletteIndex: assigned.paletteIndex,
+            colorMode: "auto",
+          },
+        };
+        syncedDoc = syncAreaColorsWithFixtures(applyVariantColorMappingToDoc(nextDoc, variantUpdates));
+        propagateVariantColorsToProject(variantUpdates, syncedDoc);
+      } else {
+        syncedDoc = syncAreaColorsWithFixtures({
+          ...nextDoc,
+          modelColors: assigned.modelColors ?? current.modelColors,
+        });
+      }
+      commit(syncedDoc, {
+        action: "Reset Fixture Color",
+        category: "fixture",
+      });
     },
-    [commit, currentDoc],
+    [commit, currentDoc, propagateVariantColorsToProject],
   );
 
   /* ── Area Marking actions ────────────────────────────────────────────── */
 
   const addAreaAction = React.useCallback(
-    (area: AreaShape) => {
-      commit(addArea(currentDoc(), area));
+    (area: AreaShape, actionLabel?: string) => {
+      const desc = describeAreaMutation("create", area.type);
       setSelectedAreaId(area.id);
       setSelectionState([]);
+      selectedAreaIdRef.current = area.id;
+      selectionRef.current = [];
+      commit(addArea(currentDoc(), area), {
+        action: actionLabel ?? desc.action,
+        category: desc.category,
+        selection: { fixtureIds: [], areaId: area.id },
+      });
     },
     [commit, currentDoc],
   );
 
   const updateAreaAction = React.useCallback(
-    (id: string, patch: Partial<AreaShape>) => {
-      commit(updateArea(currentDoc(), id, patch));
+    (
+      id: string,
+      patch: Partial<AreaShape>,
+      opts?: { coalesceKey?: string; action?: string; category?: HistoryCategory },
+    ) => {
+      const cDoc = currentDoc();
+      const target = (cDoc.areas ?? []).find((a) => a.id === id);
+      const inferred = describeAreaMutation("update", target?.type, patch);
+      commit(updateArea(cDoc, id, patch), {
+        action: opts?.action ?? inferred.action,
+        category: opts?.category ?? inferred.category,
+        coalesceKey: opts?.coalesceKey,
+      });
     },
     [commit, currentDoc],
   );
 
   const deleteAreaAction = React.useCallback(
     (id: string) => {
-      commit(deleteArea(currentDoc(), id));
-      setSelectedAreaId((current) => (current === id ? null : current));
+      const cDoc = currentDoc();
+      const target = (cDoc.areas ?? []).find((a) => a.id === id);
+      const desc = describeAreaMutation("delete", target?.type);
+      const nextAreaId = selectedAreaIdRef.current === id ? null : selectedAreaIdRef.current;
+      selectedAreaIdRef.current = nextAreaId;
+      setSelectedAreaId(nextAreaId);
+      commit(deleteArea(cDoc, id), {
+        action: desc.action,
+        category: desc.category,
+        selection: { fixtureIds: selectionRef.current, areaId: nextAreaId },
+      });
     },
     [commit, currentDoc],
   );
 
   const rotateAreaAction = React.useCallback(
     (id: string, deltaDegrees: number) => {
-      commit(rotateAreaShape(currentDoc(), id, deltaDegrees));
+      const cDoc = currentDoc();
+      const target = (cDoc.areas ?? []).find((a) => a.id === id);
+      const desc = describeAreaMutation("rotate", target?.type);
+      commit(rotateAreaShape(cDoc, id, deltaDegrees), {
+        action: desc.action,
+        category: desc.category,
+      });
     },
     [commit, currentDoc],
   );
 
   const setAreaRotationAction = React.useCallback(
     (id: string, degrees: number) => {
-      commit(setAreaShapeRotation(currentDoc(), id, degrees));
+      const cDoc = currentDoc();
+      const target = (cDoc.areas ?? []).find((a) => a.id === id);
+      const desc = describeAreaMutation("rotate", target?.type);
+      commit(setAreaShapeRotation(cDoc, id, degrees), {
+        action: desc.action,
+        category: desc.category,
+        coalesceKey: `area-rot:${id}`,
+      });
     },
     [commit, currentDoc],
   );
 
   /* ── Line Tool Settings ──────────────────────────────────────────────── */
   const [activeLineThickness, setActiveLineThickness] = React.useState<number>(3);
+
+  /* ── Arrow Tool Settings ─────────────────────────────────────────────── */
+  const [activeArrowOpacity, setActiveArrowOpacity] = React.useState<number>(0.6);
+
+  /* ── Text Tool Settings ──────────────────────────────────────────────── */
+  const [activeFontSize, setActiveFontSize] = React.useState<number>(16);
 
   /* ── Corner Radius Active Defaults ───────────────────────────────────── */
   const [activeRectangleRadius, setActiveRectangleRadius] = React.useState<number>(0);
@@ -1233,6 +1792,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const [activePolygonRadius, setActivePolygonRadius] = React.useState<number>(0);
   const [activePolygonRadiusLinked, setActivePolygonRadiusLinked] =
     React.useState<boolean>(true);
+
+  /* ── Shape Fill Style Settings ────────────────────────────────────────── */
+  const [activeAreaFillStyle, setActiveAreaFillStyle] =
+    React.useState<"fill" | "outline" | "both">("fill");
 
   /* ── Clipboard (Copy / Paste) ────────────────────────────────────────── */
   const [clipboard, setClipboard] = React.useState<{
@@ -1315,15 +1878,25 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       fixtures: nextFixtures,
     };
 
-    commit(nextDoc);
+    const nextSelection = pastedAreaId
+      ? { fixtureIds: [] as FixtureId[], areaId: pastedAreaId }
+      : { fixtureIds: pastedFixtureIds, areaId: null as string | null };
 
-    if (pastedAreaId) {
-      setSelectedAreaId(pastedAreaId);
-      setSelectionState([]);
-    } else if (pastedFixtureIds.length > 0) {
-      setSelectionState(pastedFixtureIds);
-      setSelectedAreaId(null);
-    }
+    selectionRef.current = nextSelection.fixtureIds;
+    selectedAreaIdRef.current = nextSelection.areaId;
+    setSelectionState(nextSelection.fixtureIds);
+    setSelectedAreaId(nextSelection.areaId);
+
+    commit(nextDoc, {
+      action:
+        pastedFixtureIds.length > 0
+          ? pastedFixtureIds.length > 1
+            ? `Paste ${pastedFixtureIds.length} Fixtures`
+            : "Paste Fixture"
+          : "Paste Shape",
+      category: pastedFixtureIds.length > 0 ? "fixture" : "shape",
+      selection: nextSelection,
+    });
   }, [clipboard, currentDoc, commit]);
 
   /* ── Drawing Display Mode & Crop ─────────────────────────────────────── */
@@ -1343,10 +1916,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       };
       setBackgroundMeta(nextMeta);
       const activeDoc = currentDoc();
-      commit({
-        ...activeDoc,
-        background: nextMeta,
-      });
+      commit(
+        {
+          ...activeDoc,
+          background: nextMeta,
+        },
+        {
+          action: mode === "bw" ? "Switch Plan to B&W" : "Switch Plan to Color",
+          category: "plan",
+        },
+      );
     },
     [commit, currentDoc],
   );
@@ -1383,10 +1962,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       };
       setBackgroundMeta(nextMeta);
       const activeDoc = currentDoc();
-      commit({
-        ...activeDoc,
-        background: nextMeta,
-      });
+      commit(
+        {
+          ...activeDoc,
+          background: nextMeta,
+        },
+        {
+          action: "Crop Floor Plan",
+          category: "plan",
+        },
+      );
     },
     [commit, currentDoc, sheetOrientation],
   );
@@ -1401,55 +1986,14 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     };
     setBackgroundMeta(nextMeta);
     const activeDoc = currentDoc();
-    commit({
-      ...activeDoc,
-      background: nextMeta,
-    });
+    commit(
+      {
+        ...activeDoc,
+        background: nextMeta,
+      },
+      { action: "Reset Floor Plan Crop", category: "plan" },
+    );
   }, [commit, currentDoc]);
-
-  const syncHistoryToDocument = React.useCallback((targetDoc: EditorDoc) => {
-    if (targetDoc.background !== undefined) {
-      backgroundMetaRef.current = targetDoc.background;
-      setBackgroundMeta(targetDoc.background);
-    }
-    if (targetDoc.backgroundOpacity !== undefined) {
-      backgroundOpacityRef.current = targetDoc.backgroundOpacity;
-      setBackgroundOpacityState(targetDoc.backgroundOpacity);
-    }
-    if (targetDoc.sheetOrientation !== undefined) {
-      sheetOrientationRef.current = targetDoc.sheetOrientation;
-      setSheetOrientationState(targetDoc.sheetOrientation);
-      const container = containerSizeRef.current;
-      setViewportState(
-        fitViewport(
-          a3SheetSize(targetDoc.sheetOrientation),
-          container.width > 0 ? container : { width: 1200, height: 800 },
-        ),
-      );
-    }
-  }, []);
-
-  const undo = React.useCallback(() => {
-    liveDocRef.current = null;
-    setLiveDoc(null);
-    setHistory((current) => {
-      const next = undoHistory(current);
-      syncHistoryToDocument(next.present);
-      setSelectionState((sel) => pruneSelection(next.present, sel));
-      return next;
-    });
-  }, [syncHistoryToDocument]);
-
-  const redo = React.useCallback(() => {
-    liveDocRef.current = null;
-    setLiveDoc(null);
-    setHistory((current) => {
-      const next = redoHistory(current);
-      syncHistoryToDocument(next.present);
-      setSelectionState((sel) => pruneSelection(next.present, sel));
-      return next;
-    });
-  }, [syncHistoryToDocument]);
 
   /* ── Viewport ────────────────────────────────────────────────────────── */
 
@@ -1523,7 +2067,11 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           background: nextMeta,
           backgroundOpacity: displayVal,
         },
-        { coalesceKey: "floor:opacity" },
+        {
+          action: "Change Plan Opacity",
+          category: "plan",
+          coalesceKey: "floor:opacity",
+        },
       );
     },
     [commit, currentDoc],
@@ -1551,10 +2099,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         fitViewport(a3SheetSize(sheetOrientation), container.width > 0 ? container : DEFAULT_WORLD),
       );
       const activeDoc = currentDoc();
-      commit({
-        ...activeDoc,
-        background: nextMeta,
-      });
+      commit(
+        {
+          ...activeDoc,
+          background: nextMeta,
+        },
+        {
+          action: "Import Floor Plan",
+          category: "plan",
+        },
+      );
     },
     [backgroundOpacity, commit, currentDoc, sheetOrientation],
   );
@@ -1748,10 +2302,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     setCalibrating(false);
     setCalibrationPoints([]);
     const activeDoc = currentDoc();
-    commit({
-      ...activeDoc,
-      background: null,
-    });
+    commit(
+      {
+        ...activeDoc,
+        background: null,
+      },
+      { action: "Clear Floor Plan", category: "plan" },
+    );
   }, [backgroundMeta?.storagePath, commit, currentDoc, floorId]);
 
   // Restore drawing automatically on reload/refresh
@@ -1874,15 +2431,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       const orientation = docToPersist.sheetOrientation;
 
       const saved = lastSavedRef.current;
-      if (
-        !explicitDoc &&
-        fixtures === saved.fixtures &&
-        areas === saved.areas &&
-        meta === saved.meta &&
-        modelColors === saved.modelColors
-      ) {
+      if (!explicitDoc && isDocStateUnchanged(docToPersist, meta, saved)) {
         return;
       }
+
+      const nowIso = new Date().toISOString();
+      const nowTime = new Date(nowIso).getTime();
+      lastHydratedProjectTimeRef.current = Math.max(lastHydratedProjectTimeRef.current, nowTime);
 
       updateProject(project.id, (current) => {
         const floors = current.floors ?? [];
@@ -1903,12 +2458,74 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         nextFloors[index >= 0 ? index : nextFloors.length] = nextFloor;
         return {
           ...current,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
           floors: nextFloors,
         };
       });
       lastSavedRef.current = { fixtures, areas, meta, modelColors };
-      setSaveStatus("saved");
+      if (isCloudConfigured()) {
+        setSaveStatus("pending_sync");
+        void (async () => {
+          try {
+            const isAuth = await isUserAuthenticated();
+            if (!isAuth) {
+              setSaveMode("local");
+              setSaveError(null);
+              if (saveStatusRef.current === "pending_sync") {
+                setSaveStatus("saved");
+              }
+              return;
+            }
+
+            setSaveMode("cloud");
+            console.log(`[Autosave] Waiting for server confirmation on project ${project.id}...`);
+            await waitForPendingSync(project.id);
+            const pending = getPendingSyncProjectIds();
+            const syncStatus = getProjectSyncStatus(project.id);
+            console.log(`[Autosave] Cloud sync status resolved:`, {
+              projectId: project.id,
+              pending: Array.from(pending),
+              syncStatus,
+              currentSaveStatus: saveStatusRef.current,
+            });
+
+            if (syncStatus?.lastSyncedAt) {
+              lastHydratedProjectTimeRef.current = Math.max(
+                lastHydratedProjectTimeRef.current,
+                new Date(syncStatus.lastSyncedAt).getTime(),
+              );
+            }
+
+            // Strictly require server confirmation: if project is still in pendingSync, do NOT mark saved!
+            if (saveStatusRef.current === "unsaved" || saveStatusRef.current === "saving") {
+              return;
+            }
+
+            if (syncStatus.status === "error") {
+              setSaveStatus("error");
+              setSaveError(syncStatus.error ?? "Cloud sync failed");
+              console.error(`[Autosave] Cloud sync error for project ${project.id}:`, syncStatus.error);
+            } else if (!pending.has(project.id) && syncStatus.status === "synced") {
+              setSaveStatus("saved");
+              setSaveError(null);
+              console.log(`[Autosave] Server write confirmed! Status set to "saved" for project ${project.id}`);
+            } else {
+              setSaveStatus("pending_sync");
+              setSaveError(null);
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "Sync failed";
+            if (saveStatusRef.current !== "unsaved" && saveStatusRef.current !== "saving") {
+              setSaveStatus("error");
+              setSaveError(msg);
+            }
+          }
+        })();
+      } else {
+        setSaveMode("local");
+        setSaveError(null);
+        setSaveStatus("saved");
+      }
     },
     [project.id, floorId, floorName, backgroundMeta],
   );
@@ -1923,16 +2540,11 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       return;
     }
     const saved = lastSavedRef.current;
-    const areas = doc.areas ?? [];
-    if (
-      doc.fixtures === saved.fixtures &&
-      areas === saved.areas &&
-      backgroundMeta === saved.meta &&
-      doc.modelColors === saved.modelColors
-    ) {
+    if (isDocStateUnchanged(doc, backgroundMeta, saved)) {
       return;
     }
 
+    console.log(`[Autosave] Local document changes detected, scheduling autosave for project ${project.id}`);
     const markUnsaved = window.setTimeout(() => setSaveStatus("unsaved"), 0);
     const saveTimer = window.setTimeout(() => {
       setSaveStatus("saving");
@@ -1943,7 +2555,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       window.clearTimeout(markUnsaved);
       window.clearTimeout(saveTimer);
     };
-  }, [doc, liveDoc, backgroundMeta, flushSave]);
+  }, [doc, liveDoc, backgroundMeta, flushSave, project.id]);
 
   // Flush any pending unsaved changes immediately on unmount or beforeunload
   React.useEffect(() => {
@@ -1958,11 +2570,162 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     };
   }, [flushSave]);
 
+  // ── Multi-PC Realtime Hydration: Update editor when external project state arrives ──
+  React.useEffect(() => {
+    const currentFloor = project.floors?.find((f) => f.id === floorId);
+    if (!currentFloor) return;
+
+    const projTime = new Date(project.updatedAt || project.createdAt).getTime();
+    if (projTime <= lastHydratedProjectTimeRef.current) {
+      return;
+    }
+
+    // Only hydrate from cloud when user does NOT have active unsaved edits in progress
+    if (saveStatusRef.current === "unsaved" || saveStatusRef.current === "saving") {
+      lastHydratedProjectTimeRef.current = projTime;
+      return;
+    }
+
+    console.log(`[RealtimeHydration] Applying external cloud update for project ${project.id}, floor ${floorId} (timestamp: ${project.updatedAt})`);
+    const incomingFixtures = currentFloor.fixtures ?? [];
+    const incomingAreas = currentFloor.areas ?? [];
+    const incomingModelColors = currentFloor.modelColors ?? {};
+    const incomingOrientation = normalizeSheetOrientation(currentFloor.sheetOrientation);
+    const incomingBackground = currentFloor.background ?? null;
+
+    lastHydratedProjectTimeRef.current = projTime;
+    lastSavedRef.current = {
+      fixtures: incomingFixtures,
+      areas: incomingAreas,
+      meta: incomingBackground,
+      modelColors: incomingModelColors,
+    };
+
+    const baseExternal = committedDocRef.current;
+    const synced = editorHistoryManager.syncExternal(project.id, floorId, {
+      ...baseExternal,
+      fixtures: incomingFixtures,
+      areas: incomingAreas,
+      modelColors: incomingModelColors,
+      sheetOrientation: incomingOrientation,
+      background: incomingBackground ?? baseExternal.background,
+    });
+    if (synced) {
+      committedDocRef.current = getCurrentHistoryEntry(synced).snapshot;
+      latestDocRef.current = getCurrentHistoryEntry(synced).snapshot;
+      setTimeline(synced);
+    }
+
+    setSelectionState((sel) => sel.filter((id) => incomingFixtures.some((f) => f.id === id)));
+
+    // Live-reconcile background drawing if added, replaced, or deleted on another device
+    const currentMeta = backgroundMetaRef.current;
+    if (
+      isSameBackground(currentMeta, incomingBackground) &&
+      Boolean(currentMeta?.locked) !== Boolean(incomingBackground?.locked)
+    ) {
+      queueMicrotask(() => {
+        setBackgroundMeta(incomingBackground);
+      });
+    } else if (!isSameBackground(currentMeta, incomingBackground)) {
+      if (!incomingBackground) {
+        // Drawing deleted on another device
+        if (backgroundUrlRef.current) {
+          URL.revokeObjectURL(backgroundUrlRef.current);
+          backgroundUrlRef.current = null;
+        }
+        queueMicrotask(() => {
+          setBackgroundUrl(null);
+          setBackgroundMeta(null);
+          setCalibrating(false);
+          setCalibrationPoints([]);
+        });
+        void removeFloorDrawing(floorId);
+      } else {
+        // Drawing added or replaced on another device
+        const loadSeq = ++drawingHydrationSeqRef.current;
+        void (async () => {
+          try {
+            const hasActiveLocalEdits = () =>
+              (saveStatusRef.current as SaveStatus) === "unsaved" ||
+              (saveStatusRef.current as SaveStatus) === "saving";
+
+            const result = await loadFloorDrawing(
+              floorId,
+              incomingBackground.storagePath,
+              { forceCloud: Boolean(incomingBackground.storagePath) },
+            );
+            if (
+              !result ||
+              loadSeq !== drawingHydrationSeqRef.current ||
+              hasActiveLocalEdits()
+            ) {
+              return;
+            }
+
+            const blob = result.blob;
+            const isPdf =
+              blob.type === "application/pdf" ||
+              (blob.type === "" && incomingBackground.kind === "pdf");
+
+            if (isPdf) {
+              const pageToLoad = incomingBackground.page || 1;
+              const rendered = await renderPdfPage(blob, pageToLoad);
+              if (
+                loadSeq !== drawingHydrationSeqRef.current ||
+                hasActiveLocalEdits()
+              ) {
+                return;
+              }
+              if (backgroundUrlRef.current) {
+                URL.revokeObjectURL(backgroundUrlRef.current);
+              }
+              const url = URL.createObjectURL(rendered.blob);
+              backgroundUrlRef.current = url;
+              setBackgroundUrl(url);
+              setBackgroundMeta(incomingBackground);
+              lastSavedRef.current.meta = incomingBackground;
+            } else {
+              const url = URL.createObjectURL(blob);
+              const size = await readImageSize(url).catch(() => ({
+                width: incomingBackground.width || DEFAULT_WORLD.width,
+                height: incomingBackground.height || DEFAULT_WORLD.height,
+              }));
+              if (
+                loadSeq !== drawingHydrationSeqRef.current ||
+                hasActiveLocalEdits()
+              ) {
+                URL.revokeObjectURL(url);
+                return;
+              }
+              if (backgroundUrlRef.current) {
+                URL.revokeObjectURL(backgroundUrlRef.current);
+              }
+              backgroundUrlRef.current = url;
+              const finalMeta: FloorBackground = {
+                ...incomingBackground,
+                width: size.width,
+                height: size.height,
+              };
+              setBackgroundUrl(url);
+              setBackgroundMeta(finalMeta);
+              lastSavedRef.current.meta = finalMeta;
+            }
+          } catch (err) {
+            console.warn("Failed to live-hydrate background drawing from cloud:", err);
+          }
+        })();
+      }
+    }
+  }, [project, floorId]);
+
   return {
     doc,
     quantities,
-    undoAvailable: canUndo(history),
-    redoAvailable: canRedo(history),
+    undoAvailable: canUndoTimeline(timeline),
+    redoAvailable: canRedoTimeline(timeline),
+    historyEntries: timeline.entries,
+    historyIndex: timeline.currentIndex,
 
     selection,
     selectedFixtures,
@@ -2000,6 +2763,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     resetFixtureColorToAuto,
     undo,
     redo,
+    jumpToHistory,
 
     selectedAreaId,
     setSelectedAreaId,
@@ -2017,6 +2781,12 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     activeLineThickness,
     setActiveLineThickness,
 
+    activeArrowOpacity,
+    setActiveArrowOpacity,
+
+    activeFontSize,
+    setActiveFontSize,
+
     activeRectangleRadius,
     setActiveRectangleRadius,
     activeRectangleRadii,
@@ -2027,6 +2797,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     setActivePolygonRadius,
     activePolygonRadiusLinked,
     setActivePolygonRadiusLinked,
+
+    activeAreaFillStyle,
+    setActiveAreaFillStyle,
 
     drawingDisplayMode,
     grayscaleIntensity,
@@ -2088,6 +2861,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     toggleSnap,
 
     saveStatus,
+    saveMode,
+    saveError,
     flushAutosave: flushSave,
   };
 }

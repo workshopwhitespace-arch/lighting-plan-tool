@@ -247,7 +247,7 @@ describe("real-world scale calibration", () => {
 
 describe("sheet parsing and normalisation", () => {
   it("normalises orientation", () => {
-    expect(normalizeSheetOrientation("portrait")).toBe("portrait");
+    expect(normalizeSheetOrientation("portrait")).toBe("landscape");
     expect(normalizeSheetOrientation("landscape")).toBe("landscape");
     expect(normalizeSheetOrientation("nonsense")).toBe("landscape");
     expect(normalizeSheetOrientation(undefined)).toBe("landscape");

@@ -25,29 +25,37 @@ export interface PaletteColor {
  * Tested for colorblind distinguishability, softer aesthetic, and readability on white/light-grey linework.
  */
 export const FIXED_20_PALETTE: readonly PaletteColor[] = [
-  { index: 1, hex: "#E06D85", name: "Pastel Rose", darkText: false },
-  { index: 2, hex: "#E07A50", name: "Pastel Peach", darkText: false },
-  { index: 3, hex: "#E08C42", name: "Pastel Apricot", darkText: false },
-  { index: 4, hex: "#C89432", name: "Pastel Honey", darkText: false },
-  { index: 5, hex: "#82A066", name: "Pastel Sage", darkText: false },
-  { index: 6, hex: "#529F76", name: "Pastel Mint", darkText: false },
-  { index: 7, hex: "#449E8E", name: "Pastel Seafoam", darkText: false },
-  { index: 8, hex: "#4293A7", name: "Pastel Aqua", darkText: false },
-  { index: 9, hex: "#528EC7", name: "Pastel Sky Blue", darkText: false },
-  { index: 10, hex: "#637FD5", name: "Pastel Periwinkle", darkText: false },
-  { index: 11, hex: "#777DC8", name: "Pastel Indigo", darkText: false },
-  { index: 12, hex: "#9376D0", name: "Pastel Violet", darkText: false },
-  { index: 13, hex: "#B06EBC", name: "Pastel Orchid", darkText: false },
-  { index: 14, hex: "#C26D9B", name: "Pastel Mauve", darkText: false },
+  { index: 1, hex: "#82A066", name: "Pastel Sage", darkText: false },
+  { index: 2, hex: "#9376D0", name: "Pastel Violet", darkText: false },
+  { index: 3, hex: "#4A5868", name: "Pastel Muted Steel", darkText: false },
+  { index: 4, hex: "#777DC8", name: "Pastel Indigo", darkText: false },
+  { index: 5, hex: "#E06D85", name: "Pastel Rose", darkText: false },
+  { index: 6, hex: "#637FD5", name: "Pastel Periwinkle", darkText: false },
+  { index: 7, hex: "#C6625B", name: "Pastel Terracotta", darkText: false },
+  { index: 8, hex: "#528EC7", name: "Pastel Sky Blue", darkText: false },
+  { index: 9, hex: "#E07A50", name: "Pastel Peach", darkText: false },
+  { index: 10, hex: "#637586", name: "Pastel Cool Slate", darkText: false },
+  { index: 11, hex: "#C89432", name: "Pastel Honey", darkText: false },
+  { index: 12, hex: "#4293A7", name: "Pastel Aqua", darkText: false },
+  { index: 13, hex: "#C26D9B", name: "Pastel Mauve", darkText: false },
+  { index: 14, hex: "#449E8E", name: "Pastel Seafoam", darkText: false },
   { index: 15, hex: "#DC75A3", name: "Pastel Petal Pink", darkText: false },
-  { index: 16, hex: "#C6625B", name: "Pastel Terracotta", darkText: false },
-  { index: 17, hex: "#4F9077", name: "Pastel Forest Mint", darkText: false },
-  { index: 18, hex: "#7C7582", name: "Pastel Warm Taupe", darkText: false },
-  { index: 19, hex: "#637586", name: "Pastel Cool Slate", darkText: false },
-  { index: 20, hex: "#4A5868", name: "Pastel Muted Steel", darkText: false },
+  { index: 16, hex: "#7C7582", name: "Pastel Warm Taupe", darkText: false },
+  { index: 17, hex: "#E08C42", name: "Pastel Apricot", darkText: false },
+  { index: 18, hex: "#529F76", name: "Pastel Mint", darkText: false },
+  { index: 19, hex: "#B06EBC", name: "Pastel Orchid", darkText: false },
+  { index: 20, hex: "#4F9077", name: "Pastel Forest Mint", darkText: false },
 ] as const;
 
-export const DEFAULT_PALETTE_COLOR = FIXED_20_PALETTE[0]; // #E06D85 (Color 1: Pastel Rose)
+export const DEFAULT_PALETTE_COLOR = FIXED_20_PALETTE[0]; // #82A066 (Color 1: Pastel Sage)
+
+/**
+ * Display order 1..20 matches FIXED_20_PALETTE directly (4x5 high-contrast grid
+ * where Color 1..20 assignment sequence matches visual button labels 1..20).
+ */
+export const PALETTE_DISPLAY_ORDER = Array.from({ length: 20 }, (_, i) => i + 1) as readonly number[];
+
+export const BALANCED_20_PALETTE: readonly PaletteColor[] = FIXED_20_PALETTE;
 
 /** Finds a palette color by 1-based index (1-20) or fallback. */
 export function getPaletteColorByIndex(index: number): PaletteColor {
@@ -88,9 +96,22 @@ export interface AutoColorOptions {
   /** Stable model identifier (entry.id, fixture.typeId, or model) */
   modelKey?: string;
   /** Fixture catalog entry or fixture instance to determine modelKey from */
-  entry?: { id?: string; typeId?: string; model?: string } | null;
+  entry?: {
+    id?: string;
+    typeId?: string;
+    model?: string;
+    wattage?: number | null;
+    wattageLabel?: string;
+  } | null;
+  /** Explicit wattage variant (numeric wattage or wattageLabel) */
+  wattage?: number | string | null;
   /** Existing model-to-color assignments map for this floor/doc */
   modelColors?: ModelColorMap;
+  /** Optional project-wide floors to keep wattage-to-color mapping consistent across all floors */
+  projectFloors?: readonly {
+    fixtures?: readonly FixtureInstance[];
+    modelColors?: ModelColorMap;
+  }[];
 }
 
 export interface AssignedColorResult {
@@ -141,46 +162,83 @@ export function getModelKey(
 }
 
 /**
- * Resolves or reconstructs the model-to-color mapping for a floor or document.
- * Only models active on the floor (or all existing assignments if floor is empty) are retained.
+ * Resolves a stable model+wattage variant identifier for a fixture catalog entry or placed fixture instance.
+ * Different wattage variants of the same model produce distinct keys (e.g. "spark::12" vs "spark::18").
+ */
+export function getModelWattageKey(
+  item?: {
+    id?: string;
+    typeId?: string;
+    model?: string;
+    wattage?: number | null;
+    wattageLabel?: string;
+  } | string | null,
+  explicitWattage?: number | string | null,
+): string {
+  const base = getModelKey(item);
+  if (!base) return "";
+  if (base.includes("::")) return base;
+
+  let wattagePart = "";
+  if (
+    explicitWattage !== undefined &&
+    explicitWattage !== null &&
+    String(explicitWattage).trim() !== "" &&
+    String(explicitWattage).trim().replace(/\s*w$/i, "") !== "0"
+  ) {
+    wattagePart = String(explicitWattage).trim().replace(/\s*w$/i, "");
+  } else if (typeof item === "object" && item !== null) {
+    if (typeof item.wattageLabel === "string" && item.wattageLabel.trim()) {
+      const normalized = item.wattageLabel.trim().replace(/\s*w$/i, "");
+      if (normalized && normalized !== "0") {
+        wattagePart = normalized;
+      }
+    } else if (typeof item.wattage === "number" && !Number.isNaN(item.wattage) && item.wattage > 0) {
+      wattagePart = String(item.wattage);
+    }
+  }
+
+  return wattagePart ? `${base}::${wattagePart}` : base;
+}
+
+/**
+ * Resolves or reconstructs the model+wattage-to-color mapping for a floor or document.
+ * Preserves existing saved mappings (even if instances are temporarily deleted or
+ * changed to another wattage) so switching back restores the prior color cleanly.
  */
 export function resolveFloorModelColors(floorOrDoc: {
   fixtures?: readonly FixtureInstance[];
   modelColors?: ModelColorMap;
 }): ModelColorMap {
   const fixtures = floorOrDoc.fixtures ?? [];
-  const activeKeys = new Set(fixtures.map((f) => getModelKey(f)).filter(Boolean));
-
   const result: ModelColorMap = {};
 
-  // 1. Preserve existing assignments if active on floor or if floor is currently empty
+  // 1. Preserve existing saved mappings (normalizing paletteIndex from hex if needed)
   if (floorOrDoc.modelColors && typeof floorOrDoc.modelColors === "object") {
     for (const [key, val] of Object.entries(floorOrDoc.modelColors)) {
       if (val && typeof val.hex === "string" && typeof val.paletteIndex === "number") {
-        if (activeKeys.size === 0 || activeKeys.has(key)) {
-          result[key] = { hex: val.hex, paletteIndex: val.paletteIndex };
-        }
+        const hexMatch = findPaletteColorByHex(val.hex);
+        result[key] = {
+          hex: hexMatch ? hexMatch.hex : val.hex,
+          paletteIndex: hexMatch ? hexMatch.index : val.paletteIndex,
+        };
       }
     }
   }
 
-  // 2. Discover/reconstruct missing model assignments from existing fixtures on the floor
+  // 2. Discover/reconstruct missing Model+Wattage assignments from placed fixtures
   const sorted = [...fixtures].sort((a, b) => (a.creationIndex ?? 0) - (b.creationIndex ?? 0));
   for (const f of sorted) {
-    const key = getModelKey(f);
+    const key = getModelWattageKey(f);
     if (!key || result[key]) continue;
 
-    let idx = f.paletteIndex;
-    let hex = f.color;
-    if (typeof idx !== "number" || idx < 1 || idx > FIXED_20_PALETTE.length) {
-      const match = findPaletteColorByHex(hex);
-      if (match) {
-        idx = match.index;
-        hex = match.hex;
-      }
-    }
+    const hexMatch = findPaletteColorByHex(f.color);
+    const idx = hexMatch?.index ?? f.paletteIndex;
+    const hex = hexMatch ? hexMatch.hex : f.color;
     if (typeof idx === "number" && idx >= 1 && idx <= FIXED_20_PALETTE.length) {
       result[key] = { hex, paletteIndex: idx };
+    } else if (hex) {
+      result[key] = { hex, paletteIndex: 0 };
     }
   }
 
@@ -188,61 +246,82 @@ export function resolveFloorModelColors(floorOrDoc: {
 }
 
 /**
- * Deterministically assigns a model-based palette color for a fixture.
+ * Deterministically assigns a unique (Model + Wattage)-based palette color.
  *
  * Rules:
- * 1. Assign a color when a new distinct Fixture Model is first introduced on a floor.
- * 2. Every subsequent fixture instance of that same model must reuse its existing assigned color.
- * 3. When a different model is introduced, assign the next unused palette color (1..20).
- * 4. Do not assign colors based on instance count, position, proximity, random selection, or rendering order.
- * 5. Use a stable model identifier (entry.id or fixture.typeId, fallback to model), not editable display names.
- * 6. Different wattage variants of the same model must share the same color.
- * 7. Manually selected Drawing Colors (colorMode: "manual") must be preserved and never overwritten automatically.
- * 8. Deleting one instance must not change the color of other instances of that model.
- * 9. If all 20 colors are assigned to distinct models, show a clear warning rather than randomly reusing colors.
+ * 1. Assign colors sequentially starting from Color 1 (#82A066) for each new Model + Wattage variant.
+ * 2. Different wattage variants of the same model receive distinct palette colors (1..20).
+ * 3. Same Model + Wattage reuses its exact color across instances, floors, pages, and refreshes.
+ * 4. Changing wattage updates the fixture color and preserves previous variant mappings.
+ * 5. Manually selected Drawing Colors are preserved across edits, moves, duplicates, and saves.
+ * 6. If all 20 colors are assigned, wrap around deterministically with a warning.
  */
 export function computeAutomaticFixtureColor(options: AutoColorOptions): AssignedColorResult {
-  const { existingFixtures = [] } = options;
+  const { existingFixtures = [], projectFloors = [] } = options;
 
-  // Resolve current floor model color map
+  // Resolve current floor model+wattage color map (preserving saved entries)
   const currentModelColors = resolveFloorModelColors({
     fixtures: existingFixtures,
     modelColors: options.modelColors,
   });
 
-  const requestedKey =
-    options.modelKey?.trim() ||
-    getModelKey(options.entry) ||
-    "";
+  // Resolve project-wide assignments across all floors for cross-floor consistency
+  const projectWideColors: ModelColorMap = {};
+  for (const fl of projectFloors) {
+    const flMap = resolveFloorModelColors({
+      fixtures: fl.fixtures,
+      modelColors: fl.modelColors,
+    });
+    for (const [k, v] of Object.entries(flMap)) {
+      if (!projectWideColors[k]) {
+        projectWideColors[k] = v;
+      }
+    }
+  }
 
-  // RULE 2: If this model is already assigned a color on this floor, reuse it directly!
-  if (requestedKey && currentModelColors[requestedKey]) {
-    const existing = currentModelColors[requestedKey];
+  const rawRequested = options.modelKey?.trim() || "";
+  const requestedKey = rawRequested
+    ? rawRequested.includes("::")
+      ? rawRequested
+      : getModelWattageKey(
+          { id: rawRequested, model: rawRequested },
+          options.wattage ?? options.entry?.wattage ?? options.entry?.wattageLabel,
+        )
+    : getModelWattageKey(options.entry, options.wattage);
+
+  // RULE 2 & 3: If this Model + Wattage combination already has an assigned color, reuse it directly!
+  const existingOnFloor = requestedKey ? currentModelColors[requestedKey] : undefined;
+  const existingInProject = requestedKey ? projectWideColors[requestedKey] : undefined;
+  const existing = existingOnFloor ?? existingInProject;
+  if (requestedKey && existing) {
+    const nextMap: ModelColorMap = {
+      ...currentModelColors,
+      [requestedKey]: existing,
+    };
     return {
       hex: existing.hex,
       paletteIndex: existing.paletteIndex,
       colorMode: "auto",
       modelKey: requestedKey,
-      modelColors: currentModelColors,
+      modelColors: nextMap,
       isAllAssigned: false,
     };
   }
 
-  // Find all palette indices currently used by active models/fixtures on this floor
+  // Find all palette indices currently used by active models/fixtures on this floor and project
   const usedIndices = new Set<number>();
-  for (const m of Object.values(currentModelColors)) {
-    if (m.paletteIndex >= 1 && m.paletteIndex <= FIXED_20_PALETTE.length) {
-      usedIndices.add(m.paletteIndex);
+  for (const m of [...Object.values(currentModelColors), ...Object.values(projectWideColors)]) {
+    const match = findPaletteColorByHex(m.hex);
+    const idx = match?.index ?? m.paletteIndex;
+    if (idx >= 1 && idx <= FIXED_20_PALETTE.length) {
+      usedIndices.add(idx);
     }
   }
   for (const f of existingFixtures) {
-    if (typeof f.paletteIndex === "number" && f.paletteIndex >= 1 && f.paletteIndex <= FIXED_20_PALETTE.length) {
-      usedIndices.add(f.paletteIndex);
-    } else if (f.color) {
-      const match = findPaletteColorByHex(f.color);
-      if (match) {
-        usedIndices.add(match.index);
-      }
+    const match = f.color ? findPaletteColorByHex(f.color) : undefined;
+    const idx = match?.index ?? f.paletteIndex;
+    if (typeof idx === "number" && idx >= 1 && idx <= FIXED_20_PALETTE.length) {
+      usedIndices.add(idx);
     }
   }
 

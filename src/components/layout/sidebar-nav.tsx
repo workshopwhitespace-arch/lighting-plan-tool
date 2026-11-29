@@ -4,7 +4,9 @@ import { cn } from "@/lib/utils";
 import { NAV_SECTIONS, SETTINGS_NAV_ITEM } from "@/lib/navigation";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Suspense, type ComponentType } from "react";
+import { motion } from "framer-motion";
+import { Suspense, useId, type ComponentType } from "react";
+import { SPRING_SNAPPY } from "@/lib/animations";
 import {
   Tooltip,
   TooltipContent,
@@ -18,6 +20,7 @@ interface SidebarLinkProps {
   icon: ComponentType<{ className?: string }>;
   onNavigate?: () => void;
   collapsed?: boolean;
+  dotLayoutId?: string;
 }
 
 function SidebarLink({
@@ -26,6 +29,7 @@ function SidebarLink({
   icon: Icon,
   onNavigate,
   collapsed = false,
+  dotLayoutId = "sidebar-active-dot",
 }: SidebarLinkProps) {
   const pathname = usePathname();
   const isActive =
@@ -74,7 +78,9 @@ function SidebarLink({
       <Icon className="size-4 shrink-0" aria-hidden />
       <span className="truncate">{label}</span>
       {isActive ? (
-        <span
+        <motion.span
+          layoutId={dotLayoutId}
+          transition={SPRING_SNAPPY}
           className="ml-auto size-1.5 shrink-0 rounded-full bg-amber-500"
           aria-hidden
         />
@@ -96,6 +102,8 @@ export interface SidebarNavProps {
  * components requirement, see usePathname docs).
  */
 function SidebarNavLinks({ onNavigate, collapsed = false }: SidebarNavProps) {
+  const instanceId = useId();
+  const dotLayoutId = `sidebar-active-dot-${instanceId}`;
   return (
     <nav
       className={cn(
@@ -123,6 +131,7 @@ function SidebarNavLinks({ onNavigate, collapsed = false }: SidebarNavProps) {
               icon={item.icon}
               onNavigate={onNavigate}
               collapsed={collapsed}
+              dotLayoutId={dotLayoutId}
             />
           ))}
         </div>
@@ -139,6 +148,7 @@ function SidebarNavLinks({ onNavigate, collapsed = false }: SidebarNavProps) {
           icon={SETTINGS_NAV_ITEM.icon}
           onNavigate={onNavigate}
           collapsed={collapsed}
+          dotLayoutId={dotLayoutId}
         />
       </div>
     </nav>

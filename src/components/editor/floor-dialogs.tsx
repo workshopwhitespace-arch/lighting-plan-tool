@@ -49,14 +49,8 @@ function RenameFloorForm({
   const [isSaving, setIsSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
-  const canSubmit = name.trim().length > 0;
-
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canSubmit) {
-      setError("Floor name cannot be empty.");
-      return;
-    }
 
     setIsSaving(true);
     setError(null);
@@ -96,7 +90,6 @@ function RenameFloorForm({
           onChange={(e) => setName(e.target.value)}
           placeholder="e.g. Mezzanine, Level 2, Terrace"
           autoFocus
-          required
         />
       </div>
 
@@ -109,7 +102,7 @@ function RenameFloorForm({
         >
           Cancel
         </Button>
-        <Button type="submit" disabled={!canSubmit || isSaving}>
+        <Button type="submit" disabled={isSaving}>
           {isSaving ? (
             <>
               <Loader2Icon className="size-4 animate-spin" />

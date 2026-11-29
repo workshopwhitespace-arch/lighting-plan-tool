@@ -443,7 +443,12 @@ describe("Final Page Editor (Luminaire Schedule & Specifications)", () => {
       ],
     };
 
-    // Remove SPARK entry and add a new custom entry "AURA" (8W)
+    // Remove SPARK from floor plan and finalContent, and add a new custom entry "AURA" (8W)
+    if (mockProject.floors?.[0]) {
+      mockProject.floors[0].fixtures = mockProject.floors[0].fixtures.filter(
+        (f) => f.model !== "SPARK",
+      );
+    }
     finalContent.entries = [
       finalContent.entries[0],
       {

@@ -1,7 +1,9 @@
 "use client";
 
 import * as React from "react";
+import { motion } from "framer-motion";
 import { Button } from "@/components/ui/button";
+import { SPRING_SNAPPY } from "@/lib/animations";
 import {
   Dialog,
   DialogContent,
@@ -21,7 +23,7 @@ import {
 } from "@/components/ui/popover";
 import type { Project } from "@/lib/projects";
 import {
-  DEFAULT_LIBRARY_FIXTURES,
+  STARTER_FIXTURE_IDS,
   type FixtureLibraryEntry,
 } from "@/lib/fixtures/library";
 import {
@@ -32,14 +34,17 @@ import {
   createDefaultOption,
   createDefaultEntry,
   deriveEntryTitle,
+  deriveEntryWattage,
+  formatWattage,
   getFinalPageTemplates,
   saveFinalPageTemplate,
   deleteFinalPageTemplate,
   buildFinalPageContentFromProject,
   buildLegendItemsFromFinalContent,
+  CUSTOM_LEGEND_DEFINITIONS,
+  isCustomLegendItemEnabled,
 } from "@/lib/export/final-page-types";
 import { resolveLibraryEntryImageDataUrl } from "@/lib/export/fixture-image-resolver";
-import { SymbolShape } from "@/components/editor/fixture-symbol";
 import { FIXED_20_PALETTE } from "@/lib/editor/palette";
 import {
   useFixtureImages,
@@ -60,12 +65,11 @@ import {
   ImageIcon,
   PencilIcon,
   PlusIcon,
-  Redo2Icon,
   RotateCcwIcon,
   SaveIcon,
+  SearchIcon,
   SlidersHorizontalIcon,
   Trash2Icon,
-  Undo2Icon,
   UploadIcon,
   XIcon,
   ZoomInIcon,
@@ -80,6 +84,82 @@ export function generateOptionId(): string {
   return `opt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 }
 
+/**
+ * Returns only real, accessible, non-archived fixtures from the current library map,
+ * excluding built-in starter placeholders (e.g. DL-7W..TL-10W).
+ */
+export function getAccessibleLibraryFixtures(
+  libraryMap?: ReadonlyMap<string, FixtureLibraryEntry>,
+): FixtureLibraryEntry[] {
+  if (!libraryMap) return [];
+  const result: FixtureLibraryEntry[] = [];
+  for (const item of libraryMap.values()) {
+    if (item.isArchived) continue;
+    if (STARTER_FIXTURE_IDS.has(item.id)) continue;
+    result.push(item);
+  }
+  return result;
+}
+
+/**
+ * Computes sorted unique non-empty series present in the accessible library list.
+ */
+export function getAvailableFixtureSeries(
+  fixtures: readonly FixtureLibraryEntry[],
+): string[] {
+  const seriesSet = new Set<string>();
+  for (const item of fixtures) {
+    const trimmed = item.series?.trim();
+    if (trimmed) {
+      seriesSet.add(trimmed);
+    }
+  }
+  return Array.from(seriesSet).sort((a, b) =>
+    a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
+  );
+}
+
+/**
+ * Filters fixtures by both selected series and case-insensitive model/series search query.
+ */
+export function filterLibraryFixtures(
+  fixtures: readonly FixtureLibraryEntry[],
+  searchQuery: string,
+  selectedSeries: string,
+): FixtureLibraryEntry[] {
+  const q = searchQuery.trim().toLowerCase();
+  const hasSeriesFilter = selectedSeries && selectedSeries !== "all";
+  return fixtures.filter((item) => {
+    if (hasSeriesFilter && (item.series?.trim() ?? "") !== selectedSeries) {
+      return false;
+    }
+    if (q) {
+      const modelMatch = (item.model || "").toLowerCase().includes(q);
+      const seriesMatch = (item.series || "").toLowerCase().includes(q);
+      if (!modelMatch && !seriesMatch) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+/**
+ * Returns true if the given Final Page entry already includes an option matching this library fixture.
+ */
+export function isFixtureOptionInEntry(
+  entry: FinalPageEntry | undefined,
+  item: FixtureLibraryEntry,
+): boolean {
+  if (!entry) return false;
+  const modelLower = item.model.trim().toLowerCase();
+  return (entry.options ?? []).some((opt) =>
+    opt.libraryFixtureId
+      ? opt.libraryFixtureId === item.id
+      : (opt.name || "").trim().toLowerCase() === modelLower,
+  );
+}
+
 interface FinalPageEditorDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -87,6 +167,7 @@ interface FinalPageEditorDialogProps {
   libraryMap: ReadonlyMap<string, FixtureLibraryEntry>;
   initialContent: FinalPageContent;
   onApplyChanges: (content: FinalPageContent, andExportNow?: boolean) => void;
+  selectedFloorIds?: readonly string[];
 }
 
 export function FinalPageEditorDialog(props: FinalPageEditorDialogProps) {
@@ -98,31 +179,24 @@ export function FinalPageEditorDialog(props: FinalPageEditorDialogProps) {
 }
 
 function FinalPageEditorDialogInner({
-  open,
   onOpenChange,
   project,
   libraryMap,
   initialContent,
   onApplyChanges,
+  selectedFloorIds,
 }: FinalPageEditorDialogProps) {
   const { images: localImages } = useFixtureImages();
 
-  // History stack for Undo/Redo (stored as a single state to prevent desynchronization)
-  const [historyState, setHistoryState] = React.useState<{
-    history: FinalPageContent[];
-    index: number;
-  }>(() => ({
-    history: [JSON.parse(JSON.stringify(initialContent))],
-    index: 0,
-  }));
-
-  // Active document
-  const content = historyState.history[historyState.index] ?? initialContent;
+  // Active document state
+  const [content, setContent] = React.useState<FinalPageContent>(() =>
+    JSON.parse(JSON.stringify(initialContent)),
+  );
 
   // Real-time Fixture Legend synchronization (matching exact PDF layout and rendering rules)
   const legendItems = React.useMemo(
-    () => buildLegendItemsFromFinalContent(content, project, undefined, libraryMap),
-    [content, project, libraryMap],
+    () => buildLegendItemsFromFinalContent(content, project, undefined, libraryMap, selectedFloorIds),
+    [content, project, libraryMap, selectedFloorIds],
   );
 
   const getEffectiveOptionImageUrl = React.useCallback(
@@ -155,22 +229,32 @@ function FinalPageEditorDialogInner({
     [localImages, libraryMap],
   );
 
-  const canUndo = historyState.index > 0;
-  const canRedo = historyState.index < historyState.history.length - 1;
+  const handleApply = React.useCallback(
+    (andExportNow: boolean) => {
+      const enrichedContent: FinalPageContent = {
+        ...content,
+        entries: content.entries.map((entry) => ({
+          ...entry,
+          options: (entry.options ?? []).map((opt, optIdx) => {
+            const isParentDuplicate =
+              optIdx > 0 &&
+              opt.imageDataUrl &&
+              opt.imageDataUrl === (entry.options ?? [])[0]?.imageDataUrl &&
+              opt.name?.trim().toLowerCase() !== (entry.options ?? [])[0]?.name?.trim().toLowerCase();
 
-  const undo = React.useCallback(() => {
-    setHistoryState((prev) => {
-      if (prev.index <= 0) return prev;
-      return { ...prev, index: prev.index - 1 };
-    });
-  }, []);
-
-  const redo = React.useCallback(() => {
-    setHistoryState((prev) => {
-      if (prev.index >= prev.history.length - 1) return prev;
-      return { ...prev, index: prev.index + 1 };
-    });
-  }, []);
+            const existingImg = isParentDuplicate ? null : opt.imageDataUrl;
+            const effectiveImg = existingImg || getEffectiveOptionImageUrl(opt);
+            return {
+              ...opt,
+              imageDataUrl: effectiveImg || null,
+            };
+          }),
+        })),
+      };
+      onApplyChanges(enrichedContent, andExportNow);
+    },
+    [content, getEffectiveOptionImageUrl, onApplyChanges],
+  );
 
   const commit = React.useCallback(
     (
@@ -178,52 +262,16 @@ function FinalPageEditorDialogInner({
         | FinalPageContent
         | ((prev: FinalPageContent) => FinalPageContent),
     ) => {
-      setHistoryState((prevState) => {
-        const current = prevState.history[prevState.index] ?? initialContent;
+      setContent((prev) => {
         const next =
           typeof nextOrUpdater === "function"
-            ? nextOrUpdater(current)
+            ? nextOrUpdater(prev)
             : nextOrUpdater;
-        const truncated = prevState.history.slice(0, prevState.index + 1);
-        return {
-          history: [...truncated, JSON.parse(JSON.stringify(next))],
-          index: truncated.length,
-        };
+        return JSON.parse(JSON.stringify(next));
       });
     },
-    [initialContent],
+    [],
   );
-
-  // Global Keyboard shortcuts (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y)
-  React.useEffect(() => {
-    if (!open) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      if (
-        target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA")
-      ) {
-        return;
-      }
-      const mod = e.ctrlKey || e.metaKey;
-      if (mod) {
-        const key = e.key.toLowerCase();
-        if (key === "z") {
-          e.preventDefault();
-          if (e.shiftKey) {
-            redo();
-          } else {
-            undo();
-          }
-        } else if (key === "y") {
-          e.preventDefault();
-          redo();
-        }
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, undo, redo]);
 
   // Responsive mobile/tablet view tab ("form" or "preview")
   const [mobileTab, setMobileTab] = React.useState<"form" | "preview">("form");
@@ -236,23 +284,46 @@ function FinalPageEditorDialogInner({
     setZoom((z) => Math.max(0.5, Math.round((z - 0.15) * 100) / 100));
   const resetZoom = () => setZoom(1.0);
 
-  // Effective library list ensuring default fixtures are always selectable
-  const effectiveLibraryList = React.useMemo(() => {
-    const map = new Map<string, FixtureLibraryEntry>();
-    for (const item of DEFAULT_LIBRARY_FIXTURES) {
-      map.set(item.id, item);
-    }
-    if (libraryMap) {
-      for (const [id, item] of libraryMap.entries()) {
-        map.set(id, item);
-      }
-    }
-    return Array.from(map.values());
-  }, [libraryMap]);
+  // Accessible Fixture Library entries only (no starter/demo placeholder entries)
+  const effectiveLibraryList = React.useMemo(
+    () => getAccessibleLibraryFixtures(libraryMap),
+    [libraryMap],
+  );
 
   // Library picker modal state supporting both add and replace
   const [libraryTarget, setLibraryTarget] =
     React.useState<LibraryPickerTarget | null>(null);
+  const [librarySearchQuery, setLibrarySearchQuery] = React.useState("");
+  const [librarySeriesFilter, setLibrarySeriesFilter] = React.useState("all");
+
+  const openLibraryPicker = (target: LibraryPickerTarget) => {
+    setLibrarySearchQuery("");
+    setLibrarySeriesFilter("all");
+    setLibraryTarget(target);
+  };
+
+  const availableLibrarySeries = React.useMemo(
+    () => getAvailableFixtureSeries(effectiveLibraryList),
+    [effectiveLibraryList],
+  );
+
+  const filteredLibraryList = React.useMemo(
+    () =>
+      filterLibraryFixtures(
+        effectiveLibraryList,
+        librarySearchQuery,
+        librarySeriesFilter,
+      ),
+    [effectiveLibraryList, librarySearchQuery, librarySeriesFilter],
+  );
+
+  const activePickerEntry = React.useMemo(
+    () =>
+      libraryTarget
+        ? content.entries.find((e) => e.id === libraryTarget.entryId)
+        : undefined,
+    [libraryTarget, content.entries],
+  );
 
   // Upload file input ref
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -295,7 +366,10 @@ function FinalPageEditorDialogInner({
     commit((prev) => {
       const nextIdx = prev.entries.length;
       const paletteColor = FIXED_20_PALETTE[nextIdx % FIXED_20_PALETTE.length].hex;
-      const newEntry = createDefaultEntry(nextIdx + 1, "New Fixture", paletteColor);
+      const newEntry: FinalPageEntry = {
+        ...createDefaultEntry(nextIdx + 1, "New Fixture", paletteColor),
+        isManualEntry: true,
+      };
       return {
         ...prev,
         entries: [...prev.entries, newEntry],
@@ -311,15 +385,18 @@ function FinalPageEditorDialogInner({
         const defaultName = `OPTION ${String.fromCharCode(65 + optionIndex)}`;
         const newOption = createDefaultOption(
           defaultName,
-          entry.wattage || "7W",
+          "",
+          null,
           entry.color,
           entry.symbol,
         );
+        newOption.quantity = entry.quantity;
         const nextOptions = [...(entry.options ?? []), newOption];
         return {
           ...entry,
           options: nextOptions,
           title: entry.customTitle ? entry.title : deriveEntryTitle(nextOptions),
+          wattage: entry.customWattage ? entry.wattage : deriveEntryWattage(nextOptions, entry.wattage),
         };
       });
       return { ...prev, entries: nextEntries };
@@ -341,6 +418,7 @@ function FinalPageEditorDialogInner({
           ...entry,
           options: nextOptions,
           title: entry.customTitle ? entry.title : deriveEntryTitle(nextOptions),
+          wattage: entry.customWattage ? entry.wattage : deriveEntryWattage(nextOptions, entry.wattage),
         };
       });
       return { ...prev, entries: nextEntries };
@@ -366,6 +444,7 @@ function FinalPageEditorDialogInner({
           ...entry,
           options: nextOptions,
           title: entry.customTitle ? entry.title : deriveEntryTitle(nextOptions),
+          wattage: entry.customWattage ? entry.wattage : deriveEntryWattage(nextOptions, entry.wattage),
         };
       });
       return { ...prev, entries: nextEntries };
@@ -382,6 +461,7 @@ function FinalPageEditorDialogInner({
           ...entry,
           options: nextOptions,
           title: entry.customTitle ? entry.title : deriveEntryTitle(nextOptions),
+          wattage: entry.customWattage ? entry.wattage : deriveEntryWattage(nextOptions, entry.wattage),
         };
       });
       return { ...prev, entries: nextEntries };
@@ -479,28 +559,49 @@ function FinalPageEditorDialogInner({
   const handleSelectFromLibrary = (entry: FixtureLibraryEntry) => {
     if (!libraryTarget) return;
     const currentTarget = libraryTarget;
+    if (
+      currentTarget.mode === "add" &&
+      isFixtureOptionInEntry(activePickerEntry, entry)
+    ) {
+      setLibraryTarget(null);
+      return;
+    }
     setLibraryTarget(null);
 
-    // Look for existing drawing color assigned to this model in project
+    // Look for existing drawing color and actual instance wattage assigned to this model in project
     let assignedColor: string | undefined = undefined;
+    let placedWattage: string | undefined = undefined;
+    let hasPlacedInstance = false;
     for (const fl of project.floors ?? []) {
-      if (fl.modelColors?.[entry.model]?.hex) {
+      if (!assignedColor && fl.modelColors?.[entry.model]?.hex) {
         assignedColor = fl.modelColors[entry.model].hex;
-        break;
       }
       const match = fl.fixtures?.find(
         (f) =>
           f.model?.toLowerCase() === entry.model.toLowerCase() ||
           f.typeId === entry.id,
       );
-      if (match?.color) {
-        assignedColor = match.color;
+      if (match) {
+        hasPlacedInstance = true;
+        if (!assignedColor && match.color) {
+          assignedColor = match.color;
+        }
+        placedWattage = formatWattage(match.wattageLabel) || formatWattage(match.wattage);
         break;
       }
     }
 
     const createdOptId = generateOptionId();
-    const optWattage = entry.wattages?.[0] ? `${entry.wattages[0]}W` : undefined;
+    // Use actual placed fixture instance wattage when placed; never override unassigned wattage with unrelated library default
+    const optWattage = hasPlacedInstance
+      ? (placedWattage || undefined)
+      : (formatWattage(entry.wattages?.[0]) || undefined);
+
+    const immediateImageUrl =
+      localImages.get(entry.id) ||
+      localImages.get(entry.model) ||
+      resolveFixtureImageUrl(entry, localImages) ||
+      null;
 
     commit((prev) => {
       const nextEntries = prev.entries.map((parent) => {
@@ -515,10 +616,11 @@ function FinalPageEditorDialogInner({
             id: createdOptId,
             name: entry.model || `OPTION ${letter}`,
             libraryFixtureId: entry.id,
-            imageDataUrl: null,
+            imageDataUrl: immediateImageUrl,
             series: entry.series,
             description: entry.description,
-            wattage: optWattage || parent.wattage || "7W",
+            wattage: optWattage || "",
+            quantity: parent.quantity,
             color: assignedColor || parent.color,
             symbol: entry.symbol || parent.symbol,
           };
@@ -530,9 +632,10 @@ function FinalPageEditorDialogInner({
               ...opt,
               name: entry.model,
               libraryFixtureId: entry.id,
+              imageDataUrl: immediateImageUrl || null,
               series: entry.series,
               description: entry.description,
-              wattage: optWattage || opt.wattage || parent.wattage,
+              wattage: optWattage || opt.wattage || "",
               color: assignedColor || opt.color || parent.color,
               symbol: entry.symbol || opt.symbol || parent.symbol,
             };
@@ -551,10 +654,9 @@ function FinalPageEditorDialogInner({
           color: isFirst && assignedColor ? assignedColor : parent.color,
           symbol: isFirst && entry.symbol ? entry.symbol : parent.symbol,
           description: parent.description || entry.description,
-          wattage:
-            isFirst && optWattage
-              ? optWattage
-              : parent.wattage || optWattage || "7W",
+          wattage: parent.customWattage
+            ? parent.wattage
+            : deriveEntryWattage(nextOptions, optWattage || parent.wattage),
         };
       });
 
@@ -608,7 +710,9 @@ function FinalPageEditorDialogInner({
   };
 
   const handleResetToDefaults = async () => {
-    const def = await buildFinalPageContentFromProject(project, libraryMap);
+    const def = await buildFinalPageContentFromProject(project, libraryMap, {
+      selectedFloorIds,
+    });
     commit(def);
   };
 
@@ -652,33 +756,8 @@ function FinalPageEditorDialogInner({
             </div>
           </div>
 
-          {/* Top Right Quick Controls: Undo, Redo, Close */}
+          {/* Top Right Quick Controls: Close */}
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-            <div className="flex items-center gap-0.5 bg-background border border-border/70 rounded-lg p-0.5 shadow-2xs">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                disabled={!canUndo}
-                onClick={undo}
-                title="Undo (Ctrl+Z)"
-                className="size-7 sm:size-7.5 rounded-md text-muted-foreground hover:text-foreground"
-              >
-                <Undo2Icon className="size-3.5 sm:size-4" />
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                disabled={!canRedo}
-                onClick={redo}
-                title="Redo (Ctrl+Shift+Z / Ctrl+Y)"
-                className="size-7 sm:size-7.5 rounded-md text-muted-foreground hover:text-foreground"
-              >
-                <Redo2Icon className="size-3.5 sm:size-4" />
-              </Button>
-            </div>
-
             <Button
               type="button"
               variant="ghost"
@@ -699,32 +778,47 @@ function FinalPageEditorDialogInner({
             <button
               type="button"
               onClick={() => setMobileTab("form")}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-all flex items-center gap-1.5 ${
-                mobileTab === "form"
-                  ? "bg-background text-foreground shadow-2xs"
+              className={`relative px-3 py-1 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 ${mobileTab === "form"
+                  ? "text-foreground"
                   : "text-muted-foreground hover:text-foreground"
-              }`}
+                }`}
             >
-              <PencilIcon className="size-3" /> Edit Entries ({content.entries.length})
+              {mobileTab === "form" && (
+                <motion.span
+                  layoutId="final-page-mobile-tab-bg"
+                  transition={SPRING_SNAPPY}
+                  className="absolute inset-0 rounded-md bg-background shadow-2xs"
+                />
+              )}
+              <span className="relative z-10 flex items-center gap-1.5">
+                <PencilIcon className="size-3" /> Edit Entries ({content.entries.length})
+              </span>
             </button>
             <button
               type="button"
               onClick={() => setMobileTab("preview")}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-all flex items-center gap-1.5 ${
-                mobileTab === "preview"
-                  ? "bg-background text-foreground shadow-2xs"
+              className={`relative px-3 py-1 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 ${mobileTab === "preview"
+                  ? "text-foreground"
                   : "text-muted-foreground hover:text-foreground"
-              }`}
+                }`}
             >
-              <EyeIcon className="size-3" /> Sheet Preview
+              {mobileTab === "preview" && (
+                <motion.span
+                  layoutId="final-page-mobile-tab-bg"
+                  transition={SPRING_SNAPPY}
+                  className="absolute inset-0 rounded-md bg-background shadow-2xs"
+                />
+              )}
+              <span className="relative z-10 flex items-center gap-1.5">
+                <EyeIcon className="size-3" /> Sheet Preview
+              </span>
             </button>
           </div>
 
           {/* Zoom Controls */}
           <div
-            className={`items-center gap-1 bg-background border border-border/70 rounded-lg p-0.5 shadow-2xs ${
-              mobileTab === "preview" ? "flex" : "hidden lg:flex"
-            }`}
+            className={`items-center gap-1 bg-background border border-border/70 rounded-lg p-0.5 shadow-2xs ${mobileTab === "preview" ? "flex" : "hidden lg:flex"
+              }`}
           >
             <Button
               type="button"
@@ -841,7 +935,7 @@ function FinalPageEditorDialogInner({
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => onApplyChanges(content, false)}
+                onClick={() => handleApply(false)}
                 className="h-7.5 px-3 text-xs font-medium"
               >
                 Apply Changes
@@ -850,7 +944,7 @@ function FinalPageEditorDialogInner({
               <Button
                 type="button"
                 size="sm"
-                onClick={() => onApplyChanges(content, true)}
+                onClick={() => handleApply(true)}
                 className="h-7.5 px-3 text-xs font-medium bg-amber-500 hover:bg-amber-600 text-white shadow-2xs gap-1.5"
               >
                 <CheckIcon className="size-3.5" /> Generate Final PDF
@@ -864,9 +958,8 @@ function FinalPageEditorDialogInner({
       <div className="flex-1 flex flex-row min-h-0 overflow-hidden relative">
         {/* Left Panel: Structured Controls for Entries & Options */}
         <div
-          className={`border-r border-border/80 flex flex-col min-h-0 bg-muted/10 shrink-0 ${
-            mobileTab === "form" ? "flex-1 w-full" : "hidden"
-          } lg:flex lg:flex-initial lg:w-[450px] xl:w-[490px]`}
+          className={`border-r border-border/80 flex flex-col min-h-0 bg-muted/10 shrink-0 ${mobileTab === "form" ? "flex-1 w-full" : "hidden"
+            } lg:flex lg:flex-initial lg:w-[450px] xl:w-[490px]`}
         >
           {/* Panel Toolbar */}
           <div className="p-3 sm:p-3.5 border-b border-border/60 flex flex-wrap items-center justify-between gap-2 bg-card shrink-0">
@@ -897,33 +990,60 @@ function FinalPageEditorDialogInner({
 
           {/* Scrollable controls list */}
           <div className="flex-1 overflow-y-auto p-3 sm:p-4 flex flex-col gap-3.5">
-            {/* Page Title & Subtitle Card */}
-            <div className="p-3 sm:p-3.5 rounded-xl border border-border/80 bg-card flex flex-col gap-2.5 shadow-2xs">
-              <div className="flex flex-col gap-1">
-                <Label className="text-[11px] font-semibold text-foreground">
-                  Page Title
-                </Label>
-                <Input
-                  value={content.title}
-                  onChange={(e) =>
-                    commit({ ...content, title: e.target.value })
-                  }
-                  className="h-8 text-xs font-bold"
-                  placeholder="LIGHTING FIXTURE DETAIL"
-                />
+            {/* Fixture Legend Settings Card */}
+            <div
+              data-testid="fixture-legend-settings"
+              className="p-3 sm:p-3.5 rounded-xl border border-border/80 bg-card flex flex-col gap-2.5 shadow-2xs"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                  <SlidersHorizontalIcon className="size-3.5 text-amber-500" />
+                  Fixture Legend Settings
+                </span>
+                <span className="text-[10px] text-muted-foreground font-mono">
+                  Custom Legend Items
+                </span>
               </div>
-              <div className="flex flex-col gap-1">
-                <Label className="text-[11px] font-medium text-muted-foreground">
-                  Subtitle
-                </Label>
-                <Input
-                  value={content.subtitle || ""}
-                  onChange={(e) =>
-                    commit({ ...content, subtitle: e.target.value })
-                  }
-                  className="h-8 text-xs"
-                  placeholder="Project Name / Lighting Specification Schedule"
-                />
+              <div className="flex flex-col gap-1 pt-1 border-t border-border/50">
+                {CUSTOM_LEGEND_DEFINITIONS.map((def) => {
+                  const isChecked = isCustomLegendItemEnabled(
+                    content.customLegend,
+                    def.id,
+                  );
+                  return (
+                    <label
+                      key={def.id}
+                      data-testid={`custom-legend-toggle-${def.id}`}
+                      className="flex items-center gap-2.5 cursor-pointer select-none py-1.5 px-2 rounded-md hover:bg-muted/50 transition-colors"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          commit((prev) => ({
+                            ...prev,
+                            customLegend: {
+                              ...prev.customLegend,
+                              [def.id]: checked,
+                            },
+                          }));
+                        }}
+                        className="size-3.5 rounded border-slate-300 text-amber-600 focus:ring-amber-500 cursor-pointer"
+                      />
+                      <div className="flex items-center gap-2.5 flex-1 min-w-0">
+                        {/* Short horizontal line using exact specified color */}
+                        <span
+                          className="inline-block w-5 h-[3px] rounded-none shrink-0"
+                          style={{ backgroundColor: def.color }}
+                        />
+                        <span className="font-bold text-[11px] text-slate-800 tracking-wide truncate">
+                          {def.label}
+                        </span>
+                      </div>
+                    </label>
+                  );
+                })}
               </div>
             </div>
 
@@ -1007,7 +1127,7 @@ function FinalPageEditorDialogInner({
                         size="sm"
                         variant="ghost"
                         onClick={() =>
-                          setLibraryTarget({ mode: "add", entryId: entry.id })
+                          openLibraryPicker({ mode: "add", entryId: entry.id })
                         }
                         className="h-6 px-2 text-[11px] text-amber-600 hover:text-amber-700 font-semibold gap-1 hover:bg-amber-500/10 rounded"
                       >
@@ -1121,7 +1241,7 @@ function FinalPageEditorDialogInner({
                               variant="outline"
                               size="sm"
                               onClick={() =>
-                                setLibraryTarget({
+                                openLibraryPicker({
                                   mode: "replace",
                                   entryId: entry.id,
                                   optionId: opt.id,
@@ -1172,8 +1292,8 @@ function FinalPageEditorDialogInner({
                   </div>
                 </div>
 
-                {/* Specifications Grid: Wattage, Finish, CCT, Quantity */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-border/50">
+                {/* Specifications Grid: Wattage, Quantity */}
+                <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-border/50">
                   <div className="flex flex-col gap-1 min-w-0">
                     <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                       Wattage
@@ -1184,6 +1304,7 @@ function FinalPageEditorDialogInner({
                         updateEntry(entry.id, (prev) => ({
                           ...prev,
                           wattage: e.target.value,
+                          customWattage: true,
                         }))
                       }
                       className="h-7 sm:h-7.5 text-xs px-2 bg-background font-medium rounded border border-border"
@@ -1192,46 +1313,15 @@ function FinalPageEditorDialogInner({
                   </div>
                   <div className="flex flex-col gap-1 min-w-0">
                     <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      Finish
-                    </span>
-                    <Input
-                      value={entry.finish || ""}
-                      onChange={(e) =>
-                        updateEntry(entry.id, (prev) => ({
-                          ...prev,
-                          finish: e.target.value,
-                        }))
-                      }
-                      className="h-7 sm:h-7.5 text-xs px-2 bg-background font-medium rounded border border-border"
-                      placeholder="White"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1 min-w-0">
-                    <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      CCT
-                    </span>
-                    <Input
-                      value={entry.cct || ""}
-                      onChange={(e) =>
-                        updateEntry(entry.id, (prev) => ({
-                          ...prev,
-                          cct: e.target.value,
-                        }))
-                      }
-                      className="h-7 sm:h-7.5 text-xs px-2 bg-background font-medium rounded border border-border"
-                      placeholder="3000K"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1 min-w-0">
-                    <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                       Quantity
                     </span>
                     <Input
-                      value={String(entry.quantity)}
+                      value={String(entry.quantity ?? "")}
                       onChange={(e) =>
                         updateEntry(entry.id, (prev) => ({
                           ...prev,
                           quantity: e.target.value,
+                          customQuantity: true,
                         }))
                       }
                       className="h-7 sm:h-7.5 text-xs px-2 bg-background font-bold rounded border border-border"
@@ -1277,11 +1367,10 @@ function FinalPageEditorDialogInner({
                                 txt.fontWeight === "bold" ? "normal" : "bold",
                             })
                           }
-                          className={`size-6.5 rounded border text-[11px] font-bold ${
-                            txt.fontWeight === "bold"
+                          className={`size-6.5 rounded border text-[11px] font-bold ${txt.fontWeight === "bold"
                               ? "bg-amber-500 text-white border-amber-500"
                               : "bg-background border-border text-foreground"
-                          }`}
+                            }`}
                         >
                           B
                         </button>
@@ -1314,9 +1403,8 @@ function FinalPageEditorDialogInner({
 
         {/* Right Panel: Live WYSIWYG Page Preview */}
         <div
-          className={`flex-1 bg-muted/40 p-3 sm:p-6 overflow-auto flex-col items-center justify-start ${
-            mobileTab === "preview" ? "flex w-full" : "hidden"
-          } lg:flex`}
+          className={`flex-1 bg-muted/40 p-3 sm:p-6 overflow-auto flex-col items-center justify-start ${mobileTab === "preview" ? "flex w-full" : "hidden"
+            } lg:flex`}
         >
           {/* Scaled Sheet Container (Proportional A3 Landscape Sheet: 420mm x 297mm) */}
           <div
@@ -1366,20 +1454,10 @@ function FinalPageEditorDialogInner({
                         <th className="py-2 px-3 border-r border-amber-500/50">
                           Model
                         </th>
-                        <th className="py-2 px-2.5 text-center w-20 border-r border-amber-500/50">
+                        <th className="py-2 px-2.5 text-center w-24 border-r border-amber-500/50">
                           Wattage
                         </th>
-                        {content.includeFinish && (
-                          <th className="py-2 px-2.5 text-center w-24 border-r border-amber-500/50">
-                            Body Finish
-                          </th>
-                        )}
-                        {content.includeCct && (
-                          <th className="py-2 px-2.5 text-center w-20 border-r border-amber-500/50">
-                            CCT
-                          </th>
-                        )}
-                        <th className="py-2 px-2.5 text-center w-16">
+                        <th className="py-2 px-2.5 text-center w-20">
                           Quantity
                         </th>
                       </tr>
@@ -1405,19 +1483,12 @@ function FinalPageEditorDialogInner({
                                   style={{
                                     backgroundColor: `${entry.color}26`,
                                   }}
-                                  title={`${entry.symbol || "downlight"} (${entry.color})`}
+                                  title={`${entry.color}`}
                                 >
-                                  <svg
-                                    viewBox="-14 -14 28 28"
-                                    className="size-4 shrink-0 overflow-visible"
-                                  >
-                                    <SymbolShape
-                                      fixture={{
-                                        symbol: entry.symbol || "downlight",
-                                        color: entry.color,
-                                      }}
-                                    />
-                                  </svg>
+                                  <span
+                                    className="size-2.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: entry.color }}
+                                  />
                                 </div>
                               </div>
                             </td>
@@ -1453,133 +1524,188 @@ function FinalPageEditorDialogInner({
                                         </span>
                                       )}
                                     </div>
-                                  {entry.options.length > 1 && (
-                                    <span className="text-[9px] font-semibold text-slate-600 truncate max-w-full">
-                                      {opt.name}
-                                    </span>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-                          </td>
+                                    {entry.options.length > 1 && (
+                                      <span className="text-[9px] font-semibold text-slate-600 truncate max-w-full">
+                                        {opt.name}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </td>
 
-                          {/* Column 4: Model Title */}
-                          <td className="py-2 px-3 border-r border-slate-200">
-                            <div className="flex flex-col">
-                              <span className="font-bold text-slate-900 text-xs">
-                                {entry.title || deriveEntryTitle(entry.options)}
-                              </span>
-                              {entry.description && (
-                                <span className="text-[10px] text-slate-500 line-clamp-2 mt-0.5">
-                                  {entry.description}
+                            {/* Column 4: Model Title */}
+                            <td className="py-2 px-3 border-r border-slate-200">
+                              <div className="flex flex-col">
+                                <span className="font-bold text-slate-900 text-xs">
+                                  {entry.title || deriveEntryTitle(entry.options)}
                                 </span>
-                              )}
-                            </div>
-                          </td>
-
-                          {/* Column 5: Wattage */}
-                          <td className="py-2 px-2.5 text-center text-slate-700 border-r border-slate-200">
-                            {entry.wattage || "—"}
-                          </td>
-
-                          {/* Column 6: Body Finish */}
-                          {content.includeFinish && (
-                            <td className="py-2 px-2.5 text-center text-slate-700 border-r border-slate-200">
-                              {entry.finish || "—"}
+                                {entry.description && (
+                                  <span className="text-[10px] text-slate-500 line-clamp-2 mt-0.5">
+                                    {entry.description}
+                                  </span>
+                                )}
+                              </div>
                             </td>
-                          )}
 
-                          {/* Column 7: CCT */}
-                          {content.includeCct && (
+                            {/* Column 5: Wattage */}
                             <td className="py-2 px-2.5 text-center text-slate-700 border-r border-slate-200">
-                              {entry.cct || "—"}
+                              {(entry.customWattage && entry.wattage
+                                ? entry.wattage
+                                : deriveEntryWattage(entry.options, entry.wattage)) || "—"}
                             </td>
-                          )}
 
-                          {/* Column 8: Quantity */}
-                          <td className="py-2 px-2.5 text-center font-bold text-slate-900">
-                            {entry.quantity || "—"}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Side Fixture Legend Card (matching final exported PDF position and layout) */}
-              <div
-                data-testid="editor-fixture-legend"
-                className="w-[190px] shrink-0 border border-slate-200 bg-white rounded-sm p-3 shadow-2xs"
-              >
-                <div className="text-[11px] font-bold text-amber-600 uppercase tracking-wider mb-2.5 flex items-center justify-between">
-                  <span>FIXTURE LEGEND</span>
-                  <span className="text-[9px] font-mono text-slate-400 font-normal">
-                    {legendItems.length} {legendItems.length === 1 ? "type" : "types"}
-                  </span>
+                            {/* Column 6: Quantity */}
+                            <td className="py-2 px-2.5 text-center font-bold text-slate-900">
+                              {entry.quantity != null &&
+                              String(entry.quantity).trim() !== "" &&
+                              String(entry.quantity).trim() !== "0"
+                                ? String(entry.quantity).trim()
+                                : entry.customQuantity &&
+                                    entry.quantity != null &&
+                                    String(entry.quantity).trim() !== ""
+                                  ? String(entry.quantity).trim()
+                                  : "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
-                <div className="flex flex-col gap-2">
-                  {legendItems.map((item, idx) => (
-                    <div key={idx} className="flex items-center gap-2">
-                      {/* Swatch matching PDF indicator */}
-                      <div
-                        className="w-7 h-4 rounded-none flex items-center justify-center shrink-0 border border-slate-200/60"
-                        style={{
-                          backgroundColor: `${item.color}26`,
-                        }}
-                      >
-                        <svg
-                          viewBox="-14 -14 28 28"
-                          className="size-3.5 shrink-0 overflow-visible"
-                        >
-                          <SymbolShape
-                            fixture={{
-                              symbol: item.symbol || "downlight",
-                              color: item.color,
+
+                {/* Side Fixture Legend Card (matching final exported PDF position and layout) */}
+                <div
+                  data-testid="editor-fixture-legend"
+                  className="w-[190px] shrink-0 border border-slate-200 bg-white rounded-sm p-3 shadow-2xs"
+                >
+                  <div className="text-[11px] font-bold text-amber-600 uppercase tracking-wider mb-2.5 flex items-center justify-between">
+                    <div className="flex items-center gap-1.5">
+                      <span>FIXTURE LEGEND</span>
+                      <Popover>
+                        <PopoverTrigger asChild>
+                          <button
+                            type="button"
+                            title="Fixture Legend Settings"
+                            aria-label="Fixture Legend Settings"
+                            className="size-4 rounded flex items-center justify-center text-slate-400 hover:text-amber-600 hover:bg-amber-50 transition-colors"
+                          >
+                            <SlidersHorizontalIcon className="size-2.5" />
+                          </button>
+                        </PopoverTrigger>
+                        <PopoverContent align="start" className="w-56 p-2.5 shadow-lg">
+                          <div className="text-[11px] font-bold text-foreground mb-2">
+                            Fixture Legend Settings
+                          </div>
+                          <div className="flex flex-col gap-1.5">
+                            {CUSTOM_LEGEND_DEFINITIONS.map((def) => {
+                              const isChecked = isCustomLegendItemEnabled(
+                                content.customLegend,
+                                def.id,
+                              );
+                              return (
+                                <label
+                                  key={def.id}
+                                  className="flex items-center gap-2 cursor-pointer select-none text-xs p-1 rounded hover:bg-muted/50"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={(e) => {
+                                      const checked = e.target.checked;
+                                      commit((prev) => ({
+                                        ...prev,
+                                        customLegend: {
+                                          ...prev.customLegend,
+                                          [def.id]: checked,
+                                        },
+                                      }));
+                                    }}
+                                    className="size-3.5 rounded border-slate-300 text-amber-600 focus:ring-amber-500 cursor-pointer"
+                                  />
+                                  <span
+                                    className="inline-block w-5 h-[3px] rounded-none shrink-0"
+                                    style={{ backgroundColor: def.color }}
+                                  />
+                                  <span className="text-[10px] font-bold text-slate-700">
+                                    {def.label}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </PopoverContent>
+                      </Popover>
+                    </div>
+                    <span className="text-[9px] font-mono text-slate-400 font-normal">
+                      {legendItems.length} {legendItems.length === 1 ? "type" : "types"}
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    {legendItems.map((item, idx) => (
+                      <div key={idx} className="flex items-center gap-2">
+                        {item.isLineOnly ? (
+                          /* Custom item indicator: ONLY a short horizontal line using exact color */
+                          <div className="w-7 h-4 flex items-center justify-center shrink-0">
+                            <span
+                              className="w-5 h-[3px] rounded-none shrink-0"
+                              style={{ backgroundColor: item.color }}
+                            />
+                          </div>
+                        ) : (
+                          /* Swatch matching PDF indicator: translucent rectangle with solid circular dot */
+                          <div
+                            className="w-7 h-4 rounded-none flex items-center justify-center shrink-0 border border-slate-200/60"
+                            style={{
+                              backgroundColor: `${item.color}26`,
                             }}
-                          />
-                        </svg>
+                          >
+                            <div
+                              className="w-2.5 h-2.5 rounded-full"
+                              style={{ backgroundColor: item.color }}
+                            />
+                          </div>
+                        )}
+                        {/* Label (e.g. 7W EVAN / 7W YOHAN or M10 MAGNETIC TRACK) */}
+                        <span className="text-[10px] font-bold text-slate-800 leading-tight break-words">
+                          {item.label}
+                        </span>
                       </div>
-                      {/* Label (e.g. 7W EVAN / 7W YOHAN) */}
-                      <span className="text-[10px] font-bold text-slate-800 leading-tight break-words">
-                        {item.label}
-                      </span>
-                    </div>
-                  ))}
-                  {legendItems.length === 0 && (
-                    <div className="text-[10px] text-slate-400 italic">
-                      No fixtures in schedule
-                    </div>
-                  )}
+                    ))}
+                    {legendItems.length === 0 && (
+                      <div className="text-[10px] text-slate-400 italic">
+                        No fixtures in schedule
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
 
               {/* Custom Notes Section below table */}
               {(content.notes ||
                 (content.customTexts && content.customTexts.length > 0)) && (
-                <div className="mt-5 p-3 rounded border border-slate-200 bg-slate-50/50 flex flex-col gap-1.5">
-                  {content.notes && (
-                    <p className="text-[10px] text-slate-600 italic leading-relaxed">
-                      {content.notes}
-                    </p>
-                  )}
-                  {content.customTexts?.map((txt) => (
-                    <p
-                      key={txt.id}
-                      style={{
-                        fontSize: `${txt.fontSize || 9.5}pt`,
-                        fontWeight:
-                          txt.fontWeight === "bold" ? "bold" : "normal",
-                        textAlign: txt.align || "left",
-                      }}
-                      className="text-slate-700 leading-normal"
-                    >
-                      {txt.text}
-                    </p>
-                  ))}
-                </div>
-              )}
+                  <div className="mt-5 p-3 rounded border border-slate-200 bg-slate-50/50 flex flex-col gap-1.5">
+                    {content.notes && (
+                      <p className="text-[10px] text-slate-600 italic leading-relaxed">
+                        {content.notes}
+                      </p>
+                    )}
+                    {content.customTexts?.map((txt) => (
+                      <p
+                        key={txt.id}
+                        style={{
+                          fontSize: `${txt.fontSize || 9.5}pt`,
+                          fontWeight:
+                            txt.fontWeight === "bold" ? "bold" : "normal",
+                          textAlign: txt.align || "left",
+                        }}
+                        className="text-slate-700 leading-normal"
+                      >
+                        {txt.text}
+                      </p>
+                    ))}
+                  </div>
+                )}
             </div>
 
             {/* Sheet Bottom Footer */}
@@ -1610,7 +1736,7 @@ function FinalPageEditorDialogInner({
             type="button"
             size="sm"
             variant="outline"
-            onClick={() => onApplyChanges(content, false)}
+            onClick={() => handleApply(false)}
             className="h-8 px-3 text-xs font-medium"
           >
             Apply
@@ -1619,7 +1745,7 @@ function FinalPageEditorDialogInner({
           <Button
             type="button"
             size="sm"
-            onClick={() => onApplyChanges(content, true)}
+            onClick={() => handleApply(true)}
             className="h-8 px-3 text-xs font-medium bg-amber-500 hover:bg-amber-600 text-white shadow-2xs gap-1"
           >
             <CheckIcon className="size-3.5" /> Final PDF
@@ -1630,8 +1756,11 @@ function FinalPageEditorDialogInner({
       {/* ── Library Selection Popover / Modal ──────────────────────────── */}
       {libraryTarget && (
         <Dialog open={true} onOpenChange={() => setLibraryTarget(null)}>
-          <DialogContent className="max-w-lg max-h-[80vh] flex flex-col p-4 rounded-xl">
-            <DialogHeader>
+          <DialogContent
+            data-testid="library-picker-dialog"
+            className="w-[calc(100vw-1.5rem)] max-w-[820px] sm:max-w-[780px] md:max-w-[820px] max-h-[85vh] flex flex-col p-4 sm:p-5 rounded-xl overflow-hidden"
+          >
+            <DialogHeader className="shrink-0">
               <DialogTitle className="text-sm font-semibold">
                 {libraryTarget.mode === "add"
                   ? "Add Option from Fixture Library"
@@ -1644,44 +1773,136 @@ function FinalPageEditorDialogInner({
               </DialogDescription>
             </DialogHeader>
 
-            <div className="flex-1 overflow-y-auto grid grid-cols-2 gap-2.5 py-2">
-              {effectiveLibraryList.map((item) => {
-                const thumbUrl = resolveFixtureImageUrl(item, localImages);
-                return (
+            {/* Search & Series Filter Bar */}
+            <div className="shrink-0 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+              <div className="relative flex-1 min-w-0">
+                <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground" />
+                <Input
+                  value={librarySearchQuery}
+                  onChange={(e) => setLibrarySearchQuery(e.target.value)}
+                  placeholder="Search by model name or series..."
+                  aria-label="Search fixtures by model or series"
+                  data-testid="library-picker-search"
+                  className="h-8 pl-8 pr-7 text-xs"
+                />
+                {librarySearchQuery && (
                   <button
-                    key={item.id}
                     type="button"
-                    onClick={() => handleSelectFromLibrary(item)}
-                    className="flex items-center gap-2.5 p-2 rounded-lg border border-border hover:border-amber-500 hover:bg-amber-500/5 transition-all text-left group"
+                    onClick={() => setLibrarySearchQuery("")}
+                    aria-label="Clear search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                   >
-                    <div className="size-10 rounded bg-muted flex items-center justify-center overflow-hidden shrink-0">
-                      <FixtureImage
-                        src={thumbUrl}
-                        alt={item.model}
-                        className="size-10 rounded object-contain p-0.5 border-0 bg-transparent"
-                        onError={() =>
-                          handleFixtureImageError(
-                            item.id,
-                            item.imageUrl,
-                            item.model,
-                          )
-                        }
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold text-foreground truncate group-hover:text-amber-600">
-                        {item.model}
-                      </div>
-                      <div className="text-[10px] text-muted-foreground truncate">
-                        {item.series}
-                      </div>
-                    </div>
+                    <XIcon className="size-3.5" />
                   </button>
-                );
-              })}
+                )}
+              </div>
+
+              <select
+                value={librarySeriesFilter}
+                onChange={(e) => setLibrarySeriesFilter(e.target.value)}
+                aria-label="Filter by series"
+                data-testid="library-picker-series-filter"
+                className="h-8 w-full sm:w-52 shrink-0 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                <option value="all">All Series</option>
+                {availableLibrarySeries.map((series) => (
+                  <option key={series} value={series}>
+                    {series}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            <DialogFooter className="flex items-center justify-between sm:justify-between">
+            <div
+              data-testid="library-picker-list"
+              className="flex-1 min-h-0 overflow-y-auto py-1 pr-1"
+            >
+              {effectiveLibraryList.length === 0 ? (
+                <div className="flex flex-col items-center justify-center py-10 text-center text-xs text-muted-foreground">
+                  No accessible fixtures found in the Fixture Library.
+                </div>
+              ) : filteredLibraryList.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2 py-10 text-center text-xs text-muted-foreground">
+                  <span>No fixtures match your search or series filter.</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => {
+                      setLibrarySearchQuery("");
+                      setLibrarySeriesFilter("all");
+                    }}
+                  >
+                    Clear filters
+                  </Button>
+                </div>
+              ) : (
+                <div
+                  data-testid="library-picker-grid"
+                  className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5"
+                >
+                  {filteredLibraryList.map((item) => {
+                    const thumbUrl = resolveFixtureImageUrl(item, localImages);
+                    const isAlreadyAdded =
+                      libraryTarget.mode === "add" &&
+                      isFixtureOptionInEntry(activePickerEntry, item);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        disabled={isAlreadyAdded}
+                        data-testid={`library-picker-item-${item.id}`}
+                        onClick={() => handleSelectFromLibrary(item)}
+                        className={`flex items-center gap-2.5 p-2 rounded-lg border transition-all text-left group ${
+                          isAlreadyAdded
+                            ? "border-border/60 bg-muted/40 opacity-60 cursor-not-allowed"
+                            : "border-border hover:border-amber-500 hover:bg-amber-500/5"
+                        }`}
+                      >
+                        <div className="size-10 rounded bg-muted flex items-center justify-center overflow-hidden shrink-0">
+                          <FixtureImage
+                            src={thumbUrl}
+                            alt={item.model}
+                            className="size-10 rounded object-contain p-0.5 border-0 bg-transparent"
+                            onError={() =>
+                              handleFixtureImageError(
+                                item.id,
+                                item.imageUrl,
+                                item.model,
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <div
+                              className={`text-xs font-semibold truncate ${
+                                isAlreadyAdded
+                                  ? "text-muted-foreground"
+                                  : "text-foreground group-hover:text-amber-600"
+                              }`}
+                            >
+                              {item.model}
+                            </div>
+                            {isAlreadyAdded && (
+                              <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-medium text-muted-foreground">
+                                Added
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-muted-foreground truncate">
+                            {item.series}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <DialogFooter className="shrink-0 flex items-center justify-between sm:justify-between">
               {libraryTarget.mode === "add" ? (
                 <Button
                   size="sm"

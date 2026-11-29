@@ -1,3 +1,7 @@
+"use client";
+
+import { motion } from "framer-motion";
+import { fadeSlideUpVariants } from "@/lib/animations";
 import { cn } from "@/lib/utils";
 import type { LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
@@ -22,7 +26,10 @@ export function EmptyState({
   className,
 }: EmptyStateProps) {
   return (
-    <div
+    <motion.div
+      variants={fadeSlideUpVariants}
+      initial="initial"
+      animate="animate"
       className={cn(
         "flex flex-col items-center justify-center rounded-xl border border-dashed bg-card px-6 py-14 text-center",
         className,
@@ -54,6 +61,6 @@ export function EmptyState({
         </ul>
       ) : null}
       {children ? <div className="mt-5">{children}</div> : null}
-    </div>
+    </motion.div>
   );
 }

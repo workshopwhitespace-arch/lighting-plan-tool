@@ -214,8 +214,8 @@ describe("Phase 8F — Fixture Library Configuration", () => {
     });
   });
 
-  describe("2. Exactly 6 Series in Strict Order", () => {
-    it("contains exactly the 6 canonical series in required order", () => {
+  describe("2. Canonical Series in Strict Order", () => {
+    it("contains canonical series in required order", () => {
       expect(FIXTURE_SERIES).toEqual([
         "01 THEO SERIES",
         "02 MIKRO SERIES",
@@ -223,6 +223,7 @@ describe("Phase 8F — Fixture Library Configuration", () => {
         "04 SIGNATURE SERIES",
         "05 CLASSIC SERIES",
         "06 CORE SERIES",
+        "07 LUNAR STRIPS AND DRIVERS",
       ]);
       expect(DEFAULT_FIXTURE_SERIES).toBe("01 THEO SERIES");
     });
@@ -246,6 +247,10 @@ describe("Phase 8F — Fixture Library Configuration", () => {
       expect(normalizeSeries("06 CORE SERIES")).toBe("06 CORE SERIES");
       expect(normalizeSeries("core")).toBe("06 CORE SERIES");
       expect(normalizeSeries("Pendants & Decorative")).toBe("06 CORE SERIES");
+      expect(normalizeSeries("07 LUNAR STRIPS AND DRIVERS")).toBe("07 LUNAR STRIPS AND DRIVERS");
+      expect(normalizeSeries("lunar")).toBe("07 LUNAR STRIPS AND DRIVERS");
+      expect(normalizeSeries("lunar strips and drivers")).toBe("07 LUNAR STRIPS AND DRIVERS");
+      expect(normalizeSeries("07")).toBe("07 LUNAR STRIPS AND DRIVERS");
       expect(normalizeSeries("unknown")).toBe("01 THEO SERIES");
     });
 

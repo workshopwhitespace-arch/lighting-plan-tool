@@ -7,6 +7,7 @@ import type {
   ModelColorMap,
 } from "@/lib/editor/types";
 import type { ProjectExportSettings } from "@/lib/export/types";
+import type { FinalPageContent } from "@/lib/export/final-page-types";
 import type { PlanCalibration, PlanLayout, SheetOrientation } from "@/lib/editor/sheet";
 import { parseCalibration, parsePlanLayout } from "@/lib/editor/sheet";
 import { DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
@@ -30,6 +31,8 @@ export interface Project {
   floors?: Floor[];
   /** Export visibility settings (e.g. Body Finish & CCT column inclusion) */
   exportSettings?: ProjectExportSettings;
+  /** Authoritative Final Page Editor content (Phase 2 Server-First) */
+  finalPageContent?: FinalPageContent;
 }
 
 export interface ProjectInput {
@@ -124,8 +127,12 @@ function parseFixture(raw: unknown): FixtureInstance | null {
   if (!isRecord(raw)) {
     return null;
   }
-  const id = asTrimmedString(raw.id);
-  const typeId = asTrimmedString(raw.typeId);
+  const id = asTrimmedString(raw.id) || generateId("fx");
+  const typeId =
+    asTrimmedString(raw.typeId) ||
+    asTrimmedString(raw.type_id) ||
+    asTrimmedString(raw.fixture_id) ||
+    asTrimmedString(raw.model);
   if (!id || !typeId) {
     return null;
   }
@@ -247,21 +254,38 @@ function parseBackground(raw: unknown): FloorBackground | undefined {
   return background;
 }
 
-function parseArea(raw: unknown): AreaShape | null {
+export function parseArea(raw: unknown): AreaShape | null {
   if (!isRecord(raw)) {
     return null;
   }
   const id = asTrimmedString(raw.id);
   const type: AreaShapeType =
-    raw.type === "polygon" ? "polygon" : raw.type === "line" ? "line" : "rectangle";
+    raw.type === "polygon"
+      ? "polygon"
+      : raw.type === "line"
+        ? "line"
+        : raw.type === "circle"
+          ? "circle"
+          : raw.type === "arrow"
+            ? "arrow"
+            : raw.type === "text"
+              ? "text"
+              : "rectangle";
   if (!id) {
     return null;
   }
-  const color = asTrimmedString(raw.color) || "#2563EB";
+  const color =
+    type === "arrow"
+      ? "#000000"
+      : asTrimmedString(raw.color) || DEFAULT_PALETTE_COLOR.hex;
   const opacity =
-    type === "line"
-      ? Math.min(1.0, Math.max(0.05, asFiniteNumber(raw.opacity, 1.0)))
-      : Math.min(1.0, Math.max(0.01, asFiniteNumber(raw.opacity, 0.18)));
+    type === "arrow"
+      ? typeof raw.opacity === "number" && !Number.isNaN(raw.opacity)
+        ? Math.min(1.0, Math.max(0.0, raw.opacity))
+        : 0.6
+      : type === "line" || type === "text"
+        ? Math.min(1.0, Math.max(0.05, asFiniteNumber(raw.opacity, 1.0)))
+        : Math.min(1.0, Math.max(0.01, asFiniteNumber(raw.opacity, 0.18)));
   const x = asFiniteNumber(raw.x);
   const y = asFiniteNumber(raw.y);
   const width = Math.max(0, asFiniteNumber(raw.width));
@@ -276,16 +300,45 @@ function parseArea(raw: unknown): AreaShape | null {
     y,
     width,
     height,
-    strokeWidth: asFiniteNumber(raw.strokeWidth, type === "line" ? 3 : 1.5),
-    strokeOpacity: asFiniteNumber(raw.strokeOpacity, type === "line" ? 1.0 : 0.7),
+    strokeWidth: asFiniteNumber(raw.strokeWidth, type === "line" || type === "arrow" ? 3 : 1.5),
+    strokeOpacity: type === "arrow" ? opacity : asFiniteNumber(raw.strokeOpacity, type === "line" ? 1.0 : 0.7),
   };
+
+  // Fill style mode: 'fill' | 'outline' | 'both'
+  // For shapes with fill capabilities (rectangle, polygon, circle):
+  // Preserve explicit "outline" and "both"; apply "fill" only when a shape genuinely has no saved style (legacy data).
+  if (type !== "line" && type !== "arrow" && type !== "text") {
+    if (raw.fillStyle === "outline" || raw.fillStyle === "both") {
+      area.fillStyle = raw.fillStyle;
+    } else {
+      area.fillStyle = "fill";
+    }
+  }
+
+  // Rotation angle in degrees (0–359)
+  if (typeof raw.rotation === "number" && !Number.isNaN(raw.rotation)) {
+    area.rotation = ((raw.rotation % 360) + 360) % 360;
+  }
 
   const name = asTrimmedString(raw.name);
   if (name) {
     area.name = name;
   }
 
-  if ((type === "polygon" || type === "line") && Array.isArray(raw.points)) {
+  if (type === "text") {
+    if (raw.text !== undefined) {
+      area.text = typeof raw.text === "string" ? raw.text : String(raw.text);
+    }
+    area.fontSize = typeof raw.fontSize === "number" && raw.fontSize > 0 ? raw.fontSize : 16;
+    if (raw.textAlign === "left" || raw.textAlign === "center" || raw.textAlign === "right") {
+      area.textAlign = raw.textAlign;
+    }
+    if (typeof raw.fontFamily === "string") {
+      area.fontFamily = raw.fontFamily;
+    }
+  }
+
+  if ((type === "polygon" || type === "line" || type === "arrow") && Array.isArray(raw.points)) {
     area.points = raw.points
       .filter(isRecord)
       .map((p) => ({ x: asFiniteNumber(p.x), y: asFiniteNumber(p.y) }));
@@ -329,10 +382,10 @@ function parseFloor(raw: unknown): Floor | null {
     return null;
   }
   const id = asTrimmedString(raw.id);
-  const name = asTrimmedString(raw.name);
-  if (!id || !name) {
+  if (!id || typeof raw.name !== "string") {
     return null;
   }
+  const name = raw.name.trim();
   const fixtures: FixtureInstance[] = [];
   if (Array.isArray(raw.fixtures)) {
     for (const entry of raw.fixtures) {
@@ -463,6 +516,9 @@ export function parseProjects(raw: string | null): Project[] {
               ? entry.exportSettings.includeCct
               : undefined,
         };
+      }
+      if (isRecord(entry.finalPageContent)) {
+        project.finalPageContent = entry.finalPageContent as unknown as FinalPageContent;
       }
       projects.push(project);
     }
@@ -613,9 +669,6 @@ export function renameFloor(
   newName: string,
 ): Project {
   const trimmed = newName.trim();
-  if (!trimmed) {
-    return project;
-  }
   const currentFloors = project.floors ?? [];
   const nextFloors = currentFloors.map((floor) => {
     if (floor.id !== floorId) {

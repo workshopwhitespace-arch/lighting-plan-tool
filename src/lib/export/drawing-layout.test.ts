@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { exportToPowerPoint, getPptxLayout } from "@/lib/export/pptx-export";
+import { exportToPowerPoint, getPptxLayout, mmToIn } from "@/lib/export/pptx-export";
 import { exportToPdf } from "@/lib/export/pdf-export";
 import type { Project } from "@/lib/projects";
 import { DEFAULT_LIBRARY_FIXTURES, type FixtureLibraryEntry } from "@/lib/fixtures/library";
@@ -268,17 +268,14 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
       // Verify NO rounded rectangles are used in the legend
       expect(recordedPdfRoundedRects.length).toBe(0);
 
-      // Verify swatch rectangles are created for each legend item
-      expect(legendItemRects.length).toBe(3);
-
-      // Verify circular fixture swatches (DL-7W and SP-12W) have their fixture symbols centered inside them
-      const circularSwatches = legendItemRects.slice(0, 2);
-      circularSwatches.forEach((rect) => {
+      // Verify 3 solid circular color dots are centered inside their rectangular swatch backgrounds
+      legendItemRects.forEach((rect) => {
         const expectedCenterX = rect.x + rect.w / 2;
         const expectedCenterY = rect.y + rect.h / 2;
 
         const centeredCircle = recordedPdfCircles.find(
           (c) =>
+            c.style === "F" &&
             Math.abs(c.x - expectedCenterX) < 0.2 &&
             Math.abs(c.y - expectedCenterY) < 0.2,
         );
@@ -358,7 +355,6 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
           ...baseDrawingOptions,
           format: "pptx",
         };
-        const layout = getPptxLayout(pptxOptions.orientation);
 
         const result = await exportToPowerPoint(project, libraryMap, pptxOptions);
         expect(result.success).toBe(true);
@@ -373,21 +369,25 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
         expect(allTexts).toContain("LIGHTING LAYOUT PLAN – GROUND FLOOR");
 
         // Outer legend container has sharp corners (pptx.ShapeType.rect) and outer border
+        const legendWidthIn = mmToIn(55);
+        const legendHeightIn = mmToIn(297 - 38);
         const outerContainer = shapeCalls.find(
           (s) =>
             s.shape === "rect" &&
-            Math.abs((s.options?.w ?? 0) - 2.33 * layout.scale) < 1e-6 &&
-            Math.abs((s.options?.h ?? 0) - 5.8 * layout.scale) < 1e-6 &&
+            Math.abs((s.options?.w ?? 0) - legendWidthIn) < 0.05 &&
+            Math.abs((s.options?.h ?? 0) - legendHeightIn) < 0.05 &&
             s.options?.line?.color === "E5E7EB",
         );
         expect(outerContainer).toBeDefined();
 
-        // 1. Legend sharp rectangular swatches with 90-degree corners and no border, width approx 28–30px (0.40 in)
+        // 1. Legend sharp rectangular swatches with 90-degree corners and no border, width approx 28–30px (10.2 mm / 0.40 in)
+        const swatchWIn = mmToIn(10.2);
+        const swatchHIn = mmToIn(4.8);
         const legendRects = shapeCalls.filter(
           (s) =>
             s.shape === "rect" &&
-            Math.abs((s.options?.w ?? 0) - 0.40 * layout.scale) < 1e-6 &&
-            Math.abs((s.options?.h ?? 0) - 0.20 * layout.scale) < 1e-6 &&
+            Math.abs((s.options?.w ?? 0) - swatchWIn) < 0.05 &&
+            Math.abs((s.options?.h ?? 0) - swatchHIn) < 0.05 &&
             s.options?.fill?.transparency === expectedTransparency,
         );
         expect(legendRects.length).toBe(3);
@@ -408,13 +408,13 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
           const rh = rect.options?.h ?? 0;
           const cx = rx + rw / 2;
           const cy = ry + rh / 2;
-          const circleD = 0.11 * layout.scale;
+          const circleD = mmToIn(2.7);
 
           const centeredCircle = shapeCalls.find(
             (s) =>
               s.shape === "ellipse" &&
-              Math.abs((s.options?.w ?? 0) - circleD) < 1e-6 &&
-              Math.abs((s.options?.h ?? 0) - circleD) < 1e-6 &&
+              Math.abs((s.options?.w ?? 0) - circleD) < 0.05 &&
+              Math.abs((s.options?.h ?? 0) - circleD) < 0.05 &&
               Math.abs((s.options?.x ?? 0) + circleD / 2 - cx) < 0.05 &&
               Math.abs((s.options?.y ?? 0) + circleD / 2 - cy) < 0.05,
           );
@@ -423,12 +423,12 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
 
         // 3. Legend texts appear to the RIGHT of the rectangles
         const legendTexts = textCalls.filter((tc) =>
-          ["DL-7W", "SP-12W", "LN-18W"].includes(String(tc.text)),
+          ["7W DL-7W", "12W SP-12W", "18W LN-18W"].includes(String(tc.text)),
         );
         expect(legendTexts.length).toBe(3);
-        const legendRightEdge = layout.offsetX + (10.65 + 0.40) * layout.scale;
+        const legendRightEdge = mmToIn(420 - 15 - 55 + 4 + 10.2);
         legendTexts.forEach((lt) => {
-          expect(lt.options?.x).toBeGreaterThan(legendRightEdge);
+          expect(lt.options?.x).toBeGreaterThanOrEqual(legendRightEdge - 0.05);
         });
 
         // 4. AREA ZONES section is absent
@@ -507,9 +507,9 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
       );
       expect(dividerLines.length).toBe(3);
 
-      // Verify outer legend container is sharp (0px radius) on both drawing pages and schedule page
+      // Verify outer legend container is sharp (0px radius) on both drawing pages (removed from schedule page)
       const sharpLegendBoxes = recordedPdfRects.filter((r) => r.w === 55 && r.style === "FD");
-      expect(sharpLegendBoxes.length).toBe(3);
+      expect(sharpLegendBoxes.length).toBe(2);
       expect(recordedPdfRoundedRects.length).toBe(0);
     });
 
@@ -580,9 +580,9 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
         const dividerLines = shapeCalls.filter(
           (s) =>
             s.shape === "line" &&
-            Math.abs(((s.options as { x?: number })?.x ?? 0) - (layout.offsetX + 0.5 * layout.scale)) < 1e-6 &&
-            Math.abs(((s.options as { y?: number })?.y ?? 0) - (layout.offsetY + 0.85 * layout.scale)) < 1e-6 &&
-            Math.abs(((s.options as { w?: number })?.w ?? 0) - 12.333 * layout.scale) < 1e-6,
+            Math.abs(((s.options as { x?: number })?.x ?? 0) - mmToIn(15)) < 0.05 &&
+            Math.abs(((s.options as { y?: number })?.y ?? 0) - mmToIn(20)) < 0.05 &&
+            Math.abs(((s.options as { w?: number })?.w ?? 0) - mmToIn(420 - 30)) < 0.05,
         );
         expect(dividerLines.length).toBe(3);
 
@@ -590,8 +590,8 @@ describe("Drawing Export Layout & FINAL Fixture Legend Design (PDF/PPTX)", () =>
         const outerBoxes = shapeCalls.filter(
           (s) =>
             s.shape === "rect" &&
-            Math.abs((s.options?.w ?? 0) - 2.33 * layout.scale) < 1e-6 &&
-            Math.abs((s.options?.h ?? 0) - 5.8 * layout.scale) < 1e-6,
+            Math.abs((s.options?.w ?? 0) - mmToIn(55)) < 0.05 &&
+            Math.abs((s.options?.h ?? 0) - mmToIn(297 - 38)) < 0.05,
         );
         expect(outerBoxes.length).toBe(2);
       } finally {

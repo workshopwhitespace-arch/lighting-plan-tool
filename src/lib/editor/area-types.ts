@@ -2,7 +2,7 @@
  * Area marking, drawing crop, and display mode types.
  */
 
-export type AreaShapeType = "rectangle" | "polygon" | "line";
+export type AreaShapeType = "rectangle" | "polygon" | "line" | "circle" | "arrow" | "text";
 
 export interface AreaPoint {
   x: number;
@@ -38,6 +38,8 @@ export interface AreaShape {
   strokeWidth?: number;
   /** Stroke outline opacity (default 0.7) */
   strokeOpacity?: number;
+  /** Fill style: 'fill' (filled interior), 'outline' (transparent interior with visible border), or 'both' (filled interior with visible border) */
+  fillStyle?: "fill" | "outline" | "both";
   /** Associated fixture IDs (if linked to a fixture or fixture group) */
   fixtureIds?: string[];
   /** Uniform corner radius for rectangle (in plan units) */
@@ -54,6 +56,14 @@ export interface AreaShape {
   polygonRadiusLinked?: boolean;
   /** Rotation angle in degrees (0–359) */
   rotation?: number;
+  /** Text content for text elements */
+  text?: string;
+  /** Font size in plan units (default 16, range 8–96) */
+  fontSize?: number;
+  /** Text alignment */
+  textAlign?: "left" | "center" | "right";
+  /** Font family (default 'sans-serif') */
+  fontFamily?: string;
 }
 
 export interface CropBox {

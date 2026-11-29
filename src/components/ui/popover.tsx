@@ -2,12 +2,38 @@
 
 import * as React from "react"
 import { cn } from "cn"
+import { AnimatePresence, motion } from "framer-motion"
 import { Popover as PopoverPrimitive } from "radix-ui"
+import { fadeScaleVariants } from "@/lib/animations"
+import {
+  useAnimatedPresence,
+  useControlledOpenState,
+} from "@/components/ui/use-radix-motion"
+
+const PopoverOpenContext = React.createContext<boolean>(false)
 
 function Popover({
+  open,
+  defaultOpen,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Root>) {
-  return <PopoverPrimitive.Root data-slot="popover" {...props} />
+  const { isOpen, handleOpenChange } = useControlledOpenState(
+    open,
+    defaultOpen,
+    onOpenChange
+  )
+  return (
+    <PopoverOpenContext.Provider value={isOpen}>
+      <PopoverPrimitive.Root
+        data-slot="popover"
+        open={open}
+        defaultOpen={defaultOpen}
+        onOpenChange={handleOpenChange}
+        {...props}
+      />
+    </PopoverOpenContext.Provider>
+  )
 }
 
 function PopoverTrigger({
@@ -20,20 +46,47 @@ function PopoverContent({
   className,
   align = "center",
   sideOffset = 4,
+  children,
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Content>) {
+  const isOpen = React.useContext(PopoverOpenContext)
+  const { shouldMount, handleExitComplete } = useAnimatedPresence(isOpen)
+
+  if (!shouldMount) {
+    return null
+  }
+
   return (
-    <PopoverPrimitive.Portal>
+    <PopoverPrimitive.Portal forceMount>
       <PopoverPrimitive.Content
-        data-slot="popover-content"
+        forceMount
         align={align}
         sideOffset={sideOffset}
-        className={cn(
-          "z-50 w-72 max-w-[calc(100vw-1.5rem)] rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
-          className
-        )}
+        className={cn("z-[60] outline-none", !isOpen && "pointer-events-none")}
         {...props}
-      />
+      >
+        <AnimatePresence onExitComplete={handleExitComplete}>
+          {isOpen ? (
+            <motion.div
+              key="popover-motion-content"
+              data-slot="popover-content"
+              variants={fadeScaleVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              style={{
+                transformOrigin: "var(--radix-popover-content-transform-origin)",
+              }}
+              className={cn(
+                "w-72 max-w-[calc(100vw-1.5rem)] rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none",
+                className
+              )}
+            >
+              {children}
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
+      </PopoverPrimitive.Content>
     </PopoverPrimitive.Portal>
   )
 }

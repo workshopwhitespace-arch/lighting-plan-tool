@@ -1,13 +1,17 @@
 "use client";
 
+import { AnimatePresence, motion } from "framer-motion";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import type { UseEditorResult } from "@/hooks/use-editor";
+import { fadeVariants } from "@/lib/animations";
 import { zoomPercent } from "@/lib/editor/geometry";
 import { describeCalibration, PLAN_UNITS_PER_MM } from "@/lib/editor/sheet";
 import { formatWattage } from "@/lib/editor/quantities";
 import {
+  AlertCircleIcon,
   CheckCircle2Icon,
+  ClockIcon,
   Loader2Icon,
   MagnetIcon,
   MaximizeIcon,
@@ -32,10 +36,11 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
     fitToScreen,
     resetView,
     saveStatus,
+    saveMode = "local",
+    saveError = null,
     selection,
     snapEnabled,
     toggleSnap,
-    sheetOrientation,
     sheetSize,
     planScale,
     calibration,
@@ -74,8 +79,7 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
         data-testid="sheet-scale-readout"
       >
         A3 {Math.round(sheetSize.width / PLAN_UNITS_PER_MM)}×
-        {Math.round(sheetSize.height / PLAN_UNITS_PER_MM)}
-        {sheetOrientation === "portrait" ? " portrait" : " landscape"}
+        {Math.round(sheetSize.height / PLAN_UNITS_PER_MM)} landscape
         {backgroundUrl ? ` · Plan ${Math.round(planScale)}%` : ""}
       </span>
       <span
@@ -116,28 +120,66 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
       </Button>
 
       {/* Save state */}
-      <div className="ml-auto flex items-center gap-1.5 shrink-0" aria-live="polite">
-        {saveStatus === "saving" ? (
-          <>
-            <Loader2Icon className="size-3.5 animate-spin" />
-            <span className="hidden sm:inline">Saving…</span>
-          </>
-        ) : saveStatus === "unsaved" ? (
-          <>
-            <SaveIcon className="size-3.5 text-amber-500" />
-            <span className="hidden sm:inline">Unsaved…</span>
-          </>
-        ) : saveStatus === "pending_sync" ? (
-          <>
-            <CheckCircle2Icon className="size-3.5 text-amber-500" />
-            <span className="hidden sm:inline">Saved locally</span>
-          </>
-        ) : (
-          <>
-            <CheckCircle2Icon className="size-3.5 text-emerald-500" />
-            <span className="hidden sm:inline">Saved</span>
-          </>
-        )}
+      <div
+        className="ml-auto flex items-center gap-1.5 shrink-0"
+        aria-live="polite"
+        data-testid="editor-save-indicator"
+        title={
+          saveStatus === "saving"
+            ? "Saving changes…"
+            : saveStatus === "unsaved"
+              ? "Unsaved changes"
+              : saveStatus === "error"
+                ? (saveError ?? "Cloud sync error")
+                : saveStatus === "pending_sync"
+                  ? "Changes queued for cloud sync"
+                  : saveMode === "cloud"
+                    ? "Saved to cloud (confirmed by Supabase)"
+                    : "Saved locally (offline or local-only mode)"
+        }
+      >
+        <AnimatePresence mode="wait" initial={false}>
+          <motion.div
+            key={`${saveStatus}-${saveMode}`}
+            variants={fadeVariants}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            className="flex items-center gap-1.5"
+          >
+            {saveStatus === "saving" ? (
+              <>
+                <Loader2Icon className="size-3.5 animate-spin" />
+                <span className="hidden sm:inline">Saving…</span>
+              </>
+            ) : saveStatus === "unsaved" ? (
+              <>
+                <SaveIcon className="size-3.5 text-amber-500" />
+                <span className="hidden sm:inline">Unsaved…</span>
+              </>
+            ) : saveStatus === "error" ? (
+              <>
+                <AlertCircleIcon className="size-3.5 text-destructive" />
+                <span className="hidden sm:inline text-destructive font-medium">Sync error</span>
+              </>
+            ) : saveStatus === "pending_sync" ? (
+              <>
+                <ClockIcon className="size-3.5 text-amber-500 animate-pulse" />
+                <span className="hidden sm:inline text-amber-600 dark:text-amber-400">Sync pending</span>
+              </>
+            ) : saveMode === "cloud" ? (
+              <>
+                <CheckCircle2Icon className="size-3.5 text-emerald-500" />
+                <span className="hidden sm:inline text-emerald-600 dark:text-emerald-400">Saved to cloud</span>
+              </>
+            ) : (
+              <>
+                <CheckCircle2Icon className="size-3.5 text-muted-foreground" />
+                <span className="hidden sm:inline">Saved locally</span>
+              </>
+            )}
+          </motion.div>
+        </AnimatePresence>
       </div>
 
       <Separator orientation="vertical" className="h-4 shrink-0" />

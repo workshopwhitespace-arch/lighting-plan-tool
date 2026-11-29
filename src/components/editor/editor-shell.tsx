@@ -18,6 +18,7 @@ import { useEditor } from "@/hooks/use-editor";
 import { updateProject, useProjects } from "@/hooks/use-projects";
 import dynamic from "next/dynamic";
 import { buildFloor, type Floor, type Project } from "@/lib/projects";
+import { DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
 import { getCatalogEntry } from "@/lib/fixtures/catalog";
 import {
   RenameFloorDialog,
@@ -40,11 +41,9 @@ import {
   PanelRightOpenIcon,
   PencilIcon,
   PlusIcon,
-  Redo2Icon,
   Share2Icon,
   SlidersHorizontalIcon,
   Trash2Icon,
-  Undo2Icon,
   XIcon,
 } from "lucide-react";
 import Link from "next/link";
@@ -75,19 +74,50 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
   const router = useRouter();
   const { projects } = useProjects();
   const currentProject = projects.find((p) => p.id === project.id) ?? project;
+  const currentFloor = currentProject.floors?.find((f) => f.id === floor.id) ?? floor;
 
   const editor = useEditor({
     project: currentProject,
-    floorId: floor.id,
-    floorName: floor.name,
-    initialFixtures: floor.fixtures,
-    initialBackground: floor.background,
-    initialSheetOrientation: floor.sheetOrientation,
-    initialAreas: floor.areas ?? [],
-    initialModelColors: floor.modelColors,
-    initialDeletedFixtureIds: floor.deletedFixtureIds,
+    floorId: currentFloor.id,
+    floorName: currentFloor.name,
+    initialFixtures: currentFloor.fixtures,
+    initialBackground: currentFloor.background,
+    initialSheetOrientation: currentFloor.sheetOrientation,
+    initialAreas: currentFloor.areas ?? [],
+    initialModelColors: currentFloor.modelColors,
+    initialDeletedFixtureIds: currentFloor.deletedFixtureIds,
   });
-  const savedOpacity = floor.background?.opacity ?? floor.backgroundOpacity;
+
+  // Always supply the real-time live fixture state to the export dialog
+  const liveProject = React.useMemo(() => {
+    const baseFloors = currentProject.floors ?? [];
+    const activeFixtures = editor.doc?.fixtures ?? currentFloor.fixtures ?? [];
+    const activeAreas = editor.doc?.areas ?? currentFloor.areas ?? [];
+    const activeModelColors = editor.doc?.modelColors ?? currentFloor.modelColors;
+    const nextFloors = baseFloors.map((fl) => {
+      if (fl.id === currentFloor.id) {
+        return {
+          ...fl,
+          fixtures: activeFixtures,
+          areas: activeAreas,
+          modelColors: activeModelColors,
+        };
+      }
+      return fl;
+    });
+    return {
+      ...currentProject,
+      floors: nextFloors,
+    };
+  }, [
+    currentProject,
+    currentFloor.id,
+    currentFloor.fixtures,
+    currentFloor.areas,
+    currentFloor.modelColors,
+    editor.doc,
+  ]);
+  const savedOpacity = currentFloor.background?.opacity ?? currentFloor.backgroundOpacity;
   const initialOpacity =
     typeof savedOpacity === "number" && !Number.isNaN(savedOpacity)
       ? (savedOpacity <= 1 ? Math.round(savedOpacity * 100) : Math.round(savedOpacity))
@@ -134,7 +164,9 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
     },
     [editor, floor.id, project.id],
   );
-  const [activeAreaColor, setActiveAreaColor] = React.useState<string>("#2563EB");
+  const [activeAreaColor, setActiveAreaColor] = React.useState<string>(
+    DEFAULT_PALETTE_COLOR.hex,
+  );
   const [activeAreaOpacity, setActiveAreaOpacity] = React.useState<number>(0.18);
   const [leftSidebarOpen, setLeftSidebarOpen] = React.useState(true);
   const [rightSidebarOpen, setRightSidebarOpen] = React.useState(true);
@@ -173,8 +205,8 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
       className="flex h-[calc(100svh-3.5rem)] w-full flex-col overflow-hidden bg-background"
     >
       {/* ── Editor header ──────────────────────────────────────────────── */}
-      <header className="relative z-20 flex h-12 shrink-0 items-center justify-between border-b bg-background/95 px-3 backdrop-blur">
-        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2 text-sm z-10">
+      <header className="relative z-20 flex h-12 shrink-0 items-center justify-between gap-2 border-b bg-background/95 px-3 backdrop-blur">
+        <div className="flex min-w-0 shrink-0 items-center gap-1.5 sm:gap-2 text-sm z-10">
           <Button asChild variant="ghost" size="sm" title="Back to projects" className="h-7 px-1.5 sm:px-2 text-xs gap-1">
             <Link href="/projects" onClick={() => editor.flushAutosave()}>
               <ArrowLeftIcon className="size-3.5" />
@@ -182,7 +214,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
             </Link>
           </Button>
 
-          <span className="max-w-20 sm:max-w-36 md:max-w-48 truncate font-semibold">
+          <span className="max-w-20 sm:max-w-32 lg:max-w-36 xl:max-w-48 truncate font-semibold">
             {project.name}
           </span>
           <span className="text-muted-foreground">/</span>
@@ -225,7 +257,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
               variant="ghost"
               onClick={() => setRenameFloorOpen(true)}
               title="Rename this floor"
-              aria-label={`Rename floor ${floor.name}`}
+              aria-label={floor.name ? `Rename floor ${floor.name}` : "Rename floor"}
             >
               <PencilIcon className="size-3" aria-hidden />
             </Button>
@@ -249,7 +281,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
                   ? "Cannot delete the only remaining floor"
                   : "Delete this floor"
               }
-              aria-label={`Delete floor ${floor.name}`}
+              aria-label={floor.name ? `Delete floor ${floor.name}` : "Delete floor"}
               className={
                 floors.length <= 1
                   ? "text-muted-foreground/50 hover:bg-transparent cursor-not-allowed"
@@ -261,12 +293,12 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           </div>
         </div>
 
-        {/* Center: Drawing Editor Toolbar horizontally centered across the ENTIRE editor page/header on desktop */}
+        {/* Center: Drawing Editor Toolbar centered between project breadcrumb and export controls */}
         <div
           data-testid="header-centered-toolbar-container"
-          className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 hidden lg:flex items-center justify-center max-w-[calc(100%-380px)]"
+          className="z-10 hidden lg:flex flex-1 min-w-0 items-center overflow-x-auto scrollbar-none px-1"
         >
-          <div className="pointer-events-auto flex items-center">
+          <div className="mx-auto flex items-center shrink-0">
             <DrawingToolsBar
               editor={editor}
               activeAreaColor={activeAreaColor}
@@ -297,10 +329,15 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           </Button>
 
           <ExportCenterDialog
-            project={currentProject}
+            project={liveProject}
             defaultFloorId={floor.id}
             trigger={
-              <Button size="sm" variant="outline" className="h-7 gap-1 text-xs px-2 sm:px-2.5">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1 text-xs px-2 sm:px-2.5"
+                onClick={() => editor.flushAutosave()}
+              >
                 <Share2Icon className="size-3.5" />
                 <span className="hidden sm:inline">Export PPTX / PDF</span>
                 <span className="sm:hidden">Export</span>
@@ -537,30 +574,6 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           className="h-7 w-7 text-muted-foreground hover:text-foreground"
         >
           <MaximizeIcon className="size-3" />
-        </Button>
-
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          onClick={editor.undo}
-          disabled={!editor.undoAvailable}
-          title="Undo"
-          className="h-7 w-7 text-muted-foreground disabled:opacity-40"
-        >
-          <Undo2Icon className="size-3" />
-        </Button>
-
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          onClick={editor.redo}
-          disabled={!editor.redoAvailable}
-          title="Redo"
-          className="h-7 w-7 text-muted-foreground disabled:opacity-40"
-        >
-          <Redo2Icon className="size-3" />
         </Button>
       </div>
 

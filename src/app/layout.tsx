@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Inter } from "next/font/google";
 import "./globals.css";
 import { AppShell } from "@/components/layout/app-shell";
+import { MotionProvider } from "@/components/providers/motion-provider";
 import { AuthProvider } from "@/lib/supabase/auth-context";
 import { AutoMigrationProvider } from "@/lib/supabase/auto-migration-context";
 
@@ -28,11 +29,13 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       data-scroll-behavior="smooth"
     >
       <body className="flex min-h-full flex-col">
-        <AuthProvider>
-          <AutoMigrationProvider>
-            <AppShell>{children}</AppShell>
-          </AutoMigrationProvider>
-        </AuthProvider>
+        <MotionProvider>
+          <AuthProvider>
+            <AutoMigrationProvider>
+              <AppShell>{children}</AppShell>
+            </AutoMigrationProvider>
+          </AuthProvider>
+        </MotionProvider>
       </body>
     </html>
   );

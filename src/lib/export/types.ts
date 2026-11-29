@@ -27,7 +27,7 @@ export interface TitleBlockInfo {
 
 export interface ExportOptions {
   format: ExportFormat;
-  selectedFloorIds: string[];
+  selectedFloorIds: string[] | readonly string[];
   includeCover: boolean;
   includeDrawings: boolean;
   includeSchedules: boolean;
@@ -115,8 +115,8 @@ export function getProjectExportSettings(
   }
 
   return {
-    includeFinish: includeFinish !== false,
-    includeCct: includeCct !== false,
+    includeFinish: includeFinish === true,
+    includeCct: includeCct === true,
   };
 }
 

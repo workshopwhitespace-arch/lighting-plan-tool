@@ -17,6 +17,11 @@ import {
   uploadFixtureImageToCloud,
   normalizeFixtureStoragePath,
 } from "./storage";
+import {
+  upsertDrawingMetadata,
+  isCloudDrawingNewer,
+  type CloudDrawingSummary,
+} from "./drawings-sync";
 
 export interface LocalDataInventory {
   projects: Project[];
@@ -319,18 +324,42 @@ export async function checkMigrationNeeded(
   }
 
   try {
-    const [existingProjectsRes, existingDrawingsRes, existingFixturesRes] = await Promise.all([
-      supabase.from("projects").select("id").eq("user_id", user.id),
-      supabase.from("drawings").select("floor_id"),
-      supabase.from("fixtures").select("id").eq("user_id", user.id),
-    ]);
+    if (!user?.id) {
+      return {
+        needed: false,
+        reason: "Authenticated user ID is required for migration.",
+        inventory,
+        pendingCounts: { projects: 0, floors: 0, fixtures: 0, drawings: 0, library: 0 },
+      };
+    }
+
+    const activeFloorIds = new Set<string>();
+    for (const p of inventory.projects) {
+      for (const f of p.floors ?? []) {
+        activeFloorIds.add(f.id);
+      }
+    }
+
+    const [existingProjectsRes, existingFloorsRes, existingDrawingsRes, existingFixturesRes] =
+      await Promise.all([
+        supabase.from("projects").select("id").eq("user_id", user.id),
+        supabase.from("floors").select("id"),
+        supabase.from("drawings").select("floor_id"),
+        supabase.from("fixtures").select("id").eq("user_id", user.id),
+      ]);
 
     const existingProjectIds = new Set((existingProjectsRes.data || []).map((p: { id: string }) => p.id));
+    const existingFloorIds = new Set((existingFloorsRes.data || []).map((f: { id: string }) => f.id));
     const existingDrawingFloorIds = new Set((existingDrawingsRes.data || []).map((d: { floor_id: string }) => d.floor_id));
     const existingFixtureIds = new Set((existingFixturesRes.data || []).map((f: { id: string }) => f.id));
 
     const pendingProjects = inventory.projects.filter((p) => !existingProjectIds.has(p.id));
-    const pendingDrawings = inventory.drawings.filter((d) => !existingDrawingFloorIds.has(d.floorId));
+    const pendingDrawings = inventory.drawings.filter((d) => {
+      if (existingDrawingFloorIds.has(d.floorId)) return false;
+      // Ignore orphaned IndexedDB drawing blobs whose parent floor exists neither locally nor in cloud
+      if (!activeFloorIds.has(d.floorId) && !existingFloorIds.has(d.floorId)) return false;
+      return true;
+    });
     const pendingLibrary = inventory.customVariants.filter((f) => !existingFixtureIds.has(f.id));
 
     let pendingFloors = 0;
@@ -399,13 +428,105 @@ export async function migrateLocalDataToSupabase(
     data: { user },
   } = await supabase.auth.getUser();
 
-  if (!user) {
+  if (!user || !user.id) {
     throw new Error("You must be authenticated to migrate local data to the cloud.");
   }
 
   if (!acquireMigrationLock(user.id)) {
     throw new Error(`Migration is already in progress for user ${user.id}.`);
   }
+
+  /**
+   * Ensures parent project and floor exist in Supabase and belong to the
+   * authenticated user before uploading or upserting child drawings.
+   * Existing cloud project/floor rows are preserved without overwriting.
+   */
+  const ensureOwnedProjectAndFloor = async (
+    project: Project,
+    floor: Floor,
+    floorSortOrder: number,
+    existingProjectIds: Set<string>,
+    verifiedFloorProjectMap: Map<string, string>,
+  ): Promise<{ projectId: string; floorId: string }> => {
+    if (!project.id || !floor.id) {
+      throw new Error("Invalid project_id or floor_id for drawing migration.");
+    }
+
+    const cachedProjectId = verifiedFloorProjectMap.get(floor.id);
+    if (cachedProjectId === project.id) {
+      return { projectId: project.id, floorId: floor.id };
+    }
+
+    // 1. Verify or create parent project owned by authenticated user.id
+    const { data: cloudProj, error: cloudProjErr } = await supabase
+      .from("projects")
+      .select("id, user_id")
+      .eq("id", project.id)
+      .maybeSingle();
+
+    if (cloudProjErr) throw cloudProjErr;
+
+    if (cloudProj) {
+      if (cloudProj.user_id !== user.id) {
+        throw Object.assign(
+          new Error(`new row violates row-level security policy for table "projects" (project ${project.id} is not owned by current user)`),
+          { code: "42501" },
+        );
+      }
+      existingProjectIds.add(project.id);
+    } else {
+      const now = new Date().toISOString();
+      const { error: projErr } = await supabase.from("projects").upsert(
+        {
+          id: project.id,
+          user_id: user.id,
+          name: project.name,
+          client: project.client || "",
+          notes: project.notes || "",
+          created_at: project.createdAt || now,
+          updated_at: project.updatedAt || now,
+        },
+        { onConflict: "id" },
+      );
+      if (projErr) throw projErr;
+      existingProjectIds.add(project.id);
+    }
+
+    // 2. Verify or create parent floor belonging to project.id
+    const { data: cloudFloor, error: cloudFloorErr } = await supabase
+      .from("floors")
+      .select("id, project_id")
+      .eq("id", floor.id)
+      .maybeSingle();
+
+    if (cloudFloorErr) throw cloudFloorErr;
+
+    if (cloudFloor) {
+      if (cloudFloor.project_id !== project.id) {
+        throw Object.assign(
+          new Error(`Floor ${floor.id} belongs to project ${cloudFloor.project_id}, expected ${project.id}.`),
+          { code: "42501" },
+        );
+      }
+    } else {
+      const now = new Date().toISOString();
+      const { error: floorErr } = await supabase.from("floors").upsert(
+        {
+          id: floor.id,
+          project_id: project.id,
+          name: floor.name,
+          sort_order: floorSortOrder,
+          created_at: now,
+          updated_at: now,
+        },
+        { onConflict: "id" },
+      );
+      if (floorErr) throw floorErr;
+    }
+
+    verifiedFloorProjectMap.set(floor.id, project.id);
+    return { projectId: project.id, floorId: floor.id };
+  };
 
   try {
     const inventory = await inspectLocalData();
@@ -603,16 +724,56 @@ export async function migrateLocalDataToSupabase(
       }
     }
 
+    const verifiedFloorProjectMap = new Map<string, string>();
+    const floorMap = new Map<string, { project: Project; floor: Floor; sortOrder: number }>();
+    for (const p of inventory.projects) {
+      const floors = p.floors ?? [];
+      for (let fIdx = 0; fIdx < floors.length; fIdx++) {
+        const f = floors[fIdx];
+        floorMap.set(f.id, { project: p, floor: f, sortOrder: fIdx });
+      }
+    }
+
+    // Track parent projects & floors needed when retrying failed child items
+    const retryParentProjectIds = new Set<string>();
+    const retryParentFloorIds = new Set<string>();
+    if (retrySet) {
+      for (const project of inventory.projects) {
+        if (retrySet.has(project.id)) {
+          retryParentProjectIds.add(project.id);
+        }
+        for (const floor of project.floors ?? []) {
+          const hasRetryFixture = (floor.fixtures ?? []).some((fix) => retrySet.has(fix.id));
+          if (retrySet.has(floor.id) || retrySet.has(project.id) || hasRetryFixture) {
+            retryParentProjectIds.add(project.id);
+            retryParentFloorIds.add(floor.id);
+          }
+        }
+      }
+      for (const retryId of retrySet) {
+        const parentMatch = floorMap.get(retryId);
+        if (parentMatch) {
+          retryParentProjectIds.add(parentMatch.project.id);
+          retryParentFloorIds.add(parentMatch.floor.id);
+        }
+      }
+    }
+
     // ── 2. Migrate projects, floors, and fixture instances ─────────────────────
     for (const project of inventory.projects) {
-      if (retrySet && !retrySet.has(project.id)) {
+      if (retrySet && !retrySet.has(project.id) && !retryParentProjectIds.has(project.id)) {
         continue;
       }
 
+      const isParentOnlyForRetry = Boolean(retrySet && !retrySet.has(project.id));
       const isProjectInCloud = existingProjectIds.has(project.id);
-      if (isProjectInCloud && !retrySet) {
-        skippedExistingCounts.projects++;
-        updateProgress("migrating-projects", `Preserving cloud project: ${project.name}`);
+      let projectFailed = false;
+
+      if (isProjectInCloud && (!retrySet || isParentOnlyForRetry)) {
+        if (!retrySet) {
+          skippedExistingCounts.projects++;
+          updateProgress("migrating-projects", `Preserving cloud project: ${project.name}`);
+        }
       } else {
         updateProgress("migrating-projects", `Project: ${project.name}`);
         try {
@@ -631,8 +792,10 @@ export async function migrateLocalDataToSupabase(
             );
             if (projErr) throw projErr;
           });
+          existingProjectIds.add(project.id);
           migratedCounts.projects++;
         } catch (err) {
+          projectFailed = true;
           const formatted = formatSupabaseError("upsert public.projects", err);
           failedItems.push({
             id: project.id,
@@ -643,31 +806,69 @@ export async function migrateLocalDataToSupabase(
         }
       }
 
+      if (projectFailed) {
+        continue;
+      }
+
       // Migrate child floors and fixture instances
       const floors = project.floors ?? [];
       for (let fIdx = 0; fIdx < floors.length; fIdx++) {
         const floor = floors[fIdx];
-        updateProgress("migrating-floors", `Floor: ${floor.name}`);
+        if (
+          retrySet &&
+          !retrySet.has(project.id) &&
+          !retrySet.has(floor.id) &&
+          !retryParentFloorIds.has(floor.id)
+        ) {
+          continue;
+        }
+
+        const isFloorParentOnlyForRetry = Boolean(
+          retrySet && !retrySet.has(project.id) && !retrySet.has(floor.id),
+        );
+
         try {
-          await withRetry(async () => {
-            const { error: floorErr } = await supabase.from("floors").upsert(
-              {
-                id: floor.id,
-                project_id: project.id,
-                name: floor.name,
-                sort_order: fIdx,
-                created_at: new Date().toISOString(),
-                updated_at: new Date().toISOString(),
-              },
-              { onConflict: "id" },
+          if (isFloorParentOnlyForRetry) {
+            await withRetry(() =>
+              ensureOwnedProjectAndFloor(
+                project,
+                floor,
+                fIdx,
+                existingProjectIds,
+                verifiedFloorProjectMap,
+              ),
             );
-            if (floorErr) throw floorErr;
-          });
-          migratedCounts.floors++;
+          } else {
+            updateProgress("migrating-floors", `Floor: ${floor.name}`);
+            await withRetry(async () => {
+              const { error: floorErr } = await supabase.from("floors").upsert(
+                {
+                  id: floor.id,
+                  project_id: project.id,
+                  name: floor.name,
+                  sort_order: fIdx,
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                },
+                { onConflict: "id" },
+              );
+              if (floorErr) throw floorErr;
+            });
+            verifiedFloorProjectMap.set(floor.id, project.id);
+            migratedCounts.floors++;
+          }
 
           // Fixture instances for this floor
           const fixtures = floor.fixtures ?? [];
           for (const fix of fixtures) {
+            if (
+              retrySet &&
+              !retrySet.has(project.id) &&
+              !retrySet.has(floor.id) &&
+              !retrySet.has(fix.id)
+            ) {
+              continue;
+            }
             updateProgress("migrating-fixtures", `Fixture ${fix.model} (${fix.id.slice(0, 8)})`);
             try {
               await withRetry(async () => {
@@ -746,13 +947,6 @@ export async function migrateLocalDataToSupabase(
     }
 
     // ── 3. Migrate Drawings from IndexedDB to Supabase Storage ─────────────────
-    const floorMap = new Map<string, { project: Project; floor: Floor }>();
-    for (const p of inventory.projects) {
-      for (const f of p.floors ?? []) {
-        floorMap.set(f.id, { project: p, floor: f });
-      }
-    }
-
     for (const item of inventory.drawings) {
       if (retrySet && !retrySet.has(item.floorId)) {
         continue;
@@ -784,8 +978,92 @@ export async function migrateLocalDataToSupabase(
         continue;
       }
 
-      // Skip drawing if already uploaded in cloud unless retrying
-      if (!retrySet && existingDrawingFloorIds.has(item.floorId)) {
+      // Resolve and verify valid project_id + floor_id owned by user.id BEFORE Storage upload
+      let resolvedProjectId: string | null = null;
+      if (match) {
+        try {
+          const ensured = await withRetry(() =>
+            ensureOwnedProjectAndFloor(
+              match.project,
+              match.floor,
+              match.sortOrder,
+              existingProjectIds,
+              verifiedFloorProjectMap,
+            ),
+          );
+          resolvedProjectId = ensured.projectId;
+        } catch (err) {
+          const formatted = formatSupabaseError("verify drawing parent project/floor ownership", err);
+          failedItems.push({
+            id: item.floorId,
+            type: "drawing",
+            name: drawingName,
+            ...formatted,
+          });
+          continue;
+        }
+      } else {
+        // Drawing is not in local active projects; check if an owned floor exists in Supabase
+        try {
+          const { data: cloudFloor, error: cloudFloorErr } = await supabase
+            .from("floors")
+            .select("id, project_id")
+            .eq("id", item.floorId)
+            .maybeSingle();
+
+          if (cloudFloorErr) throw cloudFloorErr;
+
+          if (cloudFloor?.id && cloudFloor?.project_id) {
+            resolvedProjectId = cloudFloor.project_id;
+            verifiedFloorProjectMap.set(cloudFloor.id, cloudFloor.project_id);
+          } else {
+            // Orphaned IndexedDB blob whose parent project/floor was deleted locally and does not exist in cloud.
+            // Skip safely instead of uploading orphan files or triggering 42501 RLS errors on public.drawings.
+            console.warn(
+              `[Migration] Skipping orphaned drawing "${drawingName}" (${item.floorId}): parent floor does not exist locally or in cloud.`,
+            );
+            updateProgress("uploading-drawings", `Skipped orphaned drawing: ${drawingName}`);
+            continue;
+          }
+        } catch (err) {
+          const formatted = formatSupabaseError("verify parent public.floors", err);
+          failedItems.push({
+            id: item.floorId,
+            type: "drawing",
+            name: drawingName,
+            ...formatted,
+          });
+          continue;
+        }
+      }
+
+      // Check existing cloud drawing metadata to preserve newer cloud drawings and prevent duplicates
+      let existingCloudDrawing: CloudDrawingSummary | null = null;
+      try {
+        const { data: cloudDrawingRow, error: existingDrawErr } = await supabase
+          .from("drawings")
+          .select("id, floor_id, project_id, storage_path, updated_at, imported_at, created_at")
+          .eq("floor_id", item.floorId)
+          .maybeSingle();
+
+        if (!existingDrawErr && cloudDrawingRow) {
+          existingCloudDrawing = cloudDrawingRow as CloudDrawingSummary;
+        }
+      } catch {
+        // Proceed using pre-flight existingDrawingFloorIds check below
+      }
+
+      const localDrawingTimestamp =
+        match?.floor?.background?.importedAt ||
+        match?.project?.updatedAt ||
+        match?.project?.createdAt ||
+        null;
+      const cloudHasValidDrawing =
+        Boolean(existingCloudDrawing?.storage_path) ||
+        (!retrySet && existingDrawingFloorIds.has(item.floorId));
+      const cloudIsStrictlyNewer = isCloudDrawingNewer(existingCloudDrawing, localDrawingTimestamp);
+
+      if (cloudHasValidDrawing && (!retrySet || cloudIsStrictlyNewer)) {
         skippedExistingCounts.drawings++;
         updateProgress("uploading-drawings", `Preserving cloud drawing: ${drawingName}`);
         continue;
@@ -793,9 +1071,11 @@ export async function migrateLocalDataToSupabase(
 
       updateProgress("uploading-drawings", `Drawing: ${drawingName}`);
 
+      let uploadedStoragePath: string | null = null;
       try {
+        const cleanFloorId = sanitizeStorageName(item.floorId);
         const cleanName = sanitizeStorageName(drawingName);
-        const storagePath = `${user.id}/${item.floorId}/${Date.now()}_${cleanName}`;
+        const storagePath = `${user.id}/${cleanFloorId}/${Date.now()}_${cleanName}`;
 
         await withRetry(async () => {
           const { error: uploadErr } = await supabase.storage
@@ -806,34 +1086,43 @@ export async function migrateLocalDataToSupabase(
             });
           if (uploadErr) throw uploadErr;
         });
+        uploadedStoragePath = storagePath;
 
-        // Upsert drawing metadata row in drawings table
+        // Upsert drawing metadata row in drawings table using verified project_id + floor_id
         const meta = match?.floor?.background;
+        const now = new Date().toISOString();
         await withRetry(async () => {
-          const { error: dbErr } = await supabase.from("drawings").upsert(
-            {
-              id: item.floorId,
-              floor_id: item.floorId,
-              kind: meta?.kind || "image",
-              name: drawingName,
-              mime: item.blob.type || meta?.mime || "image/png",
-              size_bytes: item.blob.size || meta?.sizeBytes || 0,
-              width: meta?.width || 1200,
-              height: meta?.height || 800,
-              page_count: meta?.pageCount ?? null,
-              page: meta?.page ?? null,
-              storage_path: storagePath,
-              imported_at: meta?.importedAt || new Date().toISOString(),
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: "floor_id" },
-          );
+          const { error: dbErr } = await upsertDrawingMetadata(supabase, {
+            id: existingCloudDrawing?.id || item.floorId,
+            floor_id: item.floorId,
+            project_id: resolvedProjectId,
+            kind: meta?.kind || "image",
+            name: drawingName,
+            mime: item.blob.type || meta?.mime || "image/png",
+            size_bytes: item.blob.size || meta?.sizeBytes || 0,
+            width: meta?.width || 1200,
+            height: meta?.height || 800,
+            page_count: meta?.pageCount ?? null,
+            page: meta?.page ?? null,
+            storage_path: storagePath,
+            imported_at: meta?.importedAt || now,
+            created_at: existingCloudDrawing?.created_at || now,
+            updated_at: now,
+          });
           if (dbErr) throw dbErr;
         });
 
+        existingDrawingFloorIds.add(item.floorId);
         migratedCounts.drawings++;
       } catch (err) {
+        // Best-effort cleanup of uploaded storage object if DB metadata upsert failed
+        if (uploadedStoragePath) {
+          try {
+            await supabase.storage.from(DRAWINGS_BUCKET).remove([uploadedStoragePath]);
+          } catch {
+            // Non-fatal cleanup failure
+          }
+        }
         const formatted = formatSupabaseError("upload drawing / upsert public.drawings", err);
         failedItems.push({
           id: item.floorId,

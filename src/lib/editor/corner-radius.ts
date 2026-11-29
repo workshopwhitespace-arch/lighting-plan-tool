@@ -11,6 +11,12 @@ export interface CornerRadii {
   bl: number;
 }
 
+export type PolygonPathSegment =
+  | { type: "move"; x: number; y: number }
+  | { type: "line"; x: number; y: number }
+  | { type: "curve"; cpX: number; cpY: number; endX: number; endY: number }
+  | { type: "close" };
+
 /**
  * Extracts normalized corner radii for a rectangle area shape.
  */
@@ -116,16 +122,20 @@ export function getPolygonRadii(area: Partial<AreaShape>): number[] {
 }
 
 /**
- * Builds an SVG path string for a polygon with rounded corners.
- * Uses quadratic bezier curves between tangent points along adjacent edges.
+ * Computes geometric path segments for a closed polygon with rounded corners.
+ * Returns shared path segments usable across SVG, PDF, and PowerPoint renderers.
  */
-export function getRoundedPolygonPath(points: AreaPoint[], radii: number[]): string {
+export function getPolygonSegments(points: AreaPoint[], radii: number[]): PolygonPathSegment[] {
   const n = points.length;
-  if (n < 3) return "";
+  if (n < 3) return [];
 
   const allZero = radii.every((r) => r <= 0);
   if (allZero) {
-    return `M ${points[0].x} ${points[0].y} ` + points.slice(1).map((p) => `L ${p.x} ${p.y}`).join(" ") + " Z";
+    return [
+      { type: "move", x: points[0].x, y: points[0].y },
+      ...points.slice(1).map((p) => ({ type: "line" as const, x: p.x, y: p.y })),
+      { type: "close" as const },
+    ];
   }
 
   // Pre-calculate tangent start and end points for each vertex
@@ -135,7 +145,7 @@ export function getRoundedPolygonPath(points: AreaPoint[], radii: number[]): str
     const prev = points[(i - 1 + n) % n];
     const curr = points[i];
     const next = points[(i + 1) % n];
-    const radius = radii[i] ?? 0;
+    const radius = Math.max(0, radii[i] ?? 0);
 
     const dx1 = prev.x - curr.x;
     const dy1 = prev.y - curr.y;
@@ -161,10 +171,12 @@ export function getRoundedPolygonPath(points: AreaPoint[], radii: number[]): str
       continue;
     }
 
-    // Tangent distance from vertex
+    // Tangent distance from vertex along both edges
     const halfAngle = angle / 2;
     const tanHalf = Math.tan(halfAngle);
-    const d = Math.min(radius / tanHalf, Math.min(len1 / 2, len2 / 2));
+    // Clamp to at most half of adjacent edge lengths so adjacent corners never overlap
+    const maxD = Math.min(len1 * 0.499, len2 * 0.499);
+    const d = Math.min(radius / tanHalf, maxD);
 
     const t1 = { x: curr.x + u1.x * d, y: curr.y + u1.y * d };
     const t2 = { x: curr.x + u2.x * d, y: curr.y + u2.y * d };
@@ -172,31 +184,64 @@ export function getRoundedPolygonPath(points: AreaPoint[], radii: number[]): str
     tangents.push({ t1, t2, isCorner: true });
   }
 
-  let path = "";
-  // Start at tangent end of vertex 0 or point 0
-  const start = tangents[0].isCorner ? tangents[0].t2 : points[0];
-  path += `M ${start.x} ${start.y} `;
+  const segments: PolygonPathSegment[] = [];
 
-  for (let i = 1; i <= n; i++) {
-    const idx = i % n;
-    const curr = points[idx];
-    const tan = tangents[idx];
+  // Start at tangent end of vertex 0 if it's a corner, otherwise vertex 0 itself
+  if (tangents[0].isCorner) {
+    segments.push({ type: "move", x: tangents[0].t2.x, y: tangents[0].t2.y });
+  } else {
+    segments.push({ type: "move", x: points[0].x, y: points[0].y });
+  }
 
+  // Visit vertices 1 through n - 1
+  for (let i = 1; i < n; i++) {
+    const curr = points[i];
+    const tan = tangents[i];
     if (tan.isCorner) {
-      path += `L ${tan.t1.x} ${tan.t1.y} `;
-      path += `Q ${curr.x} ${curr.y} ${tan.t2.x} ${tan.t2.y} `;
+      segments.push({ type: "line", x: tan.t1.x, y: tan.t1.y });
+      segments.push({ type: "curve", cpX: curr.x, cpY: curr.y, endX: tan.t2.x, endY: tan.t2.y });
     } else {
-      path += `L ${curr.x} ${curr.y} `;
+      segments.push({ type: "line", x: curr.x, y: curr.y });
     }
   }
 
-  // If vertex 0 is a corner, complete the round of vertex 0
+  // Connect cleanly to vertex 0 (and curve around vertex 0 if rounded)
   if (tangents[0].isCorner) {
-    path += `L ${tangents[0].t1.x} ${tangents[0].t1.y} `;
-    path += `Q ${points[0].x} ${points[0].y} ${tangents[0].t2.x} ${tangents[0].t2.y} `;
+    segments.push({ type: "line", x: tangents[0].t1.x, y: tangents[0].t1.y });
+    segments.push({
+      type: "curve",
+      cpX: points[0].x,
+      cpY: points[0].y,
+      endX: tangents[0].t2.x,
+      endY: tangents[0].t2.y,
+    });
+    segments.push({ type: "close" });
+  } else {
+    segments.push({ type: "close" });
   }
 
-  path += "Z";
-  return path;
+  return segments;
 }
 
+/**
+ * Builds an SVG path string for a polygon with rounded corners.
+ * Uses quadratic bezier curves between tangent points along adjacent edges.
+ */
+export function getRoundedPolygonPath(points: AreaPoint[], radii: number[]): string {
+  const segments = getPolygonSegments(points, radii);
+  if (segments.length === 0) return "";
+  return segments
+    .map((seg) => {
+      switch (seg.type) {
+        case "move":
+          return `M ${seg.x} ${seg.y}`;
+        case "line":
+          return `L ${seg.x} ${seg.y}`;
+        case "curve":
+          return `Q ${seg.cpX} ${seg.cpY} ${seg.endX} ${seg.endY}`;
+        case "close":
+          return "Z";
+      }
+    })
+    .join(" ");
+}

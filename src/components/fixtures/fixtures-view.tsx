@@ -332,10 +332,6 @@ export function FixturesView() {
       setFormError("Please select a symbol.");
       return false;
     }
-    if (form.wattages.length === 0) {
-      setFormError("Select at least one wattage variant.");
-      return false;
-    }
     setFormError(null);
     return true;
   };
@@ -1012,7 +1008,7 @@ export function FixturesView() {
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label>Wattage variants</Label>
+                <Label>Wattage variants <span className="text-muted-foreground font-normal">(optional)</span></Label>
                 <Popover open={wattageOpen} onOpenChange={setWattageOpen}>
                   <PopoverTrigger asChild>
                     <button
@@ -1029,7 +1025,7 @@ export function FixturesView() {
                       >
                         {form.wattages.length > 0
                           ? formatWattagesWithLabels(form.wattages, form.wattageLabels)
-                          : "Select Wattage"}
+                          : "Select Wattage (optional)"}
                       </span>
                       <ChevronDownIcon className="size-4 opacity-50 shrink-0 pointer-events-none" />
                     </button>
@@ -1129,7 +1125,7 @@ export function FixturesView() {
               </Button>
               <Button
                 type="submit"
-                disabled={!form.series || !form.symbol || form.wattages.length === 0 || !form.model.trim() || isFormSaving}
+                disabled={!form.series || !form.symbol || !form.model.trim() || isFormSaving}
               >
                 {isFormSaving
                   ? "Saving..."

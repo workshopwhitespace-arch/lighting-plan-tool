@@ -1,12 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
   FIXED_20_PALETTE,
+  BALANCED_20_PALETTE,
+  PALETTE_DISPLAY_ORDER,
   DEFAULT_PALETTE_COLOR,
   getPaletteColorByIndex,
   findPaletteColorByHex,
+  getModelWattageKey,
+  hexToRgb,
   computeAutomaticFixtureColor,
 } from "./palette";
-import type { FixtureInstance } from "./types";
+import {
+  applyVariantColorMappingToDoc,
+  applyVariantColorMappingToOtherFloors,
+} from "./fixture-ops";
+import type { EditorDoc, FixtureInstance } from "./types";
+import type { Floor } from "@/lib/projects";
 
 function createMockFixture(id: string, x: number, y: number, color: string): FixtureInstance {
   return {
@@ -52,11 +61,11 @@ describe("Fixed 20-Color Palette (Phase 8E)", () => {
   it("finds colors by HEX case-insensitively", () => {
     const rose = findPaletteColorByHex("#e06d85");
     expect(rose?.name).toBe("Pastel Rose");
-    expect(rose?.index).toBe(1);
+    expect(rose?.index).toBe(5);
 
-    const periwinkle = findPaletteColorByHex("#637fd5");
-    expect(periwinkle?.name).toBe("Pastel Periwinkle");
-    expect(periwinkle?.index).toBe(10);
+    const sage = findPaletteColorByHex("#82a066");
+    expect(sage?.name).toBe("Pastel Sage");
+    expect(sage?.index).toBe(1);
 
     const unknown = findPaletteColorByHex("#000000");
     expect(unknown).toBeUndefined();
@@ -64,12 +73,12 @@ describe("Fixed 20-Color Palette (Phase 8E)", () => {
 });
 
 describe("Sequential Automatic Fixture Color Assignment", () => {
-  it("assigns Color 1 (#E06D85) for the very first fixture", () => {
+  it("assigns Color 1 (#82A066) for the very first fixture", () => {
     const result = computeAutomaticFixtureColor({
       existingFixtures: [],
     });
     expect(result.hex).toBe(DEFAULT_PALETTE_COLOR.hex);
-    expect(result.hex).toBe("#E06D85");
+    expect(result.hex).toBe("#82A066");
     expect(result.paletteIndex).toBe(1);
     expect(result.colorMode).toBe("auto");
     expect(result.isAllAssigned).toBe(false);
@@ -135,6 +144,191 @@ describe("Sequential Automatic Fixture Color Assignment", () => {
     // Deterministic fallback wraps to Color 1
     expect(result.paletteIndex).toBe(1);
     expect(result.hex).toBe(FIXED_20_PALETTE[0].hex);
+  });
+
+  it("assigns distinct sequential colors to different wattage variants of the same fixture model and reuses them across floors", () => {
+    const spark1 = createMockFixture("fx-1", 100, 100, FIXED_20_PALETTE[0].hex);
+    spark1.typeId = "spark";
+    spark1.model = "SPARK";
+    spark1.wattage = 1;
+    spark1.paletteIndex = 1;
+
+    // SPARK 1W = Color 1 -> SPARK 3W gets Color 2, SPARK 7W gets Color 3, PROFILE LIGHT gets Color 4
+    const assigned3 = computeAutomaticFixtureColor({
+      existingFixtures: [spark1],
+      entry: { id: "spark", model: "SPARK" },
+      wattage: 3,
+      modelColors: { "spark::1": { hex: FIXED_20_PALETTE[0].hex, paletteIndex: 1 } },
+    });
+    expect(assigned3.paletteIndex).toBe(2);
+    expect(assigned3.hex).toBe(FIXED_20_PALETTE[1].hex);
+
+    const assigned7 = computeAutomaticFixtureColor({
+      existingFixtures: [spark1],
+      entry: { id: "spark", model: "SPARK" },
+      wattage: 7,
+      modelColors: assigned3.modelColors,
+    });
+    expect(assigned7.paletteIndex).toBe(3);
+    expect(assigned7.hex).toBe(FIXED_20_PALETTE[2].hex);
+
+    const assignedProfile = computeAutomaticFixtureColor({
+      existingFixtures: [spark1],
+      entry: { id: "profile", model: "PROFILE LIGHT" },
+      wattage: 18,
+      modelColors: assigned7.modelColors,
+    });
+    expect(assignedProfile.paletteIndex).toBe(4);
+    expect(assignedProfile.hex).toBe(FIXED_20_PALETTE[3].hex);
+
+    // Changing back to SPARK 1W restores Color 1 even when SPARK 1W instances are gone from floor
+    const restored1 = computeAutomaticFixtureColor({
+      existingFixtures: [],
+      entry: { id: "spark", model: "SPARK" },
+      wattage: 1,
+      modelColors: assignedProfile.modelColors,
+    });
+    expect(restored1.paletteIndex).toBe(1);
+    expect(restored1.hex).toBe(FIXED_20_PALETTE[0].hex);
+
+    // On Floor 2, placing SPARK 3W reuses Color 2 from projectFloors
+    const floor2Spark3 = computeAutomaticFixtureColor({
+      existingFixtures: [],
+      entry: { id: "spark", model: "SPARK" },
+      wattage: 3,
+      projectFloors: [
+        {
+          fixtures: [spark1],
+          modelColors: assignedProfile.modelColors,
+        },
+      ],
+    });
+    expect(floor2Spark3.paletteIndex).toBe(2);
+    expect(floor2Spark3.hex).toBe(FIXED_20_PALETTE[1].hex);
+  });
+});
+
+describe("Balanced 4x5 Palette Display Order", () => {
+  it("contains the exact same 20 colors without altering hex values or indices", () => {
+    expect(BALANCED_20_PALETTE).toHaveLength(20);
+    expect(PALETTE_DISPLAY_ORDER).toHaveLength(20);
+
+    const originalHexes = new Set(FIXED_20_PALETTE.map((c) => c.hex));
+    const displayHexes = new Set(BALANCED_20_PALETTE.map((c) => c.hex));
+    expect(displayHexes).toEqual(originalHexes);
+
+    const displayIndices = new Set(BALANCED_20_PALETTE.map((c) => c.index));
+    expect(displayIndices).toEqual(new Set(FIXED_20_PALETTE.map((c) => c.index)));
+  });
+
+  it("maintains strong perceptual contrast between all horizontal and vertical neighbors in the 4x5 grid", () => {
+    const dist = (hexA: string, hexB: string) => {
+      const [r1, g1, b1] = hexToRgb(hexA);
+      const [r2, g2, b2] = hexToRgb(hexB);
+      const rm = (r1 + r2) / 2;
+      const dr = r1 - r2;
+      const dg = g1 - g2;
+      const db = b1 - b2;
+      return Math.sqrt((2 + rm / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rm) / 256) * db * db);
+    };
+
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 5; c++) {
+        const idx = r * 5 + c;
+        if (c + 1 < 5) {
+          expect(dist(BALANCED_20_PALETTE[idx].hex, BALANCED_20_PALETTE[idx + 1].hex)).toBeGreaterThanOrEqual(150);
+        }
+        if (r + 1 < 4) {
+          expect(dist(BALANCED_20_PALETTE[idx].hex, BALANCED_20_PALETTE[idx + 5].hex)).toBeGreaterThanOrEqual(150);
+        }
+      }
+    }
+  });
+});
+
+describe("Model + Wattage Color Mapping & Multi-Floor Propagation", () => {
+  it("normalizes numeric and string wattage labels to identical variant keys", () => {
+    expect(getModelWattageKey({ typeId: "spark", model: "SPARK", wattage: 12 })).toBe("spark::12");
+    expect(getModelWattageKey({ typeId: "spark", model: "SPARK", wattageLabel: "12W" })).toBe("spark::12");
+    expect(getModelWattageKey({ typeId: "spark", model: "SPARK" }, "12w")).toBe("spark::12");
+  });
+
+  it("updates only the targeted Model + Wattage variant across current doc and other floors without affecting other models or wattages", () => {
+    const spark1: FixtureInstance = {
+      ...createMockFixture("fx-1", 100, 100, FIXED_20_PALETTE[0].hex),
+      typeId: "spark",
+      model: "SPARK",
+      wattage: 1,
+      paletteIndex: 1,
+      colorMode: "auto",
+    };
+    const spark3: FixtureInstance = {
+      ...createMockFixture("fx-2", 200, 100, FIXED_20_PALETTE[1].hex),
+      typeId: "spark",
+      model: "SPARK",
+      wattage: 3,
+      paletteIndex: 2,
+      colorMode: "auto",
+    };
+    const dion10: FixtureInstance = {
+      ...createMockFixture("fx-4", 400, 100, FIXED_20_PALETTE[2].hex),
+      typeId: "dion",
+      model: "DION",
+      wattage: 10,
+      paletteIndex: 3,
+      colorMode: "auto",
+    };
+
+    const doc: EditorDoc = {
+      fixtures: [spark1, spark3, dion10],
+      modelColors: {
+        "spark::1": { hex: FIXED_20_PALETTE[0].hex, paletteIndex: 1 },
+        "spark::3": { hex: FIXED_20_PALETTE[1].hex, paletteIndex: 2 },
+        "dion::10": { hex: FIXED_20_PALETTE[2].hex, paletteIndex: 3 },
+      },
+    };
+
+    // Select Color 7 (#C6625B Pastel Terracotta) for SPARK 1W only
+    const chosen = FIXED_20_PALETTE[6];
+    const updates = {
+      "spark::1": {
+        hex: chosen.hex,
+        paletteIndex: chosen.index,
+        colorMode: "manual" as const,
+      },
+    };
+
+    const updatedDoc = applyVariantColorMappingToDoc(doc, updates);
+    expect(updatedDoc.modelColors?.["spark::1"]).toEqual({ hex: chosen.hex, paletteIndex: chosen.index });
+    expect(updatedDoc.fixtures.find((f) => f.id === "fx-1")?.color).toBe(chosen.hex);
+    // SPARK 3W & DION 10W retain their own distinct colors
+    expect(updatedDoc.fixtures.find((f) => f.id === "fx-2")?.color).toBe(FIXED_20_PALETTE[1].hex);
+    expect(updatedDoc.fixtures.find((f) => f.id === "fx-4")?.color).toBe(FIXED_20_PALETTE[2].hex);
+    expect(updatedDoc.modelColors?.["spark::3"]?.hex).toBe(FIXED_20_PALETTE[1].hex);
+
+    // Multi-floor propagation updates Floor 2's SPARK 1W while leaving Floor 2's SPARK 3W intact
+    const floor2: Floor = {
+      id: "floor-2",
+      name: "First Floor",
+      fixtures: [
+        { ...spark1, id: "fx-fl2-1" },
+        { ...spark3, id: "fx-fl2-2" },
+      ],
+      modelColors: {
+        "spark::1": { hex: FIXED_20_PALETTE[0].hex, paletteIndex: 1 },
+        "spark::3": { hex: FIXED_20_PALETTE[1].hex, paletteIndex: 2 },
+      },
+    };
+
+    const propagated = applyVariantColorMappingToOtherFloors(
+      [{ id: "floor-1", name: "Ground", fixtures: updatedDoc.fixtures, modelColors: updatedDoc.modelColors }, floor2],
+      "floor-1",
+      updates,
+    );
+    expect(propagated.changed).toBe(true);
+    expect(propagated.floors[1].modelColors?.["spark::1"]?.hex).toBe(chosen.hex);
+    expect(propagated.floors[1].fixtures[0].color).toBe(chosen.hex);
+    expect(propagated.floors[1].fixtures[1].color).toBe(FIXED_20_PALETTE[1].hex);
   });
 });
 

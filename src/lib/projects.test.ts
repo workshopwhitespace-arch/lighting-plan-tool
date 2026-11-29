@@ -199,15 +199,27 @@ describe("Floor lifecycle helpers", () => {
     expect(updated.floors?.[1].name).toBe("First floor");
   });
 
-  it("ignores whitespace-only floor names", () => {
+  it("allows empty and whitespace-only floor names while preserving floor data and IDs", () => {
     const floor1 = buildFloor("Basement");
     const project: Project = {
       ...buildProject({ name: "Project", client: "", notes: "" }),
       floors: [floor1],
     };
 
-    const updated = renameFloor(project, floor1.id, "   ");
-    expect(updated.floors?.[0].name).toBe("Basement");
+    const updatedWhitespace = renameFloor(project, floor1.id, "   ");
+    expect(updatedWhitespace.floors?.[0].name).toBe("");
+    expect(updatedWhitespace.floors?.[0].id).toBe(floor1.id);
+
+    const updatedEmpty = renameFloor(project, floor1.id, "");
+    expect(updatedEmpty.floors?.[0].name).toBe("");
+    expect(updatedEmpty.floors?.[0].id).toBe(floor1.id);
+
+    // Survives JSON serialization & parseProjects round-trip on refresh
+    const reparsed = parseProjects(JSON.stringify([updatedEmpty]));
+    expect(reparsed).toHaveLength(1);
+    expect(reparsed[0].floors).toHaveLength(1);
+    expect(reparsed[0].floors?.[0].id).toBe(floor1.id);
+    expect(reparsed[0].floors?.[0].name).toBe("");
   });
 
   it("prevents deleting the last remaining floor (last-floor protection)", () => {

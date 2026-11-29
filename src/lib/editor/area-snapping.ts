@@ -134,7 +134,7 @@ export function extractAreaReferences(
       continue;
     }
 
-    if (area.type === "rectangle") {
+    if (area.type === "rectangle" || area.type === "circle") {
       const { x, y, width, height } = area;
       const right = x + width;
       const bottom = y + height;

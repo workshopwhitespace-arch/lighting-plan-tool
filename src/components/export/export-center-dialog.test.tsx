@@ -103,10 +103,10 @@ describe("ExportCenterDialog", () => {
     expect(html).not.toContain("Lighting Plan Drawings");
     expect(html).not.toContain("Luminaire Schedules of Record");
 
-    // Verify Schedule Column Options are present
-    expect(html).toContain("Schedule Column Options");
-    expect(html).toContain("Include Body Finish");
-    expect(html).toContain("Include CCT");
+    // Verify Schedule Column Options are completely removed
+    expect(html).not.toContain("Schedule Column Options");
+    expect(html).not.toContain("Include Body Finish");
+    expect(html).not.toContain("Include CCT");
 
     // Verify PDF Quality & Compression Tier options are rendered
     expect(html).toContain("PDF Quality &amp; File Size");
@@ -115,8 +115,10 @@ describe("ExportCenterDialog", () => {
     expect(html).toContain("Recommended");
     expect(html).toContain("High Quality");
 
-    // Verify Title Block metadata fields are preserved
-    expect(html).toContain("Summit Corp");
+    // Verify Title Block metadata section: Client Name and Revision are removed, Prepared By is preserved
+    expect(html).not.toContain("Client Name");
+    expect(html).not.toContain("Revision");
+    expect(html).toContain("Prepared By");
     expect(html).toContain("Title Block &amp; Presentation Metadata");
 
     // Verify Final Page customization section and action button are rendered
@@ -133,10 +135,14 @@ describe("ExportCenterDialog", () => {
     expect(html).toContain("grid-cols-1 sm:grid-cols-2 gap-3 items-stretch");
     // Verify PDF quality cards use 3-column equal stretch
     expect(html).toContain("grid-cols-1 sm:grid-cols-3 gap-2.5 items-stretch");
-    // Verify title block uses responsive 3-column grid
-    expect(html).toContain("grid-cols-1 sm:grid-cols-3 gap-3");
-    // Verify dialog width uses responsive max width
-    expect(html).toContain("sm:max-w-[620px]");
+    // Verify title block uses clean grid layout
+    expect(html).toContain("grid-cols-1 gap-3");
+    // Verify dialog width uses responsive max width (mobile 96vw, tablet 94vw, desktop 1080px)
+    expect(html).toContain("w-[96vw]");
+    expect(html).toContain("sm:w-[94vw]");
+    expect(html).toContain("lg:max-w-[1080px]");
+    expect(html).toContain("max-h-[90vh]");
+    expect(html).toContain("overflow-x-hidden");
   });
 
   it("preselects Small File as the default PDF quality whenever the dialog opens", () => {
@@ -153,5 +159,19 @@ describe("ExportCenterDialog", () => {
     const qualitySection = html.slice(html.indexOf("PDF Quality &amp; File Size"));
     expect(qualitySection).toMatch(/border-amber-500[\s\S]*?Small File/);
     expect(qualitySection).toMatch(/border-border\/80[\s\S]*?Balanced/);
+  });
+
+  it("supports controlled open mode without rendering a fallback trigger button", () => {
+    const html = renderToString(
+      <ExportCenterDialog
+        project={testProject}
+        open={true}
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    expect(html).not.toContain("Export Plan &amp; Schedule");
+    expect(html).toContain("Export Lighting Plans &amp; Schedules");
+    expect(html).toContain("All 2 Floors Combined");
   });
 });

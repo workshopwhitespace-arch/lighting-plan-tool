@@ -20,10 +20,17 @@ import { uploadExportToCloud } from "@/lib/supabase/storage";
 import type { Project } from "@/lib/projects";
 import { Badge } from "@/components/ui/badge";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   FinalPageEditorDialog,
 } from "./final-page-editor-dialog";
 import {
-  buildFinalPageContentFromProject,
+  reconcileFinalPageContentWithProject,
   type FinalPageContent,
 } from "@/lib/export/final-page-types";
 import type {
@@ -37,6 +44,7 @@ import {
   CheckCircle2Icon,
   DownloadIcon,
   FileTextIcon,
+  LayersIcon,
   Loader2Icon,
   PresentationIcon,
   PrinterIcon,
@@ -49,13 +57,21 @@ export interface ExportCenterDialogProps {
   trigger?: React.ReactNode;
   defaultFloorId?: string;
   defaultOpen?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 // Final Page Draft localStorage persistence helpers
 const FINAL_PAGE_DRAFT_KEY = (projectId: string) =>
   `lumen.final_page_draft.${projectId}`;
 
-export function loadFinalPageDraft(projectId: string): FinalPageContent | null {
+export function loadFinalPageDraft(
+  projectId: string,
+  project?: Project | null,
+): FinalPageContent | null {
+  if (project?.finalPageContent) {
+    return project.finalPageContent;
+  }
   if (typeof window === "undefined") return null;
   try {
     const raw = window.localStorage.getItem(FINAL_PAGE_DRAFT_KEY(projectId));
@@ -87,9 +103,14 @@ export function saveFinalPageDraft(
 export function ExportCenterDialog({
   project,
   trigger,
+  defaultFloorId,
   defaultOpen = false,
+  open: controlledOpen,
+  onOpenChange: onOpenChangeProp,
 }: ExportCenterDialogProps) {
-  const [open, setOpen] = React.useState(defaultOpen);
+  const [internalOpen, setInternalOpen] = React.useState(defaultOpen);
+  const isControlled = controlledOpen !== undefined;
+  const open = isControlled ? controlledOpen : internalOpen;
   const { fixtures: libraryFixtures } = useFixtureLibrary();
   const { user, isCloudConfigured } = useAuth();
 
@@ -101,17 +122,23 @@ export function ExportCenterDialog({
     return map;
   }, [libraryFixtures]);
 
-  const floors = project.floors ?? [];
+  const floors = React.useMemo(() => project.floors ?? [], [project.floors]);
+
+  // Scope selection (Combined vs individual floor, respecting defaultFloorId if provided)
+  const [selectedFloorScope, setSelectedFloorScope] = React.useState<string>(
+    defaultFloorId || "combined",
+  );
+
+  const currentScopeFloorIds = React.useMemo(() => {
+    if (selectedFloorScope === "combined") {
+      return floors.map((f) => f.id);
+    }
+    return [selectedFloorScope];
+  }, [selectedFloorScope, floors]);
 
   // Export settings state
   const [format, setFormat] = React.useState<ExportFormat>("pdf");
   const [quality, setQuality] = React.useState<ExportQuality>("small");
-  const [includeFinish, setIncludeFinish] = React.useState<boolean>(
-    project.exportSettings?.includeFinish ?? true,
-  );
-  const [includeCct, setIncludeCct] = React.useState<boolean>(
-    project.exportSettings?.includeCct ?? true,
-  );
 
   const [titleBlock, setTitleBlock] = React.useState<TitleBlockInfo>({
     projectName: project.name,
@@ -126,15 +153,14 @@ export function ExportCenterDialog({
   const [prevProjectId, setPrevProjectId] = React.useState(project.id);
   const [finalPageContent, setFinalPageContent] =
     React.useState<FinalPageContent | null>(() =>
-      loadFinalPageDraft(project.id),
+      loadFinalPageDraft(project.id, project),
     );
   const [finalPageEditorOpen, setFinalPageEditorOpen] = React.useState(false);
-
-  // Sync draft when switching projects
-  if (project.id !== prevProjectId) {
-    setPrevProjectId(project.id);
-    setFinalPageContent(loadFinalPageDraft(project.id));
-  }
+  const [isOpeningEditor, setIsOpeningEditor] = React.useState(false);
+  const finalPageContentRef = React.useRef(finalPageContent);
+  React.useEffect(() => {
+    finalPageContentRef.current = finalPageContent;
+  }, [finalPageContent]);
 
   // Progress and status
   const [isExporting, setIsExporting] = React.useState(false);
@@ -143,22 +169,92 @@ export function ExportCenterDialog({
   const [exportError, setExportError] = React.useState<string | null>(null);
   const [lastExportedBlob, setLastExportedBlob] = React.useState<{ blob: Blob; filename: string } | null>(null);
 
-  const openFinalPageEditor = async () => {
-    let current = finalPageContent;
-    if (!current) {
-      current = await buildFinalPageContentFromProject(project, libraryMap, {
-        quality,
-        includeFinish,
-        includeCct,
-      });
-      setFinalPageContent(current);
+  const resetForOpen = () => {
+    setFormat("pdf");
+    setQuality("small");
+    setExportError(null);
+    setSelectedFloorScope(defaultFloorId || "combined");
+    setTitleBlock((prev) => ({
+      ...prev,
+      projectName: project.name,
+      client: project.client || "",
+      notes: project.notes || "",
+    }));
+  };
+
+  // Sync draft when switching projects or when project updates from cloud
+  if (project.id !== prevProjectId) {
+    setPrevProjectId(project.id);
+    setFinalPageContent(loadFinalPageDraft(project.id, project));
+    setLastExportedBlob(null);
+    resetForOpen();
+  }
+
+  const [prevOpen, setPrevOpen] = React.useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) {
+      resetForOpen();
     }
-    setFinalPageEditorOpen(true);
+  }
+
+  // Automatically keep finalPageContent synchronized with actual placed fixtures
+  React.useEffect(() => {
+    if (!open) return;
+    let isCancelled = false;
+    reconcileFinalPageContentWithProject(
+      project,
+      libraryMap,
+      finalPageContentRef.current,
+      {
+        quality,
+        includeFinish: false,
+        includeCct: false,
+        selectedFloorIds: currentScopeFloorIds,
+      },
+    ).then((reconciled) => {
+      if (!isCancelled) {
+        setFinalPageContent(reconciled);
+      }
+    });
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [open, project, libraryMap, selectedFloorScope, currentScopeFloorIds, quality]);
+
+  const openFinalPageEditor = async () => {
+    setIsOpeningEditor(true);
+    try {
+      const scopeIds =
+        currentScopeFloorIds.length > 0
+          ? currentScopeFloorIds
+          : floors.map((f) => f.id);
+      const reconciled = await reconcileFinalPageContentWithProject(
+        project,
+        libraryMap,
+        finalPageContent,
+        {
+          quality,
+          includeFinish: false,
+          includeCct: false,
+          selectedFloorIds: scopeIds,
+        },
+      );
+      setFinalPageContent(reconciled);
+      setFinalPageEditorOpen(true);
+    } finally {
+      setIsOpeningEditor(false);
+    }
   };
 
   const handleApplyFinalPageChanges = (nextContent: FinalPageContent, andExportNow?: boolean) => {
     setFinalPageContent(nextContent);
     saveFinalPageDraft(project.id, nextContent);
+    updateProject(project.id, (p) => ({
+      ...p,
+      finalPageContent: nextContent,
+    }));
     setFinalPageEditorOpen(false);
     if (andExportNow) {
       // Direct PDF export with edited content
@@ -167,18 +263,10 @@ export function ExportCenterDialog({
   };
 
   const handleOpenChange = (nextOpen: boolean) => {
-    setOpen(nextOpen);
-    if (nextOpen) {
-      setFormat("pdf");
-      setQuality("small");
-      setIncludeFinish(project.exportSettings?.includeFinish ?? true);
-      setIncludeCct(project.exportSettings?.includeCct ?? true);
-      setExportError(null);
-      setTitleBlock((prev) => ({
-        ...prev,
-        projectName: project.name,
-      }));
+    if (!isControlled) {
+      setInternalOpen(nextOpen);
     }
+    onOpenChangeProp?.(nextOpen);
   };
 
   const handleStartExport = async (explicitFinalPageContent?: FinalPageContent) => {
@@ -195,25 +283,42 @@ export function ExportCenterDialog({
         exportSettings: {
           ...p.exportSettings,
           quality,
-          includeFinish,
-          includeCct,
         },
       }));
     }
 
+    const scopeIds =
+      currentScopeFloorIds.length > 0
+        ? currentScopeFloorIds
+        : floors.map((f) => f.id);
+
+    // Always reconcile against latest project fixtures right before export
+    const reconciledFinalContent = await reconcileFinalPageContentWithProject(
+      project,
+      libraryMap,
+      explicitFinalPageContent ?? finalPageContent ?? undefined,
+      {
+        quality,
+        includeFinish: false,
+        includeCct: false,
+        selectedFloorIds: scopeIds,
+      },
+    );
+    setFinalPageContent(reconciledFinalContent);
+
     const options: ExportOptions = {
       format,
-      selectedFloorIds: floors.map((f) => f.id),
+      selectedFloorIds: scopeIds,
       includeCover: true,
       includeDrawings: true,
       includeSchedules: true,
-      includeFinish,
-      includeCct,
+      includeFinish: false,
+      includeCct: false,
       includeCombinedSummary: false,
       paperSize: "A3",
       orientation: "landscape",
       quality,
-      finalPageContent: explicitFinalPageContent ?? finalPageContent ?? undefined,
+      finalPageContent: reconciledFinalContent,
       titleBlock: {
         ...titleBlock,
         projectName: project.name,
@@ -267,14 +372,16 @@ export function ExportCenterDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogTrigger asChild>
-        {trigger ?? (
+      {trigger ? (
+        <DialogTrigger asChild>{trigger}</DialogTrigger>
+      ) : !isControlled ? (
+        <DialogTrigger asChild>
           <Button size="sm" className="gap-1.5 text-xs font-medium">
             <Share2Icon className="size-3.5" /> Export Plan & Schedule
           </Button>
-        )}
-      </DialogTrigger>
-      <DialogContent className="max-w-[calc(100%-1.5rem)] sm:max-w-[620px] max-h-[90vh] overflow-y-auto p-5 sm:p-6 rounded-2xl gap-0">
+        </DialogTrigger>
+      ) : null}
+      <DialogContent className="w-[96vw] max-w-[96vw] sm:w-[94vw] sm:max-w-[94vw] lg:w-full lg:max-w-[1080px] max-h-[90vh] overflow-y-auto overflow-x-hidden p-5 sm:p-6 rounded-2xl gap-0">
         {/* ── Dialog Header ────────────────────────────────────────────── */}
         <DialogHeader className="flex flex-row items-start gap-3 pb-4 border-b border-border/60">
           <div className="size-9 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0 mt-0.5">
@@ -292,6 +399,38 @@ export function ExportCenterDialog({
 
         {/* ── Dialog Body ──────────────────────────────────────────────── */}
         <div className="flex flex-col gap-4.5 py-4">
+          {/* ── 0. Schedule Scope Selection (Multi-Floor or Single Floor) ── */}
+          {floors.length > 1 && (
+            <div className="flex flex-col gap-1.5 rounded-xl border border-border/80 bg-card p-3 shadow-2xs">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                  <LayersIcon className="size-3.5 text-amber-500" />
+                  Schedule & Drawing Scope
+                </Label>
+                <span className="text-[10px] text-muted-foreground font-mono">
+                  {selectedFloorScope === "combined"
+                    ? `All ${floors.length} Floors Combined`
+                    : floors.find((f) => f.id === selectedFloorScope)?.name ?? "Selected Floor"}
+                </span>
+              </div>
+              <Select value={selectedFloorScope} onValueChange={setSelectedFloorScope}>
+                <SelectTrigger size="sm" className="h-8.5 w-full text-xs bg-background">
+                  <SelectValue placeholder="Combined Project (All Floors)" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="combined" className="text-xs font-semibold">
+                    Combined Project (All Floors)
+                  </SelectItem>
+                  {floors.map((floor) => (
+                    <SelectItem key={floor.id} value={floor.id} className="text-xs">
+                      {floor.name} ({floor.fixtures?.length ?? 0} placed)
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
           {/* ── 1. Output Format Selection ─────────────────────────────── */}
           <div className="flex flex-col gap-2">
             <Label className="text-xs font-semibold text-foreground">Output Format</Label>
@@ -299,21 +438,19 @@ export function ExportCenterDialog({
               <button
                 type="button"
                 onClick={() => setFormat("pdf")}
-                className={`group relative flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all cursor-pointer ${
-                  format === "pdf"
-                    ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
-                    : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
-                }`}
+                className={`group relative flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all cursor-pointer ${format === "pdf"
+                  ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                  : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
+                  }`}
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5">
                       <div
-                        className={`size-7 rounded-lg flex items-center justify-center transition-colors ${
-                          format === "pdf"
-                            ? "bg-amber-500 text-white shadow-xs"
-                            : "bg-muted text-muted-foreground group-hover:text-foreground"
-                        }`}
+                        className={`size-7 rounded-lg flex items-center justify-center transition-colors ${format === "pdf"
+                          ? "bg-amber-500 text-white shadow-xs"
+                          : "bg-muted text-muted-foreground group-hover:text-foreground"
+                          }`}
                       >
                         <FileTextIcon className="size-4" />
                       </div>
@@ -321,13 +458,11 @@ export function ExportCenterDialog({
                         PDF Document (.pdf)
                       </span>
                     </div>
-                    {/* Radio indicator */}
                     <div
-                      className={`size-4 rounded-full border flex items-center justify-center transition-colors ${
-                        format === "pdf"
-                          ? "border-amber-500 bg-amber-500"
-                          : "border-muted-foreground/30 bg-background"
-                      }`}
+                      className={`size-4 rounded-full border flex items-center justify-center transition-colors ${format === "pdf"
+                        ? "border-amber-500 bg-amber-500"
+                        : "border-muted-foreground/30 bg-background"
+                        }`}
                     >
                       {format === "pdf" && <div className="size-1.5 rounded-full bg-white" />}
                     </div>
@@ -345,21 +480,19 @@ export function ExportCenterDialog({
               <button
                 type="button"
                 onClick={() => setFormat("pptx")}
-                className={`group relative flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all cursor-pointer ${
-                  format === "pptx"
-                    ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
-                    : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
-                }`}
+                className={`group relative flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all cursor-pointer ${format === "pptx"
+                  ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                  : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
+                  }`}
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5">
                       <div
-                        className={`size-7 rounded-lg flex items-center justify-center transition-colors ${
-                          format === "pptx"
-                            ? "bg-amber-500 text-white shadow-xs"
-                            : "bg-muted text-muted-foreground group-hover:text-foreground"
-                        }`}
+                        className={`size-7 rounded-lg flex items-center justify-center transition-colors ${format === "pptx"
+                          ? "bg-amber-500 text-white shadow-xs"
+                          : "bg-muted text-muted-foreground group-hover:text-foreground"
+                          }`}
                       >
                         <PresentationIcon className="size-4" />
                       </div>
@@ -367,13 +500,11 @@ export function ExportCenterDialog({
                         PowerPoint (.pptx)
                       </span>
                     </div>
-                    {/* Radio indicator */}
                     <div
-                      className={`size-4 rounded-full border flex items-center justify-center transition-colors ${
-                        format === "pptx"
-                          ? "border-amber-500 bg-amber-500"
-                          : "border-muted-foreground/30 bg-background"
-                      }`}
+                      className={`size-4 rounded-full border flex items-center justify-center transition-colors ${format === "pptx"
+                        ? "border-amber-500 bg-amber-500"
+                        : "border-muted-foreground/30 bg-background"
+                        }`}
                     >
                       {format === "pptx" && <div className="size-1.5 rounded-full bg-white" />}
                     </div>
@@ -398,15 +529,13 @@ export function ExportCenterDialog({
                 <span className="text-[10px] text-muted-foreground">Flate stream & image compression</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-stretch">
-                {/* Small File */}
                 <button
                   type="button"
                   onClick={() => setQuality("small")}
-                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${
-                    quality === "small"
-                      ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
-                      : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
-                  }`}
+                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${quality === "small"
+                    ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                    : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
+                    }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1.5">
@@ -424,15 +553,13 @@ export function ExportCenterDialog({
                   </div>
                 </button>
 
-                {/* Balanced (Recommended) */}
                 <button
                   type="button"
                   onClick={() => setQuality("balanced")}
-                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${
-                    quality === "balanced"
-                      ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
-                      : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
-                  }`}
+                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${quality === "balanced"
+                    ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                    : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
+                    }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1.5">
@@ -450,15 +577,13 @@ export function ExportCenterDialog({
                   </div>
                 </button>
 
-                {/* High Quality */}
                 <button
                   type="button"
                   onClick={() => setQuality("high")}
-                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${
-                    quality === "high"
-                      ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
-                      : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
-                  }`}
+                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${quality === "high"
+                    ? "border-amber-500 bg-amber-500/[0.04] ring-1 ring-amber-500/30 text-foreground"
+                    : "border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground"
+                    }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1.5">
@@ -479,39 +604,7 @@ export function ExportCenterDialog({
             </div>
           )}
 
-          {/* ── 3. Schedule Column Options ───────────────────────────────── */}
-          <div className="flex flex-col gap-2">
-            <Label className="text-xs font-semibold text-foreground">Schedule Column Options</Label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <label className="flex items-center gap-2.5 rounded-xl border border-border/80 bg-card p-2.5 cursor-pointer hover:bg-muted/30 hover:border-border transition-all select-none">
-                <input
-                  type="checkbox"
-                  checked={includeFinish}
-                  onChange={(e) => setIncludeFinish(e.target.checked)}
-                  className="size-4 accent-amber-500 rounded border-border transition-colors cursor-pointer"
-                />
-                <div className="flex flex-col min-w-0">
-                  <span className="text-xs font-medium text-foreground">Include Body Finish</span>
-                  <span className="text-[10px] text-muted-foreground">White, Black, Gold, Custom</span>
-                </div>
-              </label>
-
-              <label className="flex items-center gap-2.5 rounded-xl border border-border/80 bg-card p-2.5 cursor-pointer hover:bg-muted/30 hover:border-border transition-all select-none">
-                <input
-                  type="checkbox"
-                  checked={includeCct}
-                  onChange={(e) => setIncludeCct(e.target.checked)}
-                  className="size-4 accent-amber-500 rounded border-border transition-colors cursor-pointer"
-                />
-                <div className="flex flex-col min-w-0">
-                  <span className="text-xs font-medium text-foreground">Include CCT</span>
-                  <span className="text-[10px] text-muted-foreground">Color temperature (e.g. 3000K, 4000K)</span>
-                </div>
-              </label>
-            </div>
-          </div>
-
-          {/* ── 3.5. Final Page Customization (Luminaire Schedule & Specifications) ── */}
+          {/* ── 3. Final Page Customization (Luminaire Schedule & Specifications) ── */}
           {format === "pdf" && (
             <div className="flex flex-col gap-2 rounded-xl border border-border/80 bg-card p-3.5">
               <div className="flex items-center justify-between gap-3">
@@ -542,6 +635,11 @@ export function ExportCenterDialog({
                       onClick={() => {
                         setFinalPageContent(null);
                         saveFinalPageDraft(project.id, null);
+                        updateProject(project.id, (p) => {
+                          const next = { ...p };
+                          delete next.finalPageContent;
+                          return next;
+                        });
                       }}
                       className="h-7.5 px-2 text-[11px] text-muted-foreground hover:text-foreground"
                     >
@@ -553,10 +651,15 @@ export function ExportCenterDialog({
                     variant="outline"
                     size="sm"
                     onClick={openFinalPageEditor}
+                    disabled={isOpeningEditor || isExporting}
                     className="h-7.5 px-3 text-xs font-medium gap-1.5 border-amber-500/40 hover:border-amber-500 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
                   >
-                    <SlidersHorizontalIcon className="size-3.5 text-amber-600" />
-                    {finalPageContent ? "Edit Final Page" : "Customize Final Page"}
+                    {isOpeningEditor ? (
+                      <Loader2Icon className="size-3.5 animate-spin text-amber-600" />
+                    ) : (
+                      <SlidersHorizontalIcon className="size-3.5 text-amber-600" />
+                    )}
+                    {isOpeningEditor ? "Syncing..." : finalPageContent ? "Edit Final Page" : "Customize Final Page"}
                   </Button>
                 </div>
               </div>
@@ -566,33 +669,13 @@ export function ExportCenterDialog({
           {/* ── 4. Title Block & Presentation Metadata ──────────────────── */}
           <div className="flex flex-col gap-2">
             <Label className="text-xs font-semibold text-foreground">Title Block & Presentation Metadata</Label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[11px] font-medium text-muted-foreground">Client Name</span>
-                <Input
-                  value={titleBlock.client}
-                  onChange={(e) => setTitleBlock({ ...titleBlock, client: e.target.value })}
-                  placeholder="e.g. Acme Corp"
-                  className="h-8 text-xs px-2.5 rounded-lg bg-background border-border/80 focus-visible:ring-1 focus-visible:ring-amber-500"
-                />
-              </div>
-
+            <div className="grid grid-cols-1 gap-3">
               <div className="flex flex-col gap-1.5">
                 <span className="text-[11px] font-medium text-muted-foreground">Prepared By</span>
                 <Input
                   value={titleBlock.preparedBy}
                   onChange={(e) => setTitleBlock({ ...titleBlock, preparedBy: e.target.value })}
                   placeholder="Lighting Designer"
-                  className="h-8 text-xs px-2.5 rounded-lg bg-background border-border/80 focus-visible:ring-1 focus-visible:ring-amber-500"
-                />
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[11px] font-medium text-muted-foreground">Revision</span>
-                <Input
-                  value={titleBlock.revision}
-                  onChange={(e) => setTitleBlock({ ...titleBlock, revision: e.target.value })}
-                  placeholder="Rev 1.0"
                   className="h-8 text-xs px-2.5 rounded-lg bg-background border-border/80 focus-visible:ring-1 focus-visible:ring-amber-500"
                 />
               </div>
@@ -662,11 +745,15 @@ export function ExportCenterDialog({
                 variant="outline"
                 size="sm"
                 onClick={openFinalPageEditor}
-                disabled={isExporting}
+                disabled={isOpeningEditor || isExporting}
                 className="h-8.5 px-3 text-xs font-medium gap-1.5 border-amber-500/40 hover:border-amber-500 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
               >
-                <SlidersHorizontalIcon className="size-3.5 text-amber-600" />
-                {finalPageContent ? "Edit Final Page" : "Customize Final Page"}
+                {isOpeningEditor ? (
+                  <Loader2Icon className="size-3.5 animate-spin text-amber-600" />
+                ) : (
+                  <SlidersHorizontalIcon className="size-3.5 text-amber-600" />
+                )}
+                {isOpeningEditor ? "Syncing..." : finalPageContent ? "Edit Final Page" : "Customize Final Page"}
               </Button>
             )}
           </div>
@@ -675,7 +762,7 @@ export function ExportCenterDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => setOpen(false)}
+              onClick={() => handleOpenChange(false)}
               disabled={isExporting}
               className="h-8.5 px-3.5 text-xs font-medium"
             >
@@ -714,6 +801,7 @@ export function ExportCenterDialog({
           project={project}
           libraryMap={libraryMap}
           initialContent={finalPageContent}
+          selectedFloorIds={currentScopeFloorIds}
           onApplyChanges={handleApplyFinalPageChanges}
         />
       )}

@@ -2,13 +2,39 @@
 
 import * as React from "react"
 import { cn } from "cn"
+import { AnimatePresence, motion } from "framer-motion"
 import { Select as SelectPrimitive } from "radix-ui"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
+import { fadeScaleVariants } from "@/lib/animations"
+import {
+  useAnimatedPresence,
+  useControlledOpenState,
+} from "@/components/ui/use-radix-motion"
+
+const SelectOpenContext = React.createContext<boolean>(false)
 
 function Select({
+  open,
+  defaultOpen,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Root>) {
-  return <SelectPrimitive.Root data-slot="select" {...props} />
+  const { isOpen, handleOpenChange } = useControlledOpenState(
+    open,
+    defaultOpen,
+    onOpenChange
+  )
+  return (
+    <SelectOpenContext.Provider value={isOpen}>
+      <SelectPrimitive.Root
+        data-slot="select"
+        open={open}
+        defaultOpen={defaultOpen}
+        onOpenChange={handleOpenChange}
+        {...props}
+      />
+    </SelectOpenContext.Provider>
+  )
 }
 
 function SelectGroup({
@@ -63,27 +89,61 @@ function SelectContent({
   align = "center",
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Content>) {
+  const isOpen = React.useContext(SelectOpenContext)
+  const { shouldMount, handleExitComplete } = useAnimatedPresence(isOpen)
+
   return (
-    <SelectPrimitive.Portal>
+    <SelectPrimitive.Portal forceMount={shouldMount ? true : undefined}>
       <SelectPrimitive.Content
+        forceMount={shouldMount ? true : undefined}
         data-slot="select-content"
         data-align-trigger={position === "item-aligned"}
-        className={cn("relative z-50 max-h-(--radix-select-content-available-height) min-w-36 origin-(--radix-select-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 data-[align-trigger=true]:animate-none data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95", position ==="popper"&&"data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1", className )}
+        className={cn(
+          "relative z-[60] min-w-36 origin-(--radix-select-content-transform-origin) outline-none",
+          position === "popper" &&
+            "data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1",
+          !isOpen && "pointer-events-none"
+        )}
         position={position}
         align={align}
         {...props}
       >
-        <SelectScrollUpButton />
-        <SelectPrimitive.Viewport
-          data-position={position}
-          className={cn(
-            "data-[position=popper]:h-(--radix-select-trigger-height) data-[position=popper]:w-full data-[position=popper]:min-w-(--radix-select-trigger-width)",
-            position === "popper" && ""
-          )}
-        >
-          {children}
-        </SelectPrimitive.Viewport>
-        <SelectScrollDownButton />
+        {shouldMount ? (
+          <AnimatePresence onExitComplete={handleExitComplete}>
+            {isOpen ? (
+              <motion.div
+                key="select-motion-content"
+                variants={fadeScaleVariants}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+                style={{
+                  transformOrigin: "var(--radix-select-content-transform-origin)",
+                }}
+                className={cn(
+                  "max-h-(--radix-select-content-available-height) overflow-x-hidden overflow-y-auto rounded-lg bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10",
+                  className
+                )}
+              >
+                <SelectScrollUpButton />
+                <SelectPrimitive.Viewport
+                  data-position={position}
+                  className={cn(
+                    "data-[position=popper]:h-(--radix-select-trigger-height) data-[position=popper]:w-full data-[position=popper]:min-w-(--radix-select-trigger-width)",
+                    position === "popper" && ""
+                  )}
+                >
+                  {children}
+                </SelectPrimitive.Viewport>
+                <SelectScrollDownButton />
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
+        ) : (
+          <SelectPrimitive.Viewport data-position={position}>
+            {children}
+          </SelectPrimitive.Viewport>
+        )}
       </SelectPrimitive.Content>
     </SelectPrimitive.Portal>
   )

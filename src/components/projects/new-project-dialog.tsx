@@ -12,7 +12,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import type { Project, ProjectInput } from "@/lib/projects";
 import * as React from "react";
 
@@ -31,15 +30,11 @@ export function NewProjectDialog({
 }: NewProjectDialogProps) {
   const [open, setOpen] = React.useState(false);
   const [name, setName] = React.useState("");
-  const [client, setClient] = React.useState("");
-  const [notes, setNotes] = React.useState("");
 
   const canSubmit = name.trim().length > 0;
 
   function reset() {
     setName("");
-    setClient("");
-    setNotes("");
   }
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -47,7 +42,7 @@ export function NewProjectDialog({
     if (!canSubmit) {
       return;
     }
-    const project = addProject({ name, client, notes });
+    const project = addProject({ name, client: "", notes: "" });
     onCreated?.(project);
     reset();
     setOpen(false);
@@ -64,7 +59,7 @@ export function NewProjectDialog({
       }}
     >
       <DialogTrigger asChild>{trigger}</DialogTrigger>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-[420px] gap-3.5">
         <DialogHeader>
           <DialogTitle>New project</DialogTitle>
           <DialogDescription>
@@ -72,7 +67,7 @@ export function NewProjectDialog({
             saved in this browser.
           </DialogDescription>
         </DialogHeader>
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+        <form onSubmit={handleSubmit} className="flex flex-col gap-3.5">
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="project-name">Project name</Label>
             <Input
@@ -82,26 +77,6 @@ export function NewProjectDialog({
               placeholder="e.g. Harbourview Hotel — Lobby"
               autoFocus
               required
-            />
-          </div>
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="project-client">Client</Label>
-            <Input
-              id="project-client"
-              value={client}
-              onChange={(event) => setClient(event.target.value)}
-              placeholder="Optional"
-            />
-          </div>
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="project-notes">Notes</Label>
-            <Textarea
-              id="project-notes"
-              value={notes}
-              onChange={(event) => setNotes(event.target.value)}
-              placeholder="Scope, standards or references"
-              rows={3}
-              className="resize-none"
             />
           </div>
           <DialogFooter>

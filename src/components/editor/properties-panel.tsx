@@ -14,10 +14,10 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { AlignmentToolbar } from "@/components/editor/alignment-toolbar";
+import { PaletteSwatchGrid } from "@/components/editor/palette-swatch-grid";
 import type { UseEditorResult } from "@/hooks/use-editor";
 import { roundPlanCoord } from "@/lib/editor/geometry";
 import { formatWattage } from "@/lib/editor/quantities";
-import { FIXED_20_PALETTE } from "@/lib/editor/palette";
 import type { FixtureInstance, SymbolType } from "@/lib/editor/types";
 import { Slider } from "@/components/ui/slider";
 import { useFixtureLibrary } from "@/hooks/use-fixture-library";
@@ -32,19 +32,28 @@ import {
   formatWattages,
   SYMBOL_OPTIONS,
 } from "@/lib/fixtures/library";
+import { Textarea } from "@/components/ui/textarea";
 import {
+  AlignCenterIcon,
+  AlignLeftIcon,
+  AlignRightIcon,
+  ArrowRightIcon,
+  CircleIcon,
   CopyIcon,
   CrosshairIcon,
   FileTextIcon,
   LayersIcon,
   LockIcon,
+  MinusIcon,
   MousePointerClickIcon,
   PanelRightCloseIcon,
+  PlusIcon,
   RotateCcwIcon,
   RotateCwIcon,
   RulerIcon,
   SquareIcon,
   Trash2Icon,
+  TypeIcon,
   UnlockIcon,
 } from "lucide-react";
 import { describeCalibration, A3_WIDTH_MM, A3_HEIGHT_MM } from "@/lib/editor/sheet";
@@ -108,14 +117,14 @@ function NumberField({
 /** Applies a patch to every selected fixture (single- or multi-selection). */
 function usePropertyPatch(
   editor: UseEditorResult,
-): (patch: Partial<Omit<FixtureInstance, "id">>, coalesceKey: string) => void {
+): (patch: Partial<Omit<FixtureInstance, "id">>, coalesceKey?: string) => void {
   const { selectedFixtures, updateFixtureProps, updateSelectionProps } = editor;
   return React.useCallback(
     (patch, coalesceKey) => {
       if (selectedFixtures.length === 1) {
         updateFixtureProps(selectedFixtures[0].id, patch, coalesceKey);
       } else if (selectedFixtures.length > 1) {
-        updateSelectionProps(patch);
+        updateSelectionProps(patch, coalesceKey ? { coalesceKey } : undefined);
       }
     },
     [selectedFixtures, updateFixtureProps, updateSelectionProps],
@@ -142,10 +151,6 @@ export function PropertiesPanel({
     quantities,
     deleteSelection,
     duplicateSelection,
-    undoAvailable,
-    redoAvailable,
-    undo,
-    redo,
   } = editor;
 
   const patch = usePropertyPatch(editor);
@@ -262,9 +267,15 @@ export function PropertiesPanel({
           <Badge variant="secondary" className="text-[10px] bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/20">
             {selectedArea.type === "rectangle"
               ? "Rectangle Area"
-              : selectedArea.type === "line"
-                ? "Line Drawing"
-                : "Polygon Area"}
+              : selectedArea.type === "circle"
+                ? "Circle Area"
+                : selectedArea.type === "line"
+                  ? "Line Drawing"
+                  : selectedArea.type === "arrow"
+                    ? "Arrow Drawing"
+                    : selectedArea.type === "text"
+                      ? "Text Element"
+                      : "Polygon Area"}
           </Badge>
         ) : null}
       </div>
@@ -292,32 +303,15 @@ export function PropertiesPanel({
               <div className="flex justify-between items-center gap-2">
                 <dt className="text-muted-foreground">Size</dt>
                 <dd className="font-mono text-foreground font-medium">
-                  {editor.sheetOrientation === "landscape"
-                    ? `${A3_WIDTH_MM} × ${A3_HEIGHT_MM} mm`
-                    : `${A3_HEIGHT_MM} × ${A3_WIDTH_MM} mm`}
+                  {`${A3_WIDTH_MM} × ${A3_HEIGHT_MM} mm`}
                 </dd>
               </div>
               <div className="flex justify-between items-center gap-2">
                 <dt className="text-muted-foreground">Orientation</dt>
                 <dd className="flex items-center gap-1">
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant={editor.sheetOrientation === "landscape" ? "default" : "outline"}
-                    onClick={() => editor.setSheetOrientation("landscape")}
-                    className="h-5 px-1.5 text-[10px]"
-                  >
+                  <Badge variant="outline" className="text-[10px] h-5 px-1.5 font-normal">
                     Landscape
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant={editor.sheetOrientation === "portrait" ? "default" : "outline"}
-                    onClick={() => editor.setSheetOrientation("portrait")}
-                    className="h-5 px-1.5 text-[10px]"
-                  >
-                    Portrait
-                  </Button>
+                  </Badge>
                 </dd>
               </div>
               {editor.backgroundMeta && (
@@ -374,17 +368,29 @@ export function PropertiesPanel({
             <div className="flex items-center gap-1.5">
               {selectedArea.type === "rectangle" ? (
                 <SquareIcon className="size-4 text-blue-600" />
+              ) : selectedArea.type === "circle" ? (
+                <CircleIcon className="size-4 text-sky-600" />
               ) : selectedArea.type === "line" ? (
                 <RulerIcon className="size-4 text-sky-600" />
+              ) : selectedArea.type === "arrow" ? (
+                <ArrowRightIcon className="size-4 text-sky-600" />
+              ) : selectedArea.type === "text" ? (
+                <TypeIcon className="size-4 text-sky-600" />
               ) : (
                 <LayersIcon className="size-4 text-emerald-600" />
               )}
               <span className="text-xs font-semibold">
                 {selectedArea.type === "rectangle"
                   ? "Rectangle Area"
-                  : selectedArea.type === "line"
-                    ? "Line Drawing"
-                    : "Custom Polygon Area"}
+                  : selectedArea.type === "circle"
+                    ? "Circle Area"
+                    : selectedArea.type === "line"
+                      ? "Line Drawing"
+                      : selectedArea.type === "arrow"
+                        ? "Arrow Drawing"
+                        : selectedArea.type === "text"
+                          ? "Text Element"
+                          : "Custom Polygon Area"}
               </span>
             </div>
             <Button
@@ -400,63 +406,326 @@ export function PropertiesPanel({
             </Button>
           </div>
 
-          {/* Area Fill Opacity (5% to 100%) */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <Label className="text-[11px] text-muted-foreground">Area fill opacity</Label>
-              <span className="font-mono text-xs font-medium">
-                {Math.round(selectedArea.opacity * 100)}%
-              </span>
+          {/* Outline / Fill / Both Toggle for shapes */}
+          {selectedArea.type !== "line" && selectedArea.type !== "arrow" && selectedArea.type !== "text" && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <Label className="text-[11px] text-muted-foreground">Style mode</Label>
+                <span className="text-[10px] font-medium capitalize text-foreground">
+                  {selectedArea.fillStyle === "outline"
+                    ? "Outline"
+                    : selectedArea.fillStyle === "both"
+                    ? "Both"
+                    : "Fill"}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 rounded border bg-muted/40 p-0.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={selectedArea.fillStyle === "outline" ? "secondary" : "ghost"}
+                  onClick={() => {
+                    editor.updateArea(selectedArea.id, {
+                      fillStyle: "outline",
+                      strokeWidth: selectedArea.strokeWidth || 2,
+                      strokeOpacity:
+                        selectedArea.strokeOpacity && selectedArea.strokeOpacity > 0
+                          ? selectedArea.strokeOpacity
+                          : 1,
+                    });
+                    editor.setActiveAreaFillStyle?.("outline");
+                  }}
+                  data-testid="property-shape-mode-outline"
+                  className="h-6 flex-1 text-xs"
+                >
+                  Outline
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={(selectedArea.fillStyle ?? "fill") === "fill" ? "secondary" : "ghost"}
+                  onClick={() => {
+                    editor.updateArea(selectedArea.id, { fillStyle: "fill" });
+                    editor.setActiveAreaFillStyle?.("fill");
+                  }}
+                  data-testid="property-shape-mode-fill"
+                  className="h-6 flex-1 text-xs"
+                >
+                  Fill
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={selectedArea.fillStyle === "both" ? "secondary" : "ghost"}
+                  onClick={() => {
+                    editor.updateArea(selectedArea.id, {
+                      fillStyle: "both",
+                      strokeWidth: selectedArea.strokeWidth || 2,
+                      strokeOpacity:
+                        selectedArea.strokeOpacity && selectedArea.strokeOpacity > 0
+                          ? selectedArea.strokeOpacity
+                          : 1,
+                    });
+                    editor.setActiveAreaFillStyle?.("both");
+                  }}
+                  data-testid="property-shape-mode-both"
+                  className="h-6 flex-1 text-xs"
+                >
+                  Both
+                </Button>
+              </div>
             </div>
-            <Slider
-              value={[Math.round(selectedArea.opacity * 100)]}
-              min={5}
-              max={100}
-              step={1}
-              onValueChange={([val]) =>
-                editor.updateArea(selectedArea.id, { opacity: val / 100 })
-              }
-            />
-            <p className="text-[10px] text-muted-foreground">
-              Maintains clear visibility of architectural details underneath.
-            </p>
-          </div>
+          )}
+
+          {/* Area Fill Opacity (Fill or Both mode) */}
+          {selectedArea.type !== "line" &&
+            selectedArea.type !== "arrow" &&
+            selectedArea.type !== "text" &&
+            (selectedArea.fillStyle === "both" || (selectedArea.fillStyle ?? "fill") === "fill") && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-muted-foreground">Area fill opacity</Label>
+                  <span className="font-mono text-xs font-medium">
+                    {Math.round(selectedArea.opacity * 100)}%
+                  </span>
+                </div>
+                <Slider
+                  value={[Math.round(selectedArea.opacity * 100)]}
+                  min={5}
+                  max={100}
+                  step={1}
+                  onValueChange={([val]) =>
+                    editor.updateArea(
+                      selectedArea.id,
+                      { opacity: val / 100 },
+                      { coalesceKey: `area:${selectedArea.id}:opacity` },
+                    )
+                  }
+                />
+                <p className="text-[10px] text-muted-foreground">
+                  Maintains clear visibility of architectural details underneath.
+                </p>
+              </div>
+            )}
+
+          {/* Border Thickness (Outline, Both, Line, or Arrow) */}
+          {(selectedArea.type === "line" ||
+            selectedArea.type === "arrow" ||
+            selectedArea.fillStyle === "outline" ||
+            selectedArea.fillStyle === "both") && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label className="text-[11px] text-muted-foreground">
+                  {selectedArea.type === "line" || selectedArea.type === "arrow"
+                    ? "Line thickness"
+                    : "Border outline thickness"}
+                </Label>
+                <span className="font-mono text-xs font-medium">
+                  {selectedArea.strokeWidth || 3} px
+                </span>
+              </div>
+              <Slider
+                value={[selectedArea.strokeWidth || 3]}
+                min={1}
+                max={20}
+                step={1}
+                onValueChange={([val]) =>
+                  editor.updateArea(
+                    selectedArea.id,
+                    { strokeWidth: val },
+                    { coalesceKey: `area:${selectedArea.id}:strokeWidth` },
+                  )
+                }
+              />
+            </div>
+          )}
+
+          {/* Arrow Opacity Slider (0% to 100%, default 60%) */}
+          {selectedArea.type === "arrow" && (
+            <div className="space-y-2" data-testid="property-arrow-opacity">
+              <div className="flex items-center justify-between">
+                <Label className="text-[11px] text-muted-foreground">Arrow opacity</Label>
+                <span className="font-mono text-xs font-medium" data-testid="property-arrow-opacity-display">
+                  {Math.round((typeof selectedArea.opacity === "number" ? selectedArea.opacity : 0.6) * 100)}%
+                </span>
+              </div>
+              <Slider
+                value={[Math.round((typeof selectedArea.opacity === "number" ? selectedArea.opacity : 0.6) * 100)]}
+                min={0}
+                max={100}
+                step={1}
+                onValueChange={([val]) => {
+                  const norm = val / 100;
+                  editor.updateArea(
+                    selectedArea.id,
+                    { opacity: norm },
+                    { coalesceKey: `area:${selectedArea.id}:opacity` },
+                  );
+                  editor.setActiveArrowOpacity?.(norm);
+                }}
+              />
+              <p className="text-[10px] text-muted-foreground">
+                Base color is fixed at 100% black (#000000). Adjust opacity from 0% to 100%.
+              </p>
+            </div>
+          )}
+
+          {/* Text Element Properties */}
+          {selectedArea.type === "text" && (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label className="text-[11px] text-muted-foreground">Text content</Label>
+                <Textarea
+                  value={selectedArea.text ?? ""}
+                  onChange={(e) => {
+                    const text = e.target.value;
+                    const lines = text.split("\n");
+                    const fs = selectedArea.fontSize || 16;
+                    const estWidth = Math.max(...lines.map((l) => l.length), 1) * fs * 0.6;
+                    const estHeight = lines.length * fs * 1.25;
+                    editor.updateArea(selectedArea.id, {
+                      text,
+                      width: Math.round(estWidth),
+                      height: Math.round(estHeight),
+                    });
+                  }}
+                  rows={3}
+                  className="text-xs"
+                  data-testid="property-text-content"
+                />
+              </div>
+
+              {/* Font size control */}
+              <div className="space-y-1.5">
+                <Label className="text-[11px] text-muted-foreground">Font size (px)</Label>
+                <div className="flex items-center gap-1.5" data-testid="property-text-font-size">
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="outline"
+                    className="size-7"
+                    onClick={() => {
+                      const next = Math.max(8, (selectedArea.fontSize || 16) - 2);
+                      const lines = (selectedArea.text ?? "").split("\n");
+                      const estWidth = Math.max(...lines.map((l) => l.length), 1) * next * 0.6;
+                      const estHeight = lines.length * next * 1.25;
+                      editor.updateArea(selectedArea.id, {
+                        fontSize: next,
+                        width: Math.round(estWidth),
+                        height: Math.round(estHeight),
+                      });
+                      editor.setActiveFontSize?.(next);
+                    }}
+                    data-testid="property-font-size-decrease"
+                    aria-label="Decrease font size"
+                  >
+                    <MinusIcon className="size-3" />
+                  </Button>
+                  <Input
+                    type="number"
+                    min={8}
+                    max={96}
+                    value={selectedArea.fontSize || 16}
+                    onChange={(e) => {
+                      const val = parseInt(e.target.value, 10);
+                      if (!Number.isNaN(val)) {
+                        const clamped = Math.max(8, Math.min(96, val));
+                        const lines = (selectedArea.text ?? "").split("\n");
+                        const estWidth = Math.max(...lines.map((l) => l.length), 1) * clamped * 0.6;
+                        const estHeight = lines.length * clamped * 1.25;
+                        editor.updateArea(selectedArea.id, {
+                          fontSize: clamped,
+                          width: Math.round(estWidth),
+                          height: Math.round(estHeight),
+                        });
+                        editor.setActiveFontSize?.(clamped);
+                      }
+                    }}
+                    className="h-7 w-16 text-center text-xs"
+                    data-testid="property-font-size-input"
+                  />
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="outline"
+                    className="size-7"
+                    onClick={() => {
+                      const next = Math.min(96, (selectedArea.fontSize || 16) + 2);
+                      const lines = (selectedArea.text ?? "").split("\n");
+                      const estWidth = Math.max(...lines.map((l) => l.length), 1) * next * 0.6;
+                      const estHeight = lines.length * next * 1.25;
+                      editor.updateArea(selectedArea.id, {
+                        fontSize: next,
+                        width: Math.round(estWidth),
+                        height: Math.round(estHeight),
+                      });
+                      editor.setActiveFontSize?.(next);
+                    }}
+                    data-testid="property-font-size-increase"
+                    aria-label="Increase font size"
+                  >
+                    <PlusIcon className="size-3" />
+                  </Button>
+                </div>
+              </div>
+
+              {/* Text alignment control */}
+              <div className="space-y-1.5">
+                <Label className="text-[11px] text-muted-foreground">Alignment</Label>
+                <div className="flex items-center gap-1 rounded border bg-muted/40 p-0.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={(selectedArea.textAlign ?? "left") === "left" ? "secondary" : "ghost"}
+                    onClick={() => editor.updateArea(selectedArea.id, { textAlign: "left" })}
+                    data-testid="property-text-align-left"
+                    className="h-6 flex-1 text-xs"
+                  >
+                    <AlignLeftIcon className="size-3.5 mr-1" />
+                    Left
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={selectedArea.textAlign === "center" ? "secondary" : "ghost"}
+                    onClick={() => editor.updateArea(selectedArea.id, { textAlign: "center" })}
+                    data-testid="property-text-align-center"
+                    className="h-6 flex-1 text-xs"
+                  >
+                    <AlignCenterIcon className="size-3.5 mr-1" />
+                    Center
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={selectedArea.textAlign === "right" ? "secondary" : "ghost"}
+                    onClick={() => editor.updateArea(selectedArea.id, { textAlign: "right" })}
+                    data-testid="property-text-align-right"
+                    className="h-6 flex-1 text-xs"
+                  >
+                    <AlignRightIcon className="size-3.5 mr-1" />
+                    Right
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* 20-Color Architectural Swatches */}
-          <div className="space-y-2">
-            <Label className="text-[11px] text-muted-foreground">Area color</Label>
-            <div
-              className="grid grid-cols-5 gap-1 rounded-md border bg-card p-1.5"
-              data-testid="area-palette-grid"
-            >
-              {FIXED_20_PALETTE.map((color) => {
-                const isSelected =
-                  selectedArea.color.toUpperCase() === color.hex.toUpperCase();
-                return (
-                  <button
-                    key={color.index}
-                    type="button"
-                    onClick={() =>
-                      editor.updateArea(selectedArea.id, { color: color.hex })
-                    }
-                    title={`${color.index}. ${color.name} (${color.hex})`}
-                    aria-label={`Select ${color.name}`}
-                    className={`group relative flex h-6 w-full items-center justify-center rounded text-[9px] font-bold transition-all hover:scale-105 ${
-                      isSelected
-                        ? "ring-2 ring-foreground ring-offset-1 z-10"
-                        : "border border-black/10 opacity-90 hover:opacity-100"
-                    }`}
-                    style={{
-                      backgroundColor: color.hex,
-                      color: color.darkText ? "#000000" : "#FFFFFF",
-                    }}
-                  >
-                    <span>{color.index}</span>
-                  </button>
-                );
-              })}
+          {selectedArea.type !== "arrow" && (
+            <div className="space-y-2">
+              <Label className="text-[11px] text-muted-foreground">
+                {selectedArea.type === "text" ? "Text color" : "Area color"}
+              </Label>
+              <PaletteSwatchGrid
+                testId="area-palette-grid"
+                selectedColor={selectedArea.color}
+                onSelect={(color) =>
+                  editor.updateArea(selectedArea.id, { color: color.hex })
+                }
+              />
             </div>
-          </div>
+          )}
 
           {/* Area Coordinates & Size */}
           <div className="grid grid-cols-2 gap-2 text-[11px] text-muted-foreground">
@@ -478,10 +747,10 @@ export function PropertiesPanel({
             </div>
           </div>
 
-          {/* Rotation Controls for Lines and Rectangles */}
-          {(selectedArea.type === "line" || selectedArea.type === "rectangle") && (() => {
+          {/* Rotation Controls for Lines, Arrows and Rectangles */}
+          {(selectedArea.type === "line" || selectedArea.type === "arrow" || selectedArea.type === "rectangle") && (() => {
             let currentAngle = selectedArea.rotation ?? 0;
-            if (selectedArea.type === "line") {
+            if (selectedArea.type === "line" || selectedArea.type === "arrow") {
               const p1 = selectedArea.points?.[0] ?? { x: selectedArea.x, y: selectedArea.y };
               const p2 = selectedArea.points?.[1] ?? { x: selectedArea.x + selectedArea.width, y: selectedArea.y + selectedArea.height };
               currentAngle = ((Math.round((Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI) % 360) + 360) % 360;
@@ -522,7 +791,7 @@ export function PropertiesPanel({
                     <span>+90° (CW)</span>
                   </Button>
                 </div>
-                {selectedArea.type === "line" && (
+                {(selectedArea.type === "line" || selectedArea.type === "arrow") && (
                   <div className="grid grid-cols-2 gap-1.5 pt-1">
                     <Button
                       type="button"
@@ -576,15 +845,12 @@ export function PropertiesPanel({
                   const nextWattage = variant.wattages.includes(single.wattage)
                     ? single.wattage
                     : variant.wattages[0] ?? single.wattage;
-                  patch(
-                    {
-                      typeId: variant.id,
-                      model: variant.model,
-                      wattage: nextWattage,
-                      symbol: variant.symbol,
-                    },
-                    `props:${single.id}:variant:${variant.id}`,
-                  );
+                  patch({
+                    typeId: variant.id,
+                    model: variant.model,
+                    wattage: nextWattage,
+                    symbol: variant.symbol,
+                  });
                 }
               }}
             >
@@ -614,26 +880,32 @@ export function PropertiesPanel({
 
           <div className="grid grid-cols-2 gap-3">
             <Field label="Wattage variant" htmlFor="prop-wattage">
-              <Select
-                value={String(single.wattage)}
-                onValueChange={(value) =>
-                  patch(
-                    { wattage: Number(value) },
-                    `props:${single.id}:wattage`,
-                  )
-                }
-              >
-                <SelectTrigger id="prop-wattage" className="h-8 text-xs">
-                  <SelectValue placeholder="Wattage" />
-                </SelectTrigger>
-                <SelectContent>
-                  {singleWattageOptions.map((wattage) => (
-                    <SelectItem key={wattage} value={String(wattage)} className="text-xs">
-                      {wattage} W
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {singleWattageOptions.length === 0 ? (
+                <Input
+                  id="prop-wattage"
+                  value="—"
+                  disabled
+                  className="h-8 text-xs text-muted-foreground bg-muted/40"
+                />
+              ) : (
+                <Select
+                  value={single.wattage > 0 ? String(single.wattage) : undefined}
+                  onValueChange={(value) =>
+                    patch({ wattage: Number(value) })
+                  }
+                >
+                  <SelectTrigger id="prop-wattage" className="h-8 text-xs">
+                    <SelectValue placeholder="Wattage" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {singleWattageOptions.map((wattage) => (
+                      <SelectItem key={wattage} value={String(wattage)} className="text-xs">
+                        {wattage} W
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
             </Field>
             <Field label="Body finish" htmlFor="prop-finish">
               <Input
@@ -658,7 +930,7 @@ export function PropertiesPanel({
               <Select
                 value={single.cct}
                 onValueChange={(value) =>
-                  patch({ cct: value }, `props:${single.id}:cct`)
+                  patch({ cct: value })
                 }
               >
                 <SelectTrigger id="prop-cct" className="h-8 text-xs">
@@ -678,7 +950,7 @@ export function PropertiesPanel({
               <Select
                 value={single.symbol}
                 onValueChange={(value) =>
-                  patch({ symbol: value as SymbolType }, `props:${single.id}:symbol`)
+                  patch({ symbol: value as SymbolType })
                 }
               >
                 <SelectTrigger id="prop-symbol" className="h-8 text-xs">
@@ -726,36 +998,11 @@ export function PropertiesPanel({
             </div>
 
             {/* 20-Color Architectural Swatches Grid */}
-            <div
-              className="grid grid-cols-5 gap-1 rounded-md border bg-card p-1.5"
-              data-testid="fixture-palette-grid"
-            >
-              {FIXED_20_PALETTE.map((color) => {
-                const isSelected = single.color.toUpperCase() === color.hex.toUpperCase();
-                return (
-                  <button
-                    key={color.index}
-                    type="button"
-                    onClick={() =>
-                      patch({ color: color.hex }, `props:${single.id}:color`)
-                    }
-                    title={`${color.index}. ${color.name} (${color.hex})`}
-                    aria-label={`Select ${color.name}`}
-                    className={`group relative flex h-6 w-full items-center justify-center rounded text-[9px] font-bold transition-all hover:scale-105 ${
-                      isSelected
-                        ? "ring-2 ring-foreground ring-offset-1 z-10"
-                        : "border border-black/10 opacity-90 hover:opacity-100"
-                    }`}
-                    style={{
-                      backgroundColor: color.hex,
-                      color: color.darkText ? "#000000" : "#FFFFFF",
-                    }}
-                  >
-                    <span>{color.index}</span>
-                  </button>
-                );
-              })}
-            </div>
+            <PaletteSwatchGrid
+              testId="fixture-palette-grid"
+              selectedColor={single.color}
+              onSelect={(color) => patch({ color: color.hex })}
+            />
 
             <div className="flex items-center gap-2 pt-0.5">
               <input
@@ -803,7 +1050,7 @@ export function PropertiesPanel({
                 onClick={() => {
                   const current = single.rotation ?? 0;
                   const next = ((current - 90) % 360 + 360) % 360;
-                  patch({ rotation: next }, `props:${single.id}:rotation`);
+                  patch({ rotation: next });
                 }}
                 title="Rotate 90° counter-clockwise"
                 aria-label="Rotate -90°"
@@ -820,7 +1067,7 @@ export function PropertiesPanel({
                 onClick={() => {
                   const current = single.rotation ?? 0;
                   const next = (current + 90) % 360;
-                  patch({ rotation: next }, `props:${single.id}:rotation`);
+                  patch({ rotation: next });
                 }}
                 title="Rotate 90° clockwise"
                 aria-label="Rotate +90°"
@@ -834,7 +1081,7 @@ export function PropertiesPanel({
                 type="button"
                 size="sm"
                 variant="ghost"
-                onClick={() => patch({ rotation: 0 }, `props:${single.id}:rotation`)}
+                onClick={() => patch({ rotation: 0 })}
                 title="Reset rotation to 0°"
                 aria-label="Reset rotation to 0°"
                 data-testid="fixture-prop-rotate-reset"
@@ -897,7 +1144,7 @@ export function PropertiesPanel({
                 onClick={() => {
                   const current = single.scale ?? 1.0;
                   const next = Math.round(Math.max(0.2, current - 0.1) * 100) / 100;
-                  patch({ scale: next }, `props:${single.id}:scale`);
+                  patch({ scale: next });
                 }}
                 title="Decrease size by 10%"
                 aria-label="Scale -10%"
@@ -913,7 +1160,7 @@ export function PropertiesPanel({
                 onClick={() => {
                   const current = single.scale ?? 1.0;
                   const next = Math.round(Math.min(5.0, current + 0.1) * 100) / 100;
-                  patch({ scale: next }, `props:${single.id}:scale`);
+                  patch({ scale: next });
                 }}
                 title="Increase size by 10%"
                 aria-label="Scale +10%"
@@ -926,7 +1173,7 @@ export function PropertiesPanel({
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => patch({ scale: 0.8 }, `props:${single.id}:scale`)}
+                onClick={() => patch({ scale: 0.8 })}
                 title="Set size to 80%"
                 aria-label="Set 80%"
                 data-testid="fixture-prop-scale-80"
@@ -938,7 +1185,7 @@ export function PropertiesPanel({
                 type="button"
                 size="sm"
                 variant="ghost"
-                onClick={() => patch({ scale: 1.0 }, `props:${single.id}:scale`)}
+                onClick={() => patch({ scale: 1.0 })}
                 title="Reset scale to 100%"
                 aria-label="Reset scale to 100%"
                 data-testid="fixture-prop-scale-reset"
@@ -1047,15 +1294,12 @@ export function PropertiesPanel({
               onValueChange={(newTypeId) => {
                 const variant = activeFixtures.find((f) => f.id === newTypeId);
                 if (variant) {
-                  patch(
-                    {
-                      typeId: variant.id,
-                      model: variant.model,
-                      wattage: variant.wattages[0] ?? 0,
-                      symbol: variant.symbol,
-                    },
-                    `props:multi:variant:${variant.id}`,
-                  );
+                  patch({
+                    typeId: variant.id,
+                    model: variant.model,
+                    wattage: variant.wattages[0] ?? 0,
+                    symbol: variant.symbol,
+                  });
                 }
               }}
             >
@@ -1085,7 +1329,7 @@ export function PropertiesPanel({
               <Select
                 value={allSameWattage ? String(selectedFixtures[0].wattage) : undefined}
                 onValueChange={(value) => {
-                  patch({ wattage: Number(value) }, "props:multi:wattage");
+                  patch({ wattage: Number(value) });
                 }}
                 disabled={multiWattageOptions.length === 0}
               >
@@ -1120,7 +1364,7 @@ export function PropertiesPanel({
               <Select
                 value={allSameFinish ? selectedFixtures[0].finish : undefined}
                 onValueChange={(value) => {
-                  patch({ finish: value }, "props:multi:finish");
+                  patch({ finish: value });
                 }}
               >
                 <SelectTrigger id="multi-finish" className="h-8 text-xs">
@@ -1146,7 +1390,7 @@ export function PropertiesPanel({
               <Select
                 value={allSameCct ? selectedFixtures[0].cct : undefined}
                 onValueChange={(value) => {
-                  patch({ cct: value }, "props:multi:cct");
+                  patch({ cct: value });
                 }}
               >
                 <SelectTrigger id="multi-cct" className="h-8 text-xs">
@@ -1167,7 +1411,7 @@ export function PropertiesPanel({
               <Select
                 value={allSameSymbol ? selectedFixtures[0].symbol : undefined}
                 onValueChange={(value) => {
-                  patch({ symbol: value as SymbolType }, "props:multi:symbol");
+                  patch({ symbol: value as SymbolType });
                 }}
               >
                 <SelectTrigger id="multi-symbol" className="h-8 text-xs">
@@ -1200,35 +1444,12 @@ export function PropertiesPanel({
 
           <div className="space-y-2">
             <Label className="text-[11px] text-muted-foreground">Drawing colour (all selected)</Label>
-            <div
-              className="grid grid-cols-5 gap-1 rounded-md border bg-card p-1.5"
-              data-testid="multi-fixture-palette-grid"
-            >
-              {FIXED_20_PALETTE.map((color) => {
-                const isSelected =
-                  selectedFixtures[0].color.toUpperCase() === color.hex.toUpperCase();
-                return (
-                  <button
-                    key={color.index}
-                    type="button"
-                    onClick={() => patch({ color: color.hex }, "props:multi:color")}
-                    title={`${color.index}. ${color.name} (${color.hex})`}
-                    aria-label={`Apply ${color.name} to all`}
-                    className={`group relative flex h-6 w-full items-center justify-center rounded text-[9px] font-bold transition-all hover:scale-105 ${
-                      isSelected
-                        ? "ring-2 ring-foreground ring-offset-1 z-10"
-                        : "border border-black/10 opacity-90 hover:opacity-100"
-                    }`}
-                    style={{
-                      backgroundColor: color.hex,
-                      color: color.darkText ? "#000000" : "#FFFFFF",
-                    }}
-                  >
-                    <span>{color.index}</span>
-                  </button>
-                );
-              })}
-            </div>
+            <PaletteSwatchGrid
+              testId="multi-fixture-palette-grid"
+              selectedColor={selectedFixtures[0].color}
+              onSelect={(color) => patch({ color: color.hex })}
+              ariaLabelForColor={(color) => `Apply ${color.name} to all`}
+            />
             <div className="flex items-center gap-2 pt-0.5">
               <input
                 id="multi-color"
@@ -1415,29 +1636,6 @@ export function PropertiesPanel({
               <dd className="font-medium tabular-nums">{quantities.count}</dd>
             </div>
           </dl>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={!undoAvailable}
-            onClick={undo}
-            title="Undo (Ctrl+Z)"
-          >
-            Undo
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={!redoAvailable}
-            onClick={redo}
-            title="Redo (Ctrl+Shift+Z)"
-          >
-            Redo
-          </Button>
         </div>
       </div>
     </div>

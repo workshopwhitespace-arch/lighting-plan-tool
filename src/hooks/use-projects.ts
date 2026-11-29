@@ -15,10 +15,14 @@ import {
 } from "@/lib/projects";
 import {
   fetchProjectsFromCloud,
-  syncProjectToCloud,
+  fetchProjectByIdFromCloud,
+  syncProjectToCloudWithResult,
   deleteProjectFromCloud,
   isUserAuthenticated,
+  type CloudSyncResult,
 } from "@/lib/repositories/projects-repository";
+
+export type { CloudSyncResult };
 import { removeFloorDrawing } from "@/lib/editor/drawing-loader";
 import { isCloudConfigured, getBrowserSupabase } from "@/lib/supabase/client";
 
@@ -127,6 +131,23 @@ function clearPendingDelete(projectId: string): void {
   persistPendingDeleteProjectIds(pendingDeleteProjectIds);
 }
 
+export interface ProjectSyncStatus {
+  status: "synced" | "pending" | "error";
+  error?: string;
+  lastSyncedAt?: string;
+}
+
+const projectSyncStatuses = new Map<string, ProjectSyncStatus>();
+
+export function getProjectSyncStatus(projectId: string): ProjectSyncStatus {
+  const existing = projectSyncStatuses.get(projectId);
+  if (existing) return existing;
+  if (pendingSyncIds.has(projectId)) {
+    return { status: "pending" };
+  }
+  return { status: "synced" };
+}
+
 export function getPendingSyncProjectIds(): Set<string> {
   return new Set(pendingSyncIds);
 }
@@ -137,12 +158,24 @@ export function getPendingDeleteProjectIds(): Set<string> {
 
 export async function waitForPendingSync(projectId?: string): Promise<void> {
   if (projectId) {
-    const current = inFlightSync.get(projectId);
-    if (current) await current;
+    while (inFlightSync.has(projectId) || queuedSync.has(projectId)) {
+      const current = inFlightSync.get(projectId);
+      if (current) {
+        await current;
+      } else {
+        break;
+      }
+    }
     return;
   }
-  const all = Array.from(inFlightSync.values());
-  await Promise.all(all);
+  while (inFlightSync.size > 0 || queuedSync.size > 0) {
+    const all = Array.from(inFlightSync.values());
+    if (all.length > 0) {
+      await Promise.all(all);
+    } else {
+      break;
+    }
+  }
 }
 
 export function queueProjectCloudSync(project: Project): void {
@@ -162,18 +195,60 @@ export function queueProjectCloudSync(project: Project): void {
     // Abort if project was deleted before sync executed
     if (isProjectMarkedAsDeleted(projToSync.id) || pendingDeleteProjectIds.has(projToSync.id)) {
       clearPendingSync(projToSync.id);
+      projectSyncStatuses.delete(projToSync.id);
       return;
     }
 
     try {
-      const ok = await syncProjectToCloud(projToSync);
-      if (ok) {
+      const isAuth = await isUserAuthenticated();
+      if (!isAuth) {
+        // Explicit local mode: unauthenticated user edits are saved locally, not stuck as pending cloud sync
+        clearPendingSync(projToSync.id);
+        projectSyncStatuses.set(projToSync.id, { status: "synced" });
+        return;
+      }
+
+      console.log(`[CloudSync] Starting sync: project=${projToSync.id}, localRev=${projToSync.revision ?? 0}`);
+      const syncRes = await syncProjectToCloudWithResult(projToSync);
+      if (syncRes.success) {
+        console.log(`[CloudSync] Supabase write confirmed: project=${projToSync.id}, serverRev=${syncRes.revision}, updatedAt=${syncRes.updatedAt}`);
+        if (cache) {
+          const idx = cache.findIndex((p) => p.id === projToSync.id);
+          if (idx >= 0) {
+            cache[idx] = {
+              ...cache[idx],
+              revision: syncRes.revision,
+              updatedAt: syncRes.updatedAt,
+            };
+            saveProjects(cache);
+          }
+        }
         if (!queuedSync.has(projToSync.id)) {
           clearPendingSync(projToSync.id);
+          projectSyncStatuses.set(projToSync.id, {
+            status: "synced",
+            lastSyncedAt: syncRes.updatedAt,
+          });
+          console.log(`[CloudSync] Queue transition: cleared pendingSync for project=${projToSync.id}`);
         }
+      } else {
+        console.error(`[CloudSync] Supabase write failed: project=${projToSync.id}, error=${syncRes.error}`);
+        const isOffline =
+          typeof window !== "undefined" &&
+          typeof navigator !== "undefined" &&
+          navigator.onLine === false;
+        projectSyncStatuses.set(projToSync.id, {
+          status: isOffline ? "pending" : "error",
+          error: syncRes.error,
+        });
       }
     } catch (err) {
+      const errorMsg = err instanceof Error ? err.message : String(err);
       console.warn("Cloud sync error for project:", projToSync.id, err);
+      projectSyncStatuses.set(projToSync.id, {
+        status: "error",
+        error: errorMsg,
+      });
     } finally {
       inFlightSync.delete(projToSync.id);
       const nextQueued = queuedSync.get(projToSync.id);
@@ -202,6 +277,115 @@ async function cleanProjectDrawings(project: Project): Promise<void> {
 
 let realtimeProjectsSubscribed = false;
 
+function handleRealtimeChange(payload: {
+  eventType: string;
+  new: Record<string, unknown>;
+  old: Record<string, unknown>;
+}) {
+  try {
+    const { eventType, new: newRow, old: oldRow } = payload;
+    if (eventType === "DELETE" && oldRow?.id) {
+      const deletedId = String(oldRow.id);
+      markProjectAsDeleted(deletedId);
+      clearPendingSync(deletedId);
+      queuedSync.delete(deletedId);
+      inFlightSync.delete(deletedId);
+
+      const current = cache ?? loadProjects();
+      const projectToDelete = current.find((p) => p.id === deletedId);
+      if (projectToDelete) {
+        void cleanProjectDrawings(projectToDelete);
+      }
+
+      if (current.some((p) => p.id === deletedId)) {
+        const next = current.filter((p) => p.id !== deletedId);
+        cache = next;
+        serverCache = next;
+        saveProjects(next);
+        emit();
+      }
+    } else {
+      const changedId = String(newRow?.id || "");
+      if (changedId && (isProjectMarkedAsDeleted(changedId) || pendingDeleteProjectIds.has(changedId))) {
+        return;
+      }
+      scheduleBackgroundCloudSync();
+    }
+  } catch (err) {
+    console.warn("Realtime change handler error:", err);
+  }
+}
+
+async function handleRealtimeDrawingChange(payload: {
+  eventType: string;
+  new: Record<string, unknown>;
+  old: Record<string, unknown>;
+}): Promise<void> {
+  try {
+    const isAuth = await isUserAuthenticated();
+    if (!isAuth) return;
+
+    const floorId = (payload.new?.floor_id || payload.old?.floor_id || payload.new?.id || payload.old?.id) as
+      | string
+      | undefined;
+    if (!floorId) {
+      void triggerBackgroundCloudSync();
+      return;
+    }
+
+    const currentProjects = cache ?? loadProjects();
+    const affectedProject = currentProjects.find((p) =>
+      p.floors?.some((f) => f.id === floorId),
+    );
+
+    if (affectedProject) {
+      // Reconcile specifically this project to avoid fetching all projects
+      const cloudProj = await fetchProjectByIdFromCloud(affectedProject.id);
+      if (cloudProj) {
+        const local = currentProjects.find((p) => p.id === cloudProj.id);
+        if (local) {
+          const reconciled = reconcileProjects([local], [cloudProj]);
+          if (reconciled.length > 0) {
+            const updated = currentProjects.map((p) =>
+              p.id === cloudProj.id ? reconciled[0] : p,
+            );
+            cache = updated;
+            serverCache = updated;
+            saveProjects(updated);
+            emit();
+            return;
+          }
+        }
+      }
+    }
+
+    // Fall back to full sync if project was not in cache or could not be reconciled
+    void triggerBackgroundCloudSync();
+  } catch (err) {
+    console.warn("Realtime drawing change handler error:", err);
+  }
+}
+
+export function cleanupProjectRealtimeSubscription(): void {
+  realtimeProjectsSubscribed = false;
+  if (backgroundSyncTimeout) {
+    clearTimeout(backgroundSyncTimeout);
+    backgroundSyncTimeout = null;
+  }
+  if (typeof window === "undefined" || !isCloudConfigured()) return;
+  const supabase = getBrowserSupabase();
+  if (supabase && typeof supabase.getChannels === "function") {
+    try {
+      const channel = supabase.getChannels().find((ch) => ch.topic === "realtime:lumen-projects-realtime-channel");
+      if (channel && typeof supabase.removeChannel === "function") {
+        void supabase.removeChannel(channel);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function ensureProjectRealtimeSubscription(): void {
   if (realtimeProjectsSubscribed || typeof window === "undefined" || !isCloudConfigured()) {
     return;
@@ -217,47 +401,40 @@ export function ensureProjectRealtimeSubscription(): void {
     .on(
       "postgres_changes",
       { event: "*", schema: "public", table: "projects" },
-      async (payload) => {
-        try {
-          const { eventType, new: newRow, old: oldRow } = payload as {
-            eventType: string;
-            new: Record<string, unknown>;
-            old: Record<string, unknown>;
-          };
-
-          if (eventType === "DELETE" && oldRow?.id) {
-            const deletedId = String(oldRow.id);
-            markProjectAsDeleted(deletedId);
-            clearPendingSync(deletedId);
-            queuedSync.delete(deletedId);
-            inFlightSync.delete(deletedId);
-
-            const current = cache ?? loadProjects();
-            const projectToDelete = current.find((p) => p.id === deletedId);
-            if (projectToDelete) {
-              void cleanProjectDrawings(projectToDelete);
-            }
-
-            if (current.some((p) => p.id === deletedId)) {
-              const next = current.filter((p) => p.id !== deletedId);
-              cache = next;
-              serverCache = next;
-              saveProjects(next);
-              emit();
-            }
-          } else if (eventType === "INSERT" || eventType === "UPDATE") {
-            const changedId = String(newRow?.id || "");
-            if (changedId && (isProjectMarkedAsDeleted(changedId) || pendingDeleteProjectIds.has(changedId))) {
-              return;
-            }
-            void triggerBackgroundCloudSync();
-          }
-        } catch (err) {
-          console.warn("Realtime project change handler error:", err);
-        }
-      },
+      (payload) =>
+        handleRealtimeChange(payload as unknown as Parameters<typeof handleRealtimeChange>[0]),
+    )
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "floors" },
+      () => scheduleBackgroundCloudSync(),
+    )
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "fixture_instances" },
+      () => scheduleBackgroundCloudSync(),
+    )
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "drawings" },
+      (payload) =>
+        void handleRealtimeDrawingChange(
+          payload as unknown as Parameters<typeof handleRealtimeDrawingChange>[0],
+        ),
     )
     .subscribe();
+}
+
+let backgroundSyncTimeout: ReturnType<typeof setTimeout> | null = null;
+
+export function scheduleBackgroundCloudSync(delayMs = 250): void {
+  if (backgroundSyncTimeout) {
+    clearTimeout(backgroundSyncTimeout);
+  }
+  backgroundSyncTimeout = setTimeout(() => {
+    backgroundSyncTimeout = null;
+    void triggerBackgroundCloudSync();
+  }, delayMs);
 }
 
 export async function triggerBackgroundCloudSync(): Promise<void> {
@@ -312,6 +489,16 @@ if (typeof window !== "undefined") {
       }
     }
   });
+
+  window.addEventListener("focus", () => {
+    void triggerBackgroundCloudSync();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      void triggerBackgroundCloudSync();
+    }
+  });
 }
 
 function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): Project[] {
@@ -339,17 +526,25 @@ function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): 
       continue;
     }
 
+    if (inFlightSync.has(localProj.id)) {
+      // Actively syncing on this device: preserve local in-flight edits
+      merged.push(localProj);
+      continue;
+    }
+
     const localTime = new Date(localProj.updatedAt || localProj.createdAt).getTime();
     const cloudTime = new Date(cloudProj.updatedAt || cloudProj.createdAt).getTime();
     const localRevision = localProj.revision ?? 0;
     const cloudRevision = cloudProj.revision ?? 0;
     const hasPendingSync = pendingSyncIds.has(localProj.id);
 
-    // If local version has pending sync, or higher revision, or newer timestamp: keep local!
+    // Determine winner based on authoritative updated timestamp and revision
+    // If local version has pending sync AND has a strictly newer timestamp/revision, local wins.
+    // Otherwise, if cloud has newer or equal timestamp or higher revision, cloud wins!
     const localWins =
-      hasPendingSync ||
-      localRevision > cloudRevision ||
-      (localRevision === cloudRevision && localTime > cloudTime);
+      hasPendingSync &&
+      (localRevision > cloudRevision ||
+        (localRevision === cloudRevision && localTime > cloudTime));
 
     if (localWins) {
       // Reconcile tombstones into local version
@@ -371,9 +566,13 @@ function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): 
         floors: reconciledFloors,
       };
       merged.push(reconciledLocal);
-      queueProjectCloudSync(reconciledLocal);
+      if (!inFlightSync.has(reconciledLocal.id) && !queuedSync.has(reconciledLocal.id)) {
+        queueProjectCloudSync(reconciledLocal);
+      }
     } else {
-      // Cloud version adopted, preserving fixture tombstones
+      // Cloud version adopted! Clear any stale pending sync for this project:
+      clearPendingSync(localProj.id);
+
       const mergedFloors = (cloudProj.floors ?? []).map((cloudFloor) => {
         const localFloor = localProj.floors?.find((lf) => lf.id === cloudFloor.id);
         if (!localFloor) return cloudFloor;
@@ -386,29 +585,21 @@ function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): 
         const cleanCloudFixtures = (cloudFloor.fixtures ?? []).filter(
           (f) => !deletedFixtureIds.has(f.id),
         );
-        const cleanLocalFixtures = (localFloor.fixtures ?? []).filter(
-          (f) => !deletedFixtureIds.has(f.id),
-        );
-
-        const finalFixtures =
-          localFloor.deletedFixtureIds && localFloor.deletedFixtureIds.length > 0
-            ? cleanLocalFixtures
-            : cleanCloudFixtures;
 
         const floorResult: Floor = {
           ...cloudFloor,
-          fixtures: finalFixtures,
-          areas:
-            cloudFloor.areas && cloudFloor.areas.length > 0
-              ? cloudFloor.areas
-              : localFloor.areas ?? [],
-          modelColors: localFloor.modelColors ?? cloudFloor.modelColors,
+          fixtures: cleanCloudFixtures,
+          areas: Array.isArray(cloudFloor.areas) ? cloudFloor.areas : (localFloor.areas ?? []),
+          modelColors: cloudFloor.modelColors ?? localFloor.modelColors,
+          sheetOrientation: cloudFloor.sheetOrientation ?? localFloor.sheetOrientation,
+          backgroundOpacity: cloudFloor.backgroundOpacity ?? localFloor.backgroundOpacity,
           ...(deletedFixtureIds.size > 0 ? { deletedFixtureIds: Array.from(deletedFixtureIds) } : {}),
         };
 
         if (localFloor.background && cloudFloor.background) {
           floorResult.background = {
             ...cloudFloor.background,
+            plan: cloudFloor.background.plan ?? localFloor.background.plan,
             crop: cloudFloor.background.crop ?? localFloor.background.crop,
             displayMode:
               cloudFloor.background.displayMode ??
@@ -416,6 +607,8 @@ function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): 
             grayscaleIntensity:
               cloudFloor.background.grayscaleIntensity ??
               localFloor.background.grayscaleIntensity,
+            opacity: cloudFloor.background.opacity ?? localFloor.background.opacity,
+            locked: cloudFloor.background.locked ?? localFloor.background.locked,
           };
         }
 
@@ -426,6 +619,8 @@ function reconcileProjects(localProjects: Project[], cloudProjects: Project[]): 
         ...cloudProj,
         revision: Math.max(localRevision, cloudRevision),
         floors: mergedFloors,
+        finalPageContent: cloudProj.finalPageContent ?? localProj.finalPageContent,
+        exportSettings: cloudProj.exportSettings ?? localProj.exportSettings,
       });
     }
   }
@@ -532,6 +727,106 @@ export function updateProject(
   return updated;
 }
 
+/**
+ * Authoritative Server-First Save:
+ * Persists directly to Supabase server first.
+ * Upon server confirmation, updates the local cache and clears pending sync.
+ * If server fails, saves to local cache with pendingSync flag so changes are not lost,
+ * and returns success: false with error details.
+ */
+export async function saveProjectToServer(
+  project: Project,
+): Promise<{ success: boolean; project: Project; error?: string }> {
+  ensureLoaded();
+  if (isProjectMarkedAsDeleted(project.id) || pendingDeleteProjectIds.has(project.id)) {
+    return { success: false, project, error: "Project has been deleted." };
+  }
+
+  if (!isCloudConfigured()) {
+    const updated = updateProject(project.id, () => project);
+    return { success: true, project: updated ?? project };
+  }
+
+  // 1. Direct cloud sync
+  const syncRes = await syncProjectToCloudWithResult(project);
+  if (syncRes.success) {
+    clearPendingSync(project.id);
+    const confirmedProject: Project = {
+      ...project,
+      revision: syncRes.revision ?? (project.revision ?? 0) + 1,
+      updatedAt: syncRes.updatedAt ?? new Date().toISOString(),
+    };
+
+    const next = (cache ?? EMPTY).map((p) =>
+      p.id === project.id ? confirmedProject : p,
+    );
+    if (!next.some((p) => p.id === project.id)) {
+      next.unshift(confirmedProject);
+    }
+    cache = next;
+    serverCache = next;
+    saveProjects(next);
+    emit();
+
+    return { success: true, project: confirmedProject };
+  } else {
+    // Flag for background retry and preserve in local cache
+    markPendingSync(project.id);
+    const fallbackProject: Project = {
+      ...project,
+      updatedAt: new Date().toISOString(),
+    };
+    const next = (cache ?? EMPTY).map((p) =>
+      p.id === project.id ? fallbackProject : p,
+    );
+    if (!next.some((p) => p.id === project.id)) {
+      next.unshift(fallbackProject);
+    }
+    cache = next;
+    serverCache = next;
+    saveProjects(next);
+    emit();
+
+    return {
+      success: false,
+      project: fallbackProject,
+      error: syncRes.error || "Failed to persist to Supabase server.",
+    };
+  }
+}
+
+/**
+ * Direct cloud fetch for a specific project.
+ * Adopts the server project into local store and cache, ensuring cold-starts
+ * on other PCs immediately show the authoritative server state.
+ */
+export async function fetchAndAdoptCloudProject(projectId: string): Promise<Project | null> {
+  if (!isCloudConfigured()) return null;
+
+  try {
+    const cloudProj = await fetchProjectByIdFromCloud(projectId);
+    if (!cloudProj) return null;
+
+    ensureLoaded();
+    const current = cache ?? EMPTY;
+    const exists = current.some((p) => p.id === projectId);
+    const next = exists
+      ? current.map((p) => (p.id === projectId ? cloudProj : p))
+      : [cloudProj, ...current];
+
+    cache = next;
+    serverCache = next;
+    saveProjects(next);
+    clearPendingSync(projectId);
+    emit();
+
+    return cloudProj;
+  } catch (err) {
+    console.warn("fetchAndAdoptCloudProject failed:", err);
+    return null;
+  }
+}
+
 export interface DeleteProjectResult {
   success: boolean;
   error?: string;
@@ -620,6 +915,7 @@ export function resetInMemoryProjectCacheForTesting(): void {
 }
 
 export function resetProjectStoreForTesting(): void {
+  cleanupProjectRealtimeSubscription();
   cache = null;
   serverCache = EMPTY;
   cloudSyncTriggered = false;
@@ -628,6 +924,7 @@ export function resetProjectStoreForTesting(): void {
   queuedSync.clear();
   pendingSyncIds.clear();
   pendingDeleteProjectIds.clear();
+  projectSyncStatuses.clear();
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem(PENDING_SYNC_KEY);

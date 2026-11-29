@@ -4,7 +4,7 @@ import type { SymbolType } from "@/lib/editor/types";
 /**
  * Canonical fixture series.
  *
- * Exactly six canonical series in strict order as required by the technical
+ * Seven canonical series in strict order as required by the technical
  * specification. They are the single source of truth across the fixture library,
  * catalog filters, sorting, grouping and migration.
  */
@@ -15,6 +15,7 @@ export const FIXTURE_SERIES = [
   "04 SIGNATURE SERIES",
   "05 CLASSIC SERIES",
   "06 CORE SERIES",
+  "07 LUNAR STRIPS AND DRIVERS",
 ] as const;
 
 export type FixtureSeries = (typeof FIXTURE_SERIES)[number];
@@ -89,7 +90,7 @@ export interface FixtureLibraryInput {
   family?: string;
   model: string;
   description?: string;
-  wattages: number[];
+  wattages?: number[];
   wattageLabels?: Record<number, string>;
   symbol: SymbolType;
   imageUrl?: string;
@@ -358,6 +359,19 @@ const LEGACY_SERIES_ALIASES: Record<string, FixtureSeries> = {
   pendants: "06 CORE SERIES",
   "pendants & decorative": "06 CORE SERIES",
   decorative: "06 CORE SERIES",
+
+  "07": "07 LUNAR STRIPS AND DRIVERS",
+  "7": "07 LUNAR STRIPS AND DRIVERS",
+  lunar: "07 LUNAR STRIPS AND DRIVERS",
+  "lunar series": "07 LUNAR STRIPS AND DRIVERS",
+  "07 lunar": "07 LUNAR STRIPS AND DRIVERS",
+  "07 lunar series": "07 LUNAR STRIPS AND DRIVERS",
+  "lunar strips": "07 LUNAR STRIPS AND DRIVERS",
+  "lunar strips and drivers": "07 LUNAR STRIPS AND DRIVERS",
+  "07 lunar strips": "07 LUNAR STRIPS AND DRIVERS",
+  "07 lunar strips and drivers": "07 LUNAR STRIPS AND DRIVERS",
+  strips: "07 LUNAR STRIPS AND DRIVERS",
+  "strips and drivers": "07 LUNAR STRIPS AND DRIVERS",
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -447,14 +461,19 @@ export function parseFixtureLibraryEntry(raw: unknown): FixtureLibraryEntry | nu
     }
   }
 
-  if (raw.wattages !== undefined && raw.wattages !== null) {
+  let hasExplicitWattages = false;
+  if (Array.isArray(raw.wattages)) {
     wattages = normalizeWattages(raw.wattages);
-  }
-  if (wattages.length === 0 && typeof raw.cct === "string" && raw.cct.startsWith("{")) {
+    hasExplicitWattages = true;
+  } else if (raw.wattages !== undefined && raw.wattages !== null) {
+    wattages = normalizeWattages(raw.wattages);
+    hasExplicitWattages = true;
+  } else if (typeof raw.cct === "string" && raw.cct.startsWith("{")) {
     try {
       const parsedCct = JSON.parse(raw.cct);
       if (Array.isArray(parsedCct.wattages)) {
         wattages = normalizeWattages(parsedCct.wattages);
+        hasExplicitWattages = true;
       }
       if (isRecord(parsedCct.wattageLabels)) {
         wattageLabels = { ...(wattageLabels ?? {}), ...parsedCct.wattageLabels };
@@ -463,20 +482,22 @@ export function parseFixtureLibraryEntry(raw: unknown): FixtureLibraryEntry | nu
       // Ignore JSON parse error
     }
   }
-  if (wattages.length === 0 && typeof raw.description === "string") {
-    wattages = extractWattagesFromText(raw.description);
-  }
-  if (wattages.length === 0) {
-    wattages = normalizeWattages(raw.wattage ?? 10);
-  }
-  if (wattages.length === 0) {
-    wattages = [10];
+
+  if (!hasExplicitWattages) {
+    if (typeof raw.description === "string") {
+      const extracted = extractWattagesFromText(raw.description);
+      if (extracted.length > 0) {
+        wattages = extracted;
+      }
+    }
+    if (wattages.length === 0 && raw.wattage !== undefined && raw.wattage !== null && Number(raw.wattage) > 0) {
+      wattages = normalizeWattages(raw.wattage);
+    }
   }
 
-  const description = asTrimmedString(
-    raw.description,
-    `${model} · ${formatWattages(wattages, wattageLabels)}`,
-  );
+  const formattedWatts = formatWattages(wattages, wattageLabels);
+  const defaultDesc = formattedWatts ? `${model} · ${formattedWatts}` : `${model} · ${series}`;
+  const description = asTrimmedString(raw.description, defaultDesc);
 
   const isArchived = Boolean(raw.isArchived);
   const createdAt = asTrimmedString(raw.createdAt, new Date().toISOString());
@@ -598,7 +619,7 @@ export function createFixtureVariant(input: FixtureLibraryInput): FixtureLibrary
     description:
       (input.description ?? "").trim() ||
       `${input.model.trim()} · ${wattages.length > 0 ? formatWattages(wattages, input.wattageLabels) : series}`,
-    wattages: wattages.length > 0 ? wattages : [10],
+    wattages,
     wattageLabels: input.wattageLabels,
     symbol,
     ...(imageUrl ? { imageUrl } : {}),

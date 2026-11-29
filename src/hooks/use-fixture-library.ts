@@ -245,7 +245,7 @@ function ensureLoaded(): void {
             if (localTime >= cloudTime) {
               // Local is newer or equal: preserve local wattages and modifications!
               const mergedWattages =
-                local.wattages && local.wattages.length > 0 ? local.wattages : c.wattages;
+                Array.isArray(local.wattages) ? local.wattages : c.wattages;
               const mergedImageUrl = c.imageUrl || local.imageUrl;
               map.set(c.id, {
                 ...c,
@@ -299,7 +299,7 @@ export async function updateLibraryFixture(
     if (item.id !== id) {
       return item;
     }
-    const wattages = patch.wattages ? normalizeWattages(patch.wattages) : item.wattages;
+    const wattages = patch.wattages !== undefined ? normalizeWattages(patch.wattages) : item.wattages;
     const wattageLabels =
       patch.wattageLabels !== undefined ? patch.wattageLabels : item.wattageLabels;
     const series = patch.series ? normalizeSeries(patch.series) : item.series;

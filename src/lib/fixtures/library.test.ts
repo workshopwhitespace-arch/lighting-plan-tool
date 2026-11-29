@@ -32,13 +32,21 @@ describe("Fixture Library (Phase 8F)", () => {
       seriesFound.add(fixture.series);
     }
 
-    // Default starter library covers all 6 canonical series
-    for (const s of FIXTURE_SERIES) {
+    // Default starter library covers initial canonical series
+    const initialSeries = [
+      "01 THEO SERIES",
+      "02 MIKRO SERIES",
+      "03 NOWA SERIES",
+      "04 SIGNATURE SERIES",
+      "05 CLASSIC SERIES",
+      "06 CORE SERIES",
+    ];
+    for (const s of initialSeries) {
       expect(seriesFound).toContain(s);
     }
   });
 
-  it("exposes exactly the six canonical series in strict fixed order", () => {
+  it("exposes canonical series in strict fixed order", () => {
     expect(FIXTURE_SERIES).toEqual([
       "01 THEO SERIES",
       "02 MIKRO SERIES",
@@ -46,6 +54,7 @@ describe("Fixture Library (Phase 8F)", () => {
       "04 SIGNATURE SERIES",
       "05 CLASSIC SERIES",
       "06 CORE SERIES",
+      "07 LUNAR STRIPS AND DRIVERS",
     ]);
   });
 
@@ -87,6 +96,10 @@ describe("Fixture Library (Phase 8F)", () => {
     expect(normalizeSeries("Exterior & Facade")).toBe("05 CLASSIC SERIES");
     expect(normalizeSeries("Pendants & Decorative")).toBe("06 CORE SERIES");
     expect(normalizeSeries("Pendants")).toBe("06 CORE SERIES");
+    expect(normalizeSeries("07 LUNAR STRIPS AND DRIVERS")).toBe("07 LUNAR STRIPS AND DRIVERS");
+    expect(normalizeSeries("lunar")).toBe("07 LUNAR STRIPS AND DRIVERS");
+    expect(normalizeSeries("lunar strips and drivers")).toBe("07 LUNAR STRIPS AND DRIVERS");
+    expect(normalizeSeries("07")).toBe("07 LUNAR STRIPS AND DRIVERS");
     expect(normalizeSeries("Linear")).toBe("03 NOWA SERIES");
     expect(normalizeSeries("")).toBe("01 THEO SERIES");
     expect(normalizeSeries(undefined)).toBe("01 THEO SERIES");

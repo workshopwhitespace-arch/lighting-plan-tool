@@ -14,6 +14,8 @@ const eslintConfig = defineConfig([
     "next-env.d.ts",
     // Vendored pdf.js worker (minified, served from /public):
     "public/pdf.worker.min.mjs",
+    // Temporary scratch scripts
+    "scratch/**",
   ]),
 ]);
 

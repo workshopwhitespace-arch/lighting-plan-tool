@@ -13,8 +13,18 @@ import {
   zoomAt,
   type Viewport,
 } from "@/lib/editor/geometry";
-import { moveFixtures, updateFixture } from "@/lib/editor/fixture-ops";
+import { createFixtureId, moveFixtures, updateFixture } from "@/lib/editor/fixture-ops";
 import {
+  type DragMode,
+  buildCopiedFixturesDoc,
+  hasExceededDragThreshold,
+  isDuplicateDragModifier,
+  resolveDragMode,
+  resolveFixtureDragSelection,
+  syncDragCopyMode,
+} from "@/lib/editor/drag-copy";
+import {
+  addArea as addAreaOp,
   createAreaId,
   getAreaBounds,
   computeResizedAreaRectangle,
@@ -30,6 +40,8 @@ import {
   computeSnapAndGuides,
   type AlignmentGuide,
 } from "@/lib/editor/snapping";
+import { describeAreaMutation } from "@/lib/editor/history-manager";
+import { formatFixtureLegendLabel } from "@/lib/export/final-page-types";
 import {
   getRectangleRadii,
   getRoundedRectPath,
@@ -57,12 +69,28 @@ import type {
 import type { FixtureCatalogEntry } from "@/lib/fixtures/catalog";
 import { getCatalogEntry, resolveCatalogWattage } from "@/lib/fixtures/catalog";
 import { computeAutomaticFixtureColor, DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
+import { computeOpenArrowGeometry } from "@/lib/editor/arrow";
 import {
   CheckIcon,
   CropIcon,
   RotateCcwIcon,
   XIcon,
+  AlignLeftIcon,
+  AlignCenterIcon,
+  AlignRightIcon,
+  MinusIcon,
+  PlusIcon,
 } from "lucide-react";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Textarea } from "@/components/ui/textarea";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 
 /**
  * The SVG plan workspace.
@@ -75,23 +103,34 @@ import {
 
 interface MoveDrag {
   kind: "move";
+  mode: DragMode;
   startX: number;
   startY: number;
+  lastX: number;
+  lastY: number;
+  lastShiftKey?: boolean;
   rect: DOMRect;
   baseDoc: EditorDoc;
   baseIds: FixtureId[];
   primaryId: FixtureId;
+  copiedIds?: FixtureId[];
+  toggleOnClickId?: FixtureId;
   moved: boolean;
 }
 
 interface MoveAreaDrag {
   kind: "move-area";
+  mode: DragMode;
   startX: number;
   startY: number;
+  lastX: number;
+  lastY: number;
+  lastShiftKey?: boolean;
   rect: DOMRect;
   areaId: string;
   initialArea: AreaShape;
   baseDoc: EditorDoc;
+  copyId?: string;
   moved: boolean;
 }
 
@@ -109,6 +148,7 @@ interface ResizeAreaDrag {
 
 interface DrawRectDrag {
   kind: "draw-rect";
+  isCircle?: boolean;
   startX: number;
   startY: number;
   startPlanX: number;
@@ -161,6 +201,7 @@ interface VertexPolygonDrag {
 
 interface DrawLineDrag {
   kind: "draw-line";
+  isArrow?: boolean;
   startX: number;
   startY: number;
   startPlanX: number;
@@ -281,12 +322,28 @@ function isEditableTarget(target: EventTarget | null): boolean {
     return false;
   }
   const tag = target.tagName;
-  return (
+  if (
     tag === "INPUT" ||
     tag === "TEXTAREA" ||
     tag === "SELECT" ||
     target.isContentEditable
-  );
+  ) {
+    return true;
+  }
+  if (
+    target.closest(
+      '[role="textbox"], [role="listbox"], [role="menu"], [role="menuitem"], [role="combobox"], [role="option"]',
+    )
+  ) {
+    return true;
+  }
+  if (
+    typeof document !== "undefined" &&
+    document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** Captures the pointer; synthetic/test pointers may not be capturable. */
@@ -312,7 +369,7 @@ export function PlanCanvas({
   editor,
   activeEntry,
   backgroundOpacity = 100,
-  activeAreaColor = "#2563EB",
+  activeAreaColor = DEFAULT_PALETTE_COLOR.hex,
   activeAreaOpacity = 0.18,
   floorName,
 }: PlanCanvasProps) {
@@ -348,6 +405,7 @@ export function PlanCanvas({
     setSelectedAreaId,
     addArea,
     deleteArea,
+    updateArea,
     drawingDisplayMode,
     grayscaleIntensity,
     crop,
@@ -367,15 +425,88 @@ export function PlanCanvas({
   const wrapRef = React.useRef<HTMLDivElement | null>(null);
   const svgRef = React.useRef<SVGSVGElement | null>(null);
   const dragRef = React.useRef<Drag | null>(null);
+  const activePointerIdRef = React.useRef<number | null>(null);
   const spaceRef = React.useRef(false);
   const rafIdRef = React.useRef<number | null>(null);
-  const pendingMoveRef = React.useRef<{ clientX: number; clientY: number; shiftKey?: boolean } | null>(null);
+  const pendingMoveRef = React.useRef<{
+    clientX: number;
+    clientY: number;
+    shiftKey?: boolean;
+    ctrlKey?: boolean;
+  } | null>(null);
+  const processPointerMoveRef = React.useRef<
+    (clientX: number, clientY: number, shiftKey?: boolean, ctrlKey?: boolean) => void
+  >(() => {});
+  const finishDragRef = React.useRef<(event: { pointerId: number; clientX: number; clientY: number; shiftKey?: boolean; ctrlKey?: boolean }, cancelled: boolean) => void>(() => {});
 
   React.useEffect(() => {
+    const onWindowPointerUp = (ev: PointerEvent) => {
+      if (dragRef.current && (activePointerIdRef.current === null || ev.pointerId === activePointerIdRef.current)) {
+        finishDragRef.current(ev, false);
+      }
+    };
+    const onWindowPointerCancel = (ev: PointerEvent) => {
+      if (dragRef.current && (activePointerIdRef.current === null || ev.pointerId === activePointerIdRef.current)) {
+        finishDragRef.current(ev, true);
+      }
+    };
+    const onWindowBlur = () => {
+      if (dragRef.current) {
+        const pid = activePointerIdRef.current ?? -1;
+        finishDragRef.current({ pointerId: pid, clientX: 0, clientY: 0 }, true);
+      }
+    };
+    window.addEventListener("pointerup", onWindowPointerUp);
+    window.addEventListener("pointercancel", onWindowPointerCancel);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
+      window.removeEventListener("pointerup", onWindowPointerUp);
+      window.removeEventListener("pointercancel", onWindowPointerCancel);
+      window.removeEventListener("blur", onWindowBlur);
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
       }
+    };
+  }, []);
+
+  // Track Ctrl key pressed/released mid-drag so pressing Ctrl after starting a move
+  // immediately transitions the active drag from MOVE to COPY mode without needing
+  // another mouse movement first, and releasing Ctrl never overwrites the original.
+  React.useEffect(() => {
+    const handleDragModifierKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Control" && !ev.ctrlKey) {
+        return;
+      }
+      const drag = dragRef.current;
+      if (!drag || (drag.kind !== "move" && drag.kind !== "move-area")) {
+        return;
+      }
+      const transitioned = syncDragCopyMode(drag, true, {
+        createFixtureId,
+        createAreaId,
+      });
+      if (transitioned && drag.moved) {
+        processPointerMoveRef.current(drag.lastX, drag.lastY, drag.lastShiftKey, true);
+      }
+    };
+    const handleDragModifierKeyUp = (ev: KeyboardEvent) => {
+      if (ev.key !== "Control") {
+        return;
+      }
+      const drag = dragRef.current;
+      if (!drag || (drag.kind !== "move" && drag.kind !== "move-area")) {
+        return;
+      }
+      if (drag.mode === "copy" && drag.moved) {
+        processPointerMoveRef.current(drag.lastX, drag.lastY, drag.lastShiftKey, false);
+      }
+    };
+    window.addEventListener("keydown", handleDragModifierKeyDown);
+    window.addEventListener("keyup", handleDragModifierKeyUp);
+    return () => {
+      window.removeEventListener("keydown", handleDragModifierKeyDown);
+      window.removeEventListener("keyup", handleDragModifierKeyUp);
     };
   }, []);
 
@@ -396,11 +527,31 @@ export function PlanCanvas({
     x2: number;
     y2: number;
   } | null>(null);
+  const [drawArrowData, setDrawArrowData] = React.useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+  const [textEditorOpen, setTextEditorOpen] = React.useState(false);
+  const [editingTextArea, setEditingTextArea] = React.useState<AreaShape | null>(null);
+  const [pendingTextPos, setPendingTextPos] = React.useState<{ x: number; y: number } | null>(null);
+  const [textEditorContent, setTextEditorContent] = React.useState("");
+  const [textEditorFontSize, setTextEditorFontSize] = React.useState(editor.activeFontSize ?? 16);
+  const [textEditorAlignment, setTextEditorAlignment] = React.useState<"left" | "center" | "right">("left");
+
+  const handleEditTextArea = React.useCallback((area: AreaShape) => {
+    setEditingTextArea(area);
+    setTextEditorContent(area.text ?? "");
+    setTextEditorFontSize(area.fontSize ?? 16);
+    setTextEditorAlignment(area.textAlign ?? "left");
+    setTextEditorOpen(true);
+  }, []);
 
   const { canCopy, canPaste, copySelected, pasteCopied } = editor;
   React.useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if (isEditableTarget(e.target)) return;
+      if (isEditableTarget(e.target) || dragRef.current) return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod) {
         const key = e.key.toLowerCase();
@@ -445,6 +596,8 @@ export function PlanCanvas({
       color: activeAreaColor,
       opacity: activeAreaOpacity,
     });
+    const currentFillStyle = editor.activeAreaFillStyle ?? "fill";
+    const hasBorder = currentFillStyle === "outline" || currentFillStyle === "both";
     addArea({
       id: createAreaId(),
       type: "polygon",
@@ -455,6 +608,9 @@ export function PlanCanvas({
       height: bounds.height,
       color: activeAreaColor,
       opacity: activeAreaOpacity,
+      fillStyle: currentFillStyle,
+      strokeWidth: hasBorder ? 2 : 0,
+      strokeOpacity: hasBorder ? 1 : 0,
       polygonRadius: editor.activePolygonRadius,
       polygonRadiusLinked: editor.activePolygonRadiusLinked,
       pointRadii:
@@ -464,13 +620,12 @@ export function PlanCanvas({
     });
     setPolyPoints([]);
     setPolyCursor(null);
-    setTool("select");
   }, [
     addArea,
     activeAreaColor,
     activeAreaOpacity,
+    editor.activeAreaFillStyle,
     polyPoints,
-    setTool,
     editor.activePolygonRadius,
     editor.activePolygonRadiusLinked,
   ]);
@@ -513,9 +668,10 @@ export function PlanCanvas({
       existingFixtures: doc.fixtures,
       modelKey: activeEntry?.id ?? activeEntry?.model,
       entry: activeEntry ?? undefined,
+      wattage: activeWattage ?? activeEntry?.wattages?.[0] ?? null,
       modelColors: doc.modelColors,
     });
-  }, [doc.fixtures, doc.modelColors, activeEntry]);
+  }, [doc.fixtures, doc.modelColors, activeEntry, activeWattage]);
 
   /* ── Container measurement (drives fit/reset/zoom %) ─────────────────── */
 
@@ -670,9 +826,19 @@ export function PlanCanvas({
   /* ── Pointer interactions ────────────────────────────────────────────── */
 
   const onPointerDown = (event: React.PointerEvent<SVGSVGElement>) => {
-    if (event.button === 2) {
+    if (event.button !== 0 && event.button !== 1) {
       return;
     }
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    pendingMoveRef.current = null;
+    if (dragRef.current) {
+      dragRef.current = null;
+      cancelInteraction();
+    }
+    activePointerIdRef.current = event.pointerId;
     wrapRef.current?.focus({ preventScroll: true });
     const svg = svgRef.current;
     if (!svg) {
@@ -734,8 +900,10 @@ export function PlanCanvas({
       return;
     }
 
-    // Vertex handle click on an existing polygon area takes top priority
-    const vertexTarget = (event.target as Element).closest("[data-vertex-index]");
+    const ctrlModifier = isDuplicateDragModifier(event);
+
+    // Vertex handle click on an existing polygon area (skipped when Ctrl+Drag duplicating)
+    const vertexTarget = !ctrlModifier ? (event.target as Element).closest("[data-vertex-index]") : null;
     if (vertexTarget) {
       const vIdx = parseInt(vertexTarget.getAttribute("data-vertex-index") ?? "-1", 10);
       const areaId = areaIdFromEvent(event.target);
@@ -760,13 +928,13 @@ export function PlanCanvas({
       }
     }
 
-    // Resize handle click on an existing rectangle or line area takes top priority
-    const handleTarget = (event.target as Element).closest("[data-handle]");
+    // Resize handle click on an existing rectangle or line area (skipped when Ctrl+Drag duplicating)
+    const handleTarget = !ctrlModifier ? (event.target as Element).closest("[data-handle]") : null;
     if (handleTarget) {
       const handle = handleTarget.getAttribute("data-handle");
       const areaId = areaIdFromEvent(event.target);
       const foundArea = (doc.areas ?? []).find((a) => a.id === areaId);
-      if (handle && foundArea && foundArea.type === "rectangle") {
+      if (handle && foundArea && (foundArea.type === "rectangle" || foundArea.type === "circle")) {
         setSelectedAreaId(foundArea.id);
         clearSelection();
         beginInteraction();
@@ -784,7 +952,7 @@ export function PlanCanvas({
         tryCapture(svg, event.pointerId);
         return;
       }
-      if ((handle === "line-start" || handle === "line-end") && foundArea && foundArea.type === "line") {
+      if ((handle === "line-start" || handle === "line-end") && foundArea && (foundArea.type === "line" || foundArea.type === "arrow")) {
         setSelectedAreaId(foundArea.id);
         clearSelection();
         beginInteraction();
@@ -869,8 +1037,8 @@ export function PlanCanvas({
       return;
     }
 
-    // Area Rectangle Tool
-    if (tool === "area-rect") {
+    // Area Rectangle or Circle Tool
+    if (tool === "area-rect" || tool === "area-circle") {
       const planPerPixel = rect.width > 0 ? viewport.width / rect.width : 1;
       const snapResult = snapPointToAreaShapes({
         point,
@@ -884,6 +1052,7 @@ export function PlanCanvas({
 
       dragRef.current = {
         kind: "draw-rect",
+        isCircle: tool === "area-circle",
         startX: event.clientX,
         startY: event.clientY,
         startPlanX,
@@ -929,8 +1098,8 @@ export function PlanCanvas({
       return;
     }
 
-    // Line Tool
-    if (tool === "line") {
+    // Line & Arrow Tools
+    if (tool === "line" || tool === "arrow") {
       const planPerPixel = rect.width > 0 ? viewport.width / rect.width : 1;
       const snapStart = snapLinePoint({
         point,
@@ -944,6 +1113,7 @@ export function PlanCanvas({
       setActiveGuides(snapStart.guides);
       dragRef.current = {
         kind: "draw-line",
+        isArrow: tool === "arrow",
         startX: event.clientX,
         startY: event.clientY,
         startPlanX,
@@ -953,13 +1123,33 @@ export function PlanCanvas({
         currentY: event.clientY,
         moved: false,
       };
-      setDrawLineData({
-        x1: startPlanX,
-        y1: startPlanY,
-        x2: startPlanX,
-        y2: startPlanY,
-      });
+      if (tool === "arrow") {
+        setDrawArrowData({
+          x1: startPlanX,
+          y1: startPlanY,
+          x2: startPlanX,
+          y2: startPlanY,
+        });
+      } else {
+        setDrawLineData({
+          x1: startPlanX,
+          y1: startPlanY,
+          x2: startPlanX,
+          y2: startPlanY,
+        });
+      }
       tryCapture(svg, event.pointerId);
+      return;
+    }
+
+    // Text Tool
+    if (tool === "text") {
+      setPendingTextPos({ x: Math.round(point.x), y: Math.round(point.y) });
+      setEditingTextArea(null);
+      setTextEditorContent("");
+      setTextEditorFontSize(editor.activeFontSize ?? 16);
+      setTextEditorAlignment("left");
+      setTextEditorOpen(true);
       return;
     }
 
@@ -967,27 +1157,39 @@ export function PlanCanvas({
     if (fixtureId) {
       setSelectedAreaId(null);
       // Compute the resulting selection synchronously for the drag below.
-      let baseIds: FixtureId[];
-      if (additive) {
-        baseIds = selection.includes(fixtureId)
-          ? selection.filter((id) => id !== fixtureId)
-          : [...selection, fixtureId];
-        toggleSelection(fixtureId, true);
-      } else {
-        baseIds = selection.includes(fixtureId) ? selection : [fixtureId];
-        if (!selection.includes(fixtureId)) {
-          setSelection([fixtureId]);
-        }
+      const dragMode = resolveDragMode(event);
+      const ctrlCopy = dragMode === "copy";
+      if (ctrlCopy) {
+        event.preventDefault();
       }
-      beginInteraction();
+      const { baseIds, toggleOnClickId, immediateToggle, immediateSelect } =
+        resolveFixtureDragSelection({
+          selection,
+          fixtureId,
+          ctrlCopy,
+          shiftKey: event.shiftKey,
+          additive,
+        });
+      if (immediateToggle) {
+        toggleSelection(fixtureId, true);
+      } else if (immediateSelect) {
+        setSelection(immediateSelect);
+      }
+      const liveBaseDoc = beginInteraction() || doc;
       dragRef.current = {
         kind: "move",
+        mode: dragMode,
         startX: event.clientX,
         startY: event.clientY,
+        lastX: event.clientX,
+        lastY: event.clientY,
+        lastShiftKey: event.shiftKey,
         rect,
-        baseDoc: doc,
+        baseDoc: liveBaseDoc,
         baseIds,
         primaryId: baseIds.includes(fixtureId) ? fixtureId : (baseIds[0] ?? fixtureId),
+        copiedIds: ctrlCopy ? baseIds.map(() => createFixtureId()) : undefined,
+        toggleOnClickId,
         moved: false,
       };
       tryCapture(svg, event.pointerId);
@@ -1000,18 +1202,32 @@ export function PlanCanvas({
       clearSelection();
       const foundArea = (doc.areas ?? []).find((a) => a.id === areaId);
       if (foundArea) {
-        beginInteraction();
+        const dragMode = resolveDragMode(event);
+        const ctrlCopy = dragMode === "copy";
+        if (ctrlCopy) {
+          event.preventDefault();
+        }
+        const liveBaseDoc = beginInteraction() || doc;
+        const baseArea = (liveBaseDoc.areas ?? []).find((a) => a.id === areaId) ?? foundArea;
         dragRef.current = {
           kind: "move-area",
+          mode: dragMode,
           startX: event.clientX,
           startY: event.clientY,
+          lastX: event.clientX,
+          lastY: event.clientY,
+          lastShiftKey: event.shiftKey,
           rect,
           areaId,
           initialArea: {
-            ...foundArea,
-            points: foundArea.points ? [...foundArea.points] : undefined,
+            ...baseArea,
+            points: baseArea.points ? baseArea.points.map((p) => ({ ...p })) : undefined,
+            cornerRadii: baseArea.cornerRadii ? { ...baseArea.cornerRadii } : undefined,
+            pointRadii: baseArea.pointRadii ? [...baseArea.pointRadii] : undefined,
+            fixtureIds: baseArea.fixtureIds ? [...baseArea.fixtureIds] : undefined,
           },
-          baseDoc: doc,
+          baseDoc: liveBaseDoc,
+          copyId: ctrlCopy ? createAreaId() : undefined,
           moved: false,
         };
         tryCapture(svg, event.pointerId);
@@ -1057,7 +1273,7 @@ export function PlanCanvas({
   };
 
   const processPointerMove = React.useCallback(
-    (clientX: number, clientY: number, shiftKey?: boolean) => {
+    (clientX: number, clientY: number, shiftKey?: boolean, ctrlKey?: boolean) => {
       const drag = dragRef.current;
 
       if (!drag) {
@@ -1085,7 +1301,7 @@ export function PlanCanvas({
             setPolyCursor({ x: Math.round(pt.x), y: Math.round(pt.y) });
             setActiveGuides([]);
           }
-        } else if (tool === "area-rect") {
+        } else if (tool === "area-rect" || tool === "area-circle") {
           const pt = svgPoint(clientX, clientY);
           const rect = svgRef.current?.getBoundingClientRect();
           if (rect && rect.width > 0) {
@@ -1098,7 +1314,7 @@ export function PlanCanvas({
             });
             setActiveGuides(snapResult.guides);
           }
-        } else if (tool === "line") {
+        } else if (tool === "line" || tool === "arrow") {
           const pt = svgPoint(clientX, clientY);
           const rect = svgRef.current?.getBoundingClientRect();
           if (rect && rect.width > 0) {
@@ -1177,10 +1393,18 @@ export function PlanCanvas({
         const currentPlanY = snapResult.point.y;
         setActiveGuides(snapResult.guides);
 
-        const x = Math.min(drag.startPlanX, currentPlanX);
-        const y = Math.min(drag.startPlanY, currentPlanY);
-        const width = Math.abs(currentPlanX - drag.startPlanX);
-        const height = Math.abs(currentPlanY - drag.startPlanY);
+        const isCircle = (drag as { isCircle?: boolean }).isCircle;
+        let x = Math.min(drag.startPlanX, currentPlanX);
+        let y = Math.min(drag.startPlanY, currentPlanY);
+        let width = Math.abs(currentPlanX - drag.startPlanX);
+        let height = Math.abs(currentPlanY - drag.startPlanY);
+        if (isCircle) {
+          const size = Math.max(width, height);
+          width = size;
+          height = size;
+          x = currentPlanX >= drag.startPlanX ? drag.startPlanX : drag.startPlanX - size;
+          y = currentPlanY >= drag.startPlanY ? drag.startPlanY : drag.startPlanY - size;
+        }
 
         setDrawRectBox({
           x,
@@ -1205,12 +1429,21 @@ export function PlanCanvas({
           planPerPixel,
           snapEnabled,
         });
-        setDrawLineData({
-          x1: drag.startPlanX,
-          y1: drag.startPlanY,
-          x2: snapResult.point.x,
-          y2: snapResult.point.y,
-        });
+        if (drag.isArrow) {
+          setDrawArrowData({
+            x1: drag.startPlanX,
+            y1: drag.startPlanY,
+            x2: snapResult.point.x,
+            y2: snapResult.point.y,
+          });
+        } else {
+          setDrawLineData({
+            x1: drag.startPlanX,
+            y1: drag.startPlanY,
+            x2: snapResult.point.x,
+            y2: snapResult.point.y,
+          });
+        }
         setActiveGuides(snapResult.guides);
         return;
       }
@@ -1242,14 +1475,19 @@ export function PlanCanvas({
       }
 
       if (drag.kind === "move-area") {
+        drag.lastX = clientX;
+        drag.lastY = clientY;
+        drag.lastShiftKey = shiftKey;
+        syncDragCopyMode(drag, Boolean(ctrlKey), { createFixtureId, createAreaId });
         const rawDx = ((clientX - drag.startX) / drag.rect.width) * viewport.width;
         const rawDy = ((clientY - drag.startY) / drag.rect.height) * viewport.height;
-        if (Math.abs(rawDx) > 1 || Math.abs(rawDy) > 1) {
+        if (hasExceededDragThreshold(drag.startX, drag.startY, clientX, clientY)) {
           drag.moved = true;
         }
         if (drag.moved) {
           const planPerPixel = drag.rect.width > 0 ? viewport.width / drag.rect.width : 1;
-          if (drag.initialArea.type === "rectangle") {
+          let patch: Partial<AreaShape> | null = null;
+          if (drag.initialArea.type === "rectangle" || drag.initialArea.type === "circle") {
             const moved = computeMovedAreaRectangle(
               drag.initialArea,
               rawDx,
@@ -1261,8 +1499,7 @@ export function PlanCanvas({
                 planPerPixel,
               },
             );
-            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, moved);
-            previewInteraction(nextDoc);
+            patch = moved;
             setActiveGuides(moved.guides ?? []);
           } else if (drag.initialArea.type === "polygon" && drag.initialArea.points) {
             const moved = snapPolygonMoveToAreaShapes({
@@ -1273,10 +1510,9 @@ export function PlanCanvas({
               planPerPixel,
               snapEnabled,
             });
-            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, { points: moved.points });
-            previewInteraction(nextDoc);
+            patch = { points: moved.points };
             setActiveGuides(moved.guides);
-          } else if (drag.initialArea.type === "line" && drag.initialArea.points) {
+          } else if ((drag.initialArea.type === "line" || drag.initialArea.type === "arrow") && drag.initialArea.points) {
             const moved = snapLineMove({
               line: drag.initialArea,
               dx: rawDx,
@@ -1286,9 +1522,38 @@ export function PlanCanvas({
               planPerPixel,
               snapEnabled,
             });
-            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, { points: moved.points });
-            previewInteraction(nextDoc);
+            const p0 = moved.points[0];
+            const p1 = moved.points[1];
+            patch = p0 && p1
+              ? {
+                points: moved.points,
+                x: Math.min(p0.x, p1.x),
+                y: Math.min(p0.y, p1.y),
+                width: Math.abs(p0.x - p1.x),
+                height: Math.abs(p0.y - p1.y),
+              }
+              : { points: moved.points };
             setActiveGuides(moved.guides);
+          } else if (drag.initialArea.type === "text") {
+            patch = {
+              x: Math.round(drag.initialArea.x + rawDx),
+              y: Math.round(drag.initialArea.y + rawDy),
+            };
+          }
+
+          if (patch) {
+            if (drag.mode === "copy" && drag.copyId) {
+              const copiedArea: AreaShape = {
+                ...drag.initialArea,
+                ...patch,
+                id: drag.copyId,
+              };
+              const tempDoc = addAreaOp(drag.baseDoc, copiedArea);
+              previewInteraction(tempDoc);
+            } else {
+              const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, patch);
+              previewInteraction(nextDoc);
+            }
           }
         }
         return;
@@ -1480,10 +1745,11 @@ export function PlanCanvas({
       }
 
       if (drag.kind === "move") {
-        if (
-          Math.abs(clientX - drag.startX) > 2 ||
-          Math.abs(clientY - drag.startY) > 2
-        ) {
+        drag.lastX = clientX;
+        drag.lastY = clientY;
+        drag.lastShiftKey = shiftKey;
+        syncDragCopyMode(drag, Boolean(ctrlKey), { createFixtureId, createAreaId });
+        if (hasExceededDragThreshold(drag.startX, drag.startY, clientX, clientY)) {
           drag.moved = true;
         }
         if (drag.moved && drag.baseIds.length > 0) {
@@ -1513,12 +1779,30 @@ export function PlanCanvas({
             const effectiveDx = snapResult.point.x - primary.x;
             const effectiveDy = snapResult.point.y - primary.y;
             previewInteraction(
-              moveFixtures(drag.baseDoc, drag.baseIds, effectiveDx, effectiveDy),
+              drag.mode === "copy" && drag.copiedIds
+                ? buildCopiedFixturesDoc(
+                    drag.baseDoc,
+                    drag.baseIds,
+                    drag.copiedIds,
+                    effectiveDx,
+                    effectiveDy,
+                    createFixtureId,
+                  )
+                : moveFixtures(drag.baseDoc, drag.baseIds, effectiveDx, effectiveDy),
             );
             setActiveGuides(snapResult.guides);
           } else {
             previewInteraction(
-              moveFixtures(drag.baseDoc, drag.baseIds, rawDx, rawDy),
+              drag.mode === "copy" && drag.copiedIds
+                ? buildCopiedFixturesDoc(
+                    drag.baseDoc,
+                    drag.baseIds,
+                    drag.copiedIds,
+                    rawDx,
+                    rawDy,
+                    createFixtureId,
+                  )
+                : moveFixtures(drag.baseDoc, drag.baseIds, rawDx, rawDy),
             );
             setActiveGuides((prev) => (prev.length > 0 ? [] : prev));
           }
@@ -1564,37 +1848,87 @@ export function PlanCanvas({
   );
 
   const onPointerMove = (event: React.PointerEvent<SVGSVGElement>) => {
+    const activeDrag = dragRef.current;
+    if (activeDrag && (activeDrag.kind === "move" || activeDrag.kind === "move-area")) {
+      activeDrag.lastX = event.clientX;
+      activeDrag.lastY = event.clientY;
+      activeDrag.lastShiftKey = event.shiftKey;
+      syncDragCopyMode(activeDrag, isDuplicateDragModifier(event), {
+        createFixtureId,
+        createAreaId,
+      });
+      if (hasExceededDragThreshold(activeDrag.startX, activeDrag.startY, event.clientX, event.clientY)) {
+        activeDrag.moved = true;
+      }
+    }
     pendingMoveRef.current = {
       clientX: event.clientX,
       clientY: event.clientY,
       shiftKey: event.shiftKey,
+      ctrlKey: event.ctrlKey,
     };
     if (rafIdRef.current === null) {
       rafIdRef.current = requestAnimationFrame(() => {
         rafIdRef.current = null;
         if (pendingMoveRef.current) {
-          processPointerMove(
+          processPointerMoveRef.current(
             pendingMoveRef.current.clientX,
             pendingMoveRef.current.clientY,
             pendingMoveRef.current.shiftKey,
+            pendingMoveRef.current.ctrlKey,
           );
         }
       });
     }
   };
 
-  const finishDrag = (event: React.PointerEvent<SVGSVGElement>, cancelled: boolean) => {
+  const finishDrag = (
+    event: { pointerId: number; clientX: number; clientY: number; shiftKey?: boolean; ctrlKey?: boolean },
+    cancelled: boolean,
+  ) => {
+    if (
+      activePointerIdRef.current !== null &&
+      event.pointerId !== activePointerIdRef.current
+    ) {
+      return;
+    }
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
     }
     const drag = dragRef.current;
+    const queuedMove = pendingMoveRef.current;
+    if (drag && !cancelled) {
+      if (drag.kind === "move" || drag.kind === "move-area") {
+        drag.lastX = event.clientX;
+        drag.lastY = event.clientY;
+        drag.lastShiftKey = event.shiftKey ?? queuedMove?.shiftKey;
+        syncDragCopyMode(drag, Boolean(event.ctrlKey ?? queuedMove?.ctrlKey), {
+          createFixtureId,
+          createAreaId,
+        });
+        if (hasExceededDragThreshold(drag.startX, drag.startY, event.clientX, event.clientY)) {
+          drag.moved = true;
+        }
+      }
+      if ("moved" in drag && drag.moved) {
+        processPointerMove(
+          event.clientX,
+          event.clientY,
+          event.shiftKey ?? queuedMove?.shiftKey,
+          event.ctrlKey ?? queuedMove?.ctrlKey,
+        );
+      }
+    }
     dragRef.current = null;
     pendingMoveRef.current = null;
+    activePointerIdRef.current = null;
     setGhost(null);
     setActiveGuides([]);
     try {
-      svgRef.current?.releasePointerCapture(event.pointerId);
+      if (event.pointerId >= 0) {
+        svgRef.current?.releasePointerCapture(event.pointerId);
+      }
     } catch {
       // Pointer capture may already be released.
     }
@@ -1608,7 +1942,7 @@ export function PlanCanvas({
       } else {
         const nextDoc = updateFixture(drag.baseDoc, drag.fixtureId, { rotation: drag.currentRotation });
         previewInteraction(nextDoc);
-        commitInteraction();
+        commitInteraction("Rotate Fixture", "fixture");
       }
       return;
     }
@@ -1619,7 +1953,7 @@ export function PlanCanvas({
       } else {
         const nextDoc = updateFixture(drag.baseDoc, drag.fixtureId, { scale: drag.currentScale });
         previewInteraction(nextDoc);
-        commitInteraction();
+        commitInteraction("Resize Fixture", "fixture");
       }
       return;
     }
@@ -1627,8 +1961,24 @@ export function PlanCanvas({
     if (drag.kind === "move") {
       if (cancelled || !drag.moved) {
         cancelInteraction();
+        if (!cancelled && drag.toggleOnClickId) {
+          toggleSelection(drag.toggleOnClickId, true);
+        }
       } else {
-        commitInteraction();
+        if (drag.mode === "copy" && drag.copiedIds) {
+          setSelection(drag.copiedIds);
+        }
+        const count = drag.baseIds.length;
+        const multi = count > 1;
+        const action =
+          drag.mode === "copy"
+            ? multi
+              ? `Ctrl + Drag Duplicate ${count} Fixtures`
+              : "Ctrl + Drag Duplicate Fixture"
+            : multi
+              ? `Move ${count} Fixtures`
+              : "Move Fixture";
+        commitInteraction(action, "fixture");
       }
       return;
     }
@@ -1699,7 +2049,7 @@ export function PlanCanvas({
         } else {
           const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, { points: movedPoints });
           previewInteraction(nextDoc);
-          commitInteraction();
+          commitInteraction("Edit Polygon Vertex", "shape");
         }
       }
       return;
@@ -1736,7 +2086,8 @@ export function PlanCanvas({
         } else {
           const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, resized);
           previewInteraction(nextDoc);
-          commitInteraction();
+          const desc = describeAreaMutation("resize", drag.initialArea.type);
+          commitInteraction(desc.action, desc.category);
         }
       }
       return;
@@ -1750,7 +2101,7 @@ export function PlanCanvas({
         const rawDx = ((event.clientX - drag.startX) / drag.rect.width) * viewport.width;
         const rawDy = ((event.clientY - drag.startY) / drag.rect.height) * viewport.height;
         const planPerPixel = drag.rect.width > 0 ? viewport.width / drag.rect.width : 1;
-        if (drag.initialArea.type === "rectangle") {
+        if (drag.initialArea.type === "rectangle" || drag.initialArea.type === "circle") {
           const moved = computeMovedAreaRectangle(
             drag.initialArea,
             rawDx,
@@ -1771,9 +2122,22 @@ export function PlanCanvas({
           if (!hasChanged) {
             cancelInteraction();
           } else {
-            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, moved);
-            previewInteraction(nextDoc);
-            commitInteraction();
+            if (drag.mode === "copy" && drag.copyId) {
+              const copiedArea: AreaShape = { ...drag.initialArea, ...moved, id: drag.copyId };
+              previewInteraction(addAreaOp(drag.baseDoc, copiedArea));
+              setSelectedAreaId(drag.copyId);
+            } else {
+              const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, moved);
+              previewInteraction(nextDoc);
+            }
+            const desc = describeAreaMutation(
+              drag.mode === "copy" ? "duplicate" : "move",
+              drag.initialArea.type,
+            );
+            commitInteraction(
+              drag.mode === "copy" ? `Ctrl + Drag ${desc.action}` : desc.action,
+              desc.category,
+            );
           }
         } else if (drag.initialArea.type === "polygon" && drag.initialArea.points) {
           const moved = snapPolygonMoveToAreaShapes({
@@ -1793,11 +2157,28 @@ export function PlanCanvas({
           if (!hasChanged) {
             cancelInteraction();
           } else {
-            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, { points: moved.points });
-            previewInteraction(nextDoc);
-            commitInteraction();
+            if (drag.mode === "copy" && drag.copyId) {
+              const copiedArea: AreaShape = {
+                ...drag.initialArea,
+                points: moved.points,
+                id: drag.copyId,
+              };
+              previewInteraction(addAreaOp(drag.baseDoc, copiedArea));
+              setSelectedAreaId(drag.copyId);
+            } else {
+              const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, { points: moved.points });
+              previewInteraction(nextDoc);
+            }
+            const desc = describeAreaMutation(
+              drag.mode === "copy" ? "duplicate" : "move",
+              "polygon",
+            );
+            commitInteraction(
+              drag.mode === "copy" ? `Ctrl + Drag ${desc.action}` : desc.action,
+              desc.category,
+            );
           }
-        } else if (drag.initialArea.type === "line" && drag.initialArea.points) {
+        } else if ((drag.initialArea.type === "line" || drag.initialArea.type === "arrow") && drag.initialArea.points) {
           const moved = snapLineMove({
             line: drag.initialArea,
             dx: rawDx,
@@ -1825,15 +2206,49 @@ export function PlanCanvas({
           if (!hasChanged) {
             cancelInteraction();
           } else {
-            const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, {
-              points: moved.points,
-              x: minX,
-              y: minY,
-              width,
-              height,
-            });
-            previewInteraction(nextDoc);
-            commitInteraction();
+            const patch = { points: moved.points, x: minX, y: minY, width, height };
+            if (drag.mode === "copy" && drag.copyId) {
+              const copiedArea: AreaShape = { ...drag.initialArea, ...patch, id: drag.copyId };
+              previewInteraction(addAreaOp(drag.baseDoc, copiedArea));
+              setSelectedAreaId(drag.copyId);
+            } else {
+              const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, patch);
+              previewInteraction(nextDoc);
+            }
+            const desc = describeAreaMutation(
+              drag.mode === "copy" ? "duplicate" : "move",
+              drag.initialArea.type,
+            );
+            commitInteraction(
+              drag.mode === "copy" ? `Ctrl + Drag ${desc.action}` : desc.action,
+              desc.category,
+            );
+          }
+        } else if (drag.initialArea.type === "text") {
+          const newX = Math.round(drag.initialArea.x + rawDx);
+          const newY = Math.round(drag.initialArea.y + rawDy);
+          if (newX === drag.initialArea.x && newY === drag.initialArea.y) {
+            cancelInteraction();
+          } else {
+            if (drag.mode === "copy" && drag.copyId) {
+              const copiedArea: AreaShape = { ...drag.initialArea, x: newX, y: newY, id: drag.copyId };
+              previewInteraction(addAreaOp(drag.baseDoc, copiedArea));
+              setSelectedAreaId(drag.copyId);
+            } else {
+              const nextDoc = updateAreaOp(drag.baseDoc, drag.areaId, {
+                x: newX,
+                y: newY,
+              });
+              previewInteraction(nextDoc);
+            }
+            const desc = describeAreaMutation(
+              drag.mode === "copy" ? "duplicate" : "move",
+              "text",
+            );
+            commitInteraction(
+              drag.mode === "copy" ? `Ctrl + Drag ${desc.action}` : desc.action,
+              desc.category,
+            );
           }
         } else {
           cancelInteraction();
@@ -1847,13 +2262,16 @@ export function PlanCanvas({
       if (cancelled || !drag.moved) {
         cancelInteraction();
       } else {
-        commitInteraction();
+        const target = (doc.areas ?? []).find((a) => a.id === drag.areaId);
+        const desc = describeAreaMutation("resize", target?.type ?? "line");
+        commitInteraction(desc.action, desc.category);
       }
       return;
     }
 
     if (drag.kind === "draw-line") {
       setDrawLineData(null);
+      setDrawArrowData(null);
       setActiveGuides([]);
       if (!cancelled) {
         const current = clientToPlan(event.clientX, event.clientY, drag.rect, viewport);
@@ -1875,9 +2293,11 @@ export function PlanCanvas({
           const strokeW = editor.activeLineThickness ?? 3;
           const minX = Math.min(drag.startPlanX, finalEndX);
           const minY = Math.min(drag.startPlanY, finalEndY);
-          const newLineArea: AreaShape = {
+          const shapeType = drag.isArrow ? "arrow" : "line";
+          const arrowOpacity = editor.activeArrowOpacity ?? 0.6;
+          const newArea: AreaShape = {
             id: createAreaId(),
-            type: "line",
+            type: shapeType,
             x: minX,
             y: minY,
             width: Math.abs(dx),
@@ -1886,15 +2306,14 @@ export function PlanCanvas({
               { x: drag.startPlanX, y: drag.startPlanY },
               { x: finalEndX, y: finalEndY },
             ],
-            color: activeAreaColor,
-            opacity: 1.0,
+            color: drag.isArrow ? "#000000" : activeAreaColor,
+            opacity: drag.isArrow ? arrowOpacity : 1.0,
             strokeWidth: strokeW,
-            strokeOpacity: 1.0,
+            strokeOpacity: drag.isArrow ? arrowOpacity : 1.0,
             fixtureIds: [],
           };
-          addArea(newLineArea);
-          setSelectedAreaId(newLineArea.id);
-          setTool("select");
+          addArea(newArea);
+          setSelectedAreaId(newArea.id);
         }
       }
       return;
@@ -1915,33 +2334,44 @@ export function PlanCanvas({
         const currentPlanX = snapResult.point.x;
         const currentPlanY = snapResult.point.y;
 
-        const x = Math.min(drag.startPlanX, currentPlanX);
-        const y = Math.min(drag.startPlanY, currentPlanY);
-        const width = Math.abs(currentPlanX - drag.startPlanX);
-        const height = Math.abs(currentPlanY - drag.startPlanY);
+        const isCircle = (drag as { isCircle?: boolean }).isCircle;
+        let x = Math.min(drag.startPlanX, currentPlanX);
+        let y = Math.min(drag.startPlanY, currentPlanY);
+        let width = Math.abs(currentPlanX - drag.startPlanX);
+        let height = Math.abs(currentPlanY - drag.startPlanY);
+        if (isCircle) {
+          const size = Math.max(width, height);
+          width = size;
+          height = size;
+          x = currentPlanX >= drag.startPlanX ? drag.startPlanX : drag.startPlanX - size;
+          y = currentPlanY >= drag.startPlanY ? drag.startPlanY : drag.startPlanY - size;
+        }
 
         if (width >= 10 && height >= 10) {
+          const currentFillStyle = editor.activeAreaFillStyle ?? "fill";
+          const hasBorder = currentFillStyle === "outline" || currentFillStyle === "both";
           const newArea: AreaShape = {
             id: createAreaId(),
-            type: "rectangle",
+            type: isCircle ? "circle" : "rectangle",
             x,
             y,
             width,
             height,
             color: activeAreaColor,
             opacity: activeAreaOpacity,
-            strokeWidth: 0,
-            strokeOpacity: 0,
+            fillStyle: currentFillStyle,
+            strokeWidth: hasBorder ? 2 : 0,
+            strokeOpacity: hasBorder ? 1 : 0,
             fixtureIds: [],
-            borderRadius: editor.activeRectangleRadius,
-            radiusLinked: editor.activeRectangleRadiusLinked,
-            cornerRadii: editor.activeRectangleRadii
-              ? { ...editor.activeRectangleRadii }
-              : undefined,
+            borderRadius: isCircle ? undefined : editor.activeRectangleRadius,
+            radiusLinked: isCircle ? undefined : editor.activeRectangleRadiusLinked,
+            cornerRadii:
+              !isCircle && editor.activeRectangleRadii
+                ? { ...editor.activeRectangleRadii }
+                : undefined,
           };
           addArea(newArea);
           setSelectedAreaId(newArea.id);
-          setTool("select");
         }
       }
       return;
@@ -2011,24 +2441,6 @@ export function PlanCanvas({
 
     if (mod) {
       const key = event.key.toLowerCase();
-      if (key === "z") {
-        event.preventDefault();
-        if (tool === "area-polygon" && polyPoints.length > 0) {
-          setPolyPoints((prev) => prev.slice(0, -1));
-          return;
-        }
-        if (event.shiftKey) {
-          redo();
-        } else {
-          undo();
-        }
-        return;
-      }
-      if (key === "y") {
-        event.preventDefault();
-        redo();
-        return;
-      }
       if (key === "d") {
         event.preventDefault();
         duplicateSelection();
@@ -2125,6 +2537,11 @@ export function PlanCanvas({
         ? "crosshair"
         : "default";
 
+  React.useEffect(() => {
+    processPointerMoveRef.current = processPointerMove;
+    finishDragRef.current = finishDrag;
+  });
+
   const showEmptyHint =
     doc.fixtures.length === 0 && !backgroundUrl && marqueeBox === null;
 
@@ -2151,6 +2568,17 @@ export function PlanCanvas({
         onPointerMove={onPointerMove}
         onPointerUp={(event) => finishDrag(event, false)}
         onPointerCancel={(event) => finishDrag(event, true)}
+        onLostPointerCapture={(event) => {
+          if (dragRef.current) {
+            finishDrag(event, true);
+          }
+        }}
+        onContextMenu={(event) => {
+          const active = dragRef.current;
+          if ((active && "mode" in active && active.mode === "copy") || event.ctrlKey) {
+            event.preventDefault();
+          }
+        }}
         onPointerLeave={() => {
           if (tool === "place") {
             setGhost(null);
@@ -2279,13 +2707,15 @@ export function PlanCanvas({
         {/* Reserved FIXTURE LEGEND area on A3 sheet */}
         {(() => {
           const legend = a3LegendRect(sheetOrientation);
-          const legendModels: { model: string; color: string }[] = [];
+          const legendModels: { label: string; color: string }[] = [];
           const seen = new Set<string>();
           for (const f of doc.fixtures) {
-            const m = f.model || "Unknown Fixture";
-            if (!seen.has(m)) {
-              seen.add(m);
-              legendModels.push({ model: m, color: f.color });
+            const m = (f.model || "Unknown Fixture").trim();
+            const label = formatFixtureLegendLabel(m, f.wattage, f.wattageLabel);
+            const dedupKey = `${label.toLowerCase()}__${(f.color || "").toLowerCase()}`;
+            if (!seen.has(dedupKey)) {
+              seen.add(dedupKey);
+              legendModels.push({ label, color: f.color });
             }
           }
           return (
@@ -2326,7 +2756,7 @@ export function PlanCanvas({
                 legendModels.slice(0, 24).map((item, idx) => {
                   const itemY = legend.y + 44 + idx * 28;
                   return (
-                    <g key={item.model + idx} data-testid={`legend-item-${idx}`}>
+                    <g key={item.label + idx} data-testid={`legend-item-${idx}`}>
                       <rect
                         x={legend.x + 16}
                         y={itemY}
@@ -2349,7 +2779,7 @@ export function PlanCanvas({
                         fontSize={11}
                         fontWeight="500"
                       >
-                        {item.model.length > 18 ? item.model.slice(0, 17) + "…" : item.model}
+                        {item.label.length > 22 ? item.label.slice(0, 21) + "…" : item.label}
                       </text>
                     </g>
                   );
@@ -2554,6 +2984,20 @@ export function PlanCanvas({
             const halfH = handleSize / 2;
 
             if (area.type === "rectangle") {
+              const fillStyle = area.fillStyle ?? "fill";
+              const hasFill = fillStyle !== "outline";
+              const hasBorder = fillStyle === "outline" || fillStyle === "both";
+              const borderStrokeWidth = hasBorder
+                ? area.strokeWidth && area.strokeWidth > 0
+                  ? area.strokeWidth
+                  : 2
+                : 0;
+              const borderStrokeOpacity = hasBorder
+                ? area.strokeOpacity && area.strokeOpacity > 0
+                  ? area.strokeOpacity
+                  : 1
+                : 0;
+
               const handles: Array<{ id: ResizeHandle; x: number; y: number; cursor: string }> = [
                 { id: "nw", x: area.x, y: area.y, cursor: "nwse-resize" },
                 { id: "n", x: area.x + area.width / 2, y: area.y, cursor: "ns-resize" },
@@ -2580,12 +3024,12 @@ export function PlanCanvas({
                       height={area.height}
                       rx={radii.tl > 0 ? radii.tl : undefined}
                       ry={radii.tl > 0 ? radii.tl : undefined}
-                      fill={area.color}
-                      fillOpacity={area.opacity}
-                      stroke={isSelected ? "#F59E0B" : "none"}
-                      strokeWidth={isSelected ? 2 : 0}
-                      strokeOpacity={isSelected ? 1 : 0}
-                      strokeDasharray={isSelected ? "4 3" : undefined}
+                      fill={hasFill ? area.color : "transparent"}
+                      fillOpacity={hasFill ? area.opacity : 0}
+                      stroke={hasBorder ? area.color : isSelected ? "#F59E0B" : "none"}
+                      strokeWidth={hasBorder ? borderStrokeWidth : isSelected ? 2 : 0}
+                      strokeOpacity={hasBorder ? borderStrokeOpacity : isSelected ? 1 : 0}
+                      strokeDasharray={!hasBorder && isSelected ? "4 3" : undefined}
                       vectorEffect="non-scaling-stroke"
                       style={{ cursor: isSelected ? "move" : "pointer" }}
                     />
@@ -2593,15 +3037,43 @@ export function PlanCanvas({
                     <path
                       data-testid={`area-rect-${area.id}`}
                       d={getRoundedRectPath(area.x, area.y, area.width, area.height, radii)}
-                      fill={area.color}
-                      fillOpacity={area.opacity}
-                      stroke={isSelected ? "#F59E0B" : "none"}
-                      strokeWidth={isSelected ? 2 : 0}
-                      strokeOpacity={isSelected ? 1 : 0}
-                      strokeDasharray={isSelected ? "4 3" : undefined}
+                      fill={hasFill ? area.color : "transparent"}
+                      fillOpacity={hasFill ? area.opacity : 0}
+                      stroke={hasBorder ? area.color : isSelected ? "#F59E0B" : "none"}
+                      strokeWidth={hasBorder ? borderStrokeWidth : isSelected ? 2 : 0}
+                      strokeOpacity={hasBorder ? borderStrokeOpacity : isSelected ? 1 : 0}
+                      strokeDasharray={!hasBorder && isSelected ? "4 3" : undefined}
                       vectorEffect="non-scaling-stroke"
                       style={{ cursor: isSelected ? "move" : "pointer" }}
                     />
+                  )}
+                  {isSelected && hasBorder && (
+                    isUniform ? (
+                      <rect
+                        x={area.x}
+                        y={area.y}
+                        width={area.width}
+                        height={area.height}
+                        rx={radii.tl > 0 ? radii.tl : undefined}
+                        ry={radii.tl > 0 ? radii.tl : undefined}
+                        fill="none"
+                        stroke="#F59E0B"
+                        strokeWidth={1}
+                        strokeDasharray="4 3"
+                        vectorEffect="non-scaling-stroke"
+                        pointerEvents="none"
+                      />
+                    ) : (
+                      <path
+                        d={getRoundedRectPath(area.x, area.y, area.width, area.height, radii)}
+                        fill="none"
+                        stroke="#F59E0B"
+                        strokeWidth={1}
+                        strokeDasharray="4 3"
+                        vectorEffect="non-scaling-stroke"
+                        pointerEvents="none"
+                      />
+                    )
                   )}
                   {isSelected && (
                     <>
@@ -2665,6 +3137,111 @@ export function PlanCanvas({
                     <text
                       x={area.x + 8}
                       y={area.y + 16}
+                      fill={area.color}
+                      fontSize={11}
+                      fontWeight="bold"
+                      pointerEvents="none"
+                    >
+                      {area.name}
+                    </text>
+                  )}
+                </g>
+              );
+            }
+
+            if (area.type === "circle") {
+              const fillStyle = area.fillStyle ?? "fill";
+              const hasFill = fillStyle !== "outline";
+              const hasBorder = fillStyle === "outline" || fillStyle === "both";
+              const borderStrokeWidth = hasBorder
+                ? area.strokeWidth && area.strokeWidth > 0
+                  ? area.strokeWidth
+                  : 2
+                : 0;
+              const borderStrokeOpacity = hasBorder
+                ? area.strokeOpacity && area.strokeOpacity > 0
+                  ? area.strokeOpacity
+                  : 1
+                : 0;
+
+              const handles: Array<{ id: ResizeHandle; x: number; y: number; cursor: string }> = [
+                { id: "nw", x: area.x, y: area.y, cursor: "nwse-resize" },
+                { id: "n", x: area.x + area.width / 2, y: area.y, cursor: "ns-resize" },
+                { id: "ne", x: area.x + area.width, y: area.y, cursor: "nesw-resize" },
+                { id: "e", x: area.x + area.width, y: area.y + area.height / 2, cursor: "ew-resize" },
+                { id: "se", x: area.x + area.width, y: area.y + area.height, cursor: "nwse-resize" },
+                { id: "s", x: area.x + area.width / 2, y: area.y + area.height, cursor: "ns-resize" },
+                { id: "sw", x: area.x, y: area.y + area.height, cursor: "nesw-resize" },
+                { id: "w", x: area.x, y: area.y + area.height / 2, cursor: "ew-resize" },
+              ];
+
+              return (
+                <g key={area.id} data-area-id={area.id}>
+                  <ellipse
+                    data-testid={`area-circle-${area.id}`}
+                    cx={area.x + area.width / 2}
+                    cy={area.y + area.height / 2}
+                    rx={area.width / 2}
+                    ry={area.height / 2}
+                    fill={hasFill ? area.color : "transparent"}
+                    fillOpacity={hasFill ? area.opacity : 0}
+                    stroke={hasBorder ? area.color : isSelected ? "#F59E0B" : "none"}
+                    strokeWidth={hasBorder ? borderStrokeWidth : isSelected ? 2 : 0}
+                    strokeOpacity={hasBorder ? borderStrokeOpacity : isSelected ? 1 : 0}
+                    strokeDasharray={!hasBorder && isSelected ? "4 3" : undefined}
+                    vectorEffect="non-scaling-stroke"
+                    style={{ cursor: isSelected ? "move" : "pointer" }}
+                  />
+                  {isSelected && hasBorder && (
+                    <ellipse
+                      cx={area.x + area.width / 2}
+                      cy={area.y + area.height / 2}
+                      rx={area.width / 2}
+                      ry={area.height / 2}
+                      fill="none"
+                      stroke="#F59E0B"
+                      strokeWidth={1.5}
+                      strokeDasharray="4 3"
+                      vectorEffect="non-scaling-stroke"
+                      pointerEvents="none"
+                    />
+                  )}
+                  {isSelected && (
+                    <>
+                      {handles.map((h) => (
+                        <g
+                          key={h.id}
+                          data-handle={h.id}
+                          data-area-id={area.id}
+                          style={{ cursor: h.cursor }}
+                        >
+                          <rect
+                            x={h.x - handleSize}
+                            y={h.y - handleSize}
+                            width={handleSize * 2}
+                            height={handleSize * 2}
+                            fill="transparent"
+                          />
+                          <rect
+                            data-testid={`area-resize-${h.id}`}
+                            x={h.x - halfH}
+                            y={h.y - halfH}
+                            width={handleSize}
+                            height={handleSize}
+                            fill="#FFFFFF"
+                            stroke="#F59E0B"
+                            strokeWidth={1.5}
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        </g>
+                      ))}
+                    </>
+                  )}
+                  {area.name && (
+                    <text
+                      x={area.x + area.width / 2}
+                      y={area.y + area.height / 2}
+                      textAnchor="middle"
                       fill={area.color}
                       fontSize={11}
                       fontWeight="bold"
@@ -2766,7 +3343,190 @@ export function PlanCanvas({
               );
             }
 
+            if (area.type === "arrow") {
+              const p1 = area.points?.[0] ?? { x: area.x, y: area.y };
+              const p2 = area.points?.[1] ?? { x: area.x + area.width, y: area.y + area.height };
+              const strokeW = area.strokeWidth || 3;
+              const arrowGeom = computeOpenArrowGeometry(p1, p2, strokeW);
+              const arrowOpacity = typeof area.opacity === "number" ? area.opacity : 0.6;
+
+              return (
+                <g key={area.id} data-area-id={area.id} className="cursor-pointer">
+                  {/* Expanded invisible hit target for selection */}
+                  <line
+                    x1={p1.x}
+                    y1={p1.y}
+                    x2={p2.x}
+                    y2={p2.y}
+                    stroke="transparent"
+                    strokeWidth={Math.max(16, strokeW + 12)}
+                    strokeLinecap="round"
+                    style={{ cursor: isSelected ? "move" : "pointer" }}
+                  />
+                  {/* Open arrowhead arrow: three connected strokes, transparent interior */}
+                  <path
+                    data-testid={`area-arrow-${area.id}`}
+                    d={arrowGeom.pathData}
+                    fill="none"
+                    stroke="#000000"
+                    strokeWidth={strokeW}
+                    strokeOpacity={arrowOpacity}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
+                    style={{ cursor: isSelected ? "move" : "pointer" }}
+                  />
+                  {isSelected && (
+                    <>
+                      <path
+                        d={arrowGeom.pathData}
+                        fill="none"
+                        stroke="#F59E0B"
+                        strokeWidth={strokeW + 4}
+                        strokeOpacity={0.6}
+                        strokeDasharray="4 3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        vectorEffect="non-scaling-stroke"
+                        pointerEvents="none"
+                      />
+                      {/* Resize / reorient handles at shaft tail and arrow tip */}
+                      {(() => {
+                        const handleSize = Math.max(10, 16 * zoomScale);
+                        return (
+                          <>
+                            <g data-handle="line-start" data-area-id={area.id} style={{ cursor: "crosshair" }}>
+                              <circle cx={p1.x} cy={p1.y} r={handleSize} fill="transparent" />
+                              <circle
+                                data-testid="arrow-handle-start"
+                                cx={p1.x}
+                                cy={p1.y}
+                                r={Math.max(3.5, 4 * zoomScale)}
+                                fill="#FFFFFF"
+                                stroke="#F59E0B"
+                                strokeWidth={1.5}
+                                vectorEffect="non-scaling-stroke"
+                              />
+                            </g>
+                            <g data-handle="line-end" data-area-id={area.id} style={{ cursor: "crosshair" }}>
+                              <circle cx={p2.x} cy={p2.y} r={handleSize} fill="transparent" />
+                              <circle
+                                data-testid="arrow-handle-end"
+                                cx={p2.x}
+                                cy={p2.y}
+                                r={Math.max(3.5, 4 * zoomScale)}
+                                fill="#FFFFFF"
+                                stroke="#F59E0B"
+                                strokeWidth={1.5}
+                                vectorEffect="non-scaling-stroke"
+                              />
+                            </g>
+                          </>
+                        );
+                      })()}
+                    </>
+                  )}
+                  {area.name && (
+                    <text
+                      x={Math.min(p1.x, p2.x) + 8}
+                      y={Math.min(p1.y, p2.y) - 6}
+                      fill={area.color}
+                      fontSize={11}
+                      fontWeight="bold"
+                      pointerEvents="none"
+                    >
+                      {area.name}
+                    </text>
+                  )}
+                </g>
+              );
+            }
+
+            if (area.type === "text") {
+              const fontSize = area.fontSize || 16;
+              const textAlign = area.textAlign || "left";
+              const textContent = area.text ?? "";
+              const lines = textContent.split("\n");
+              const lineHeight = fontSize * 1.25;
+              const textAnchor = textAlign === "center" ? "middle" : textAlign === "right" ? "end" : "start";
+              const estWidth = area.width || Math.max(40, Math.max(...lines.map((l) => l.length), 1) * fontSize * 0.6);
+              const estHeight = area.height || Math.max(20, lines.length * lineHeight);
+
+              return (
+                <g
+                  key={area.id}
+                  data-area-id={area.id}
+                  className="cursor-pointer"
+                  onDoubleClick={(e) => {
+                    if (e.ctrlKey || e.metaKey || e.altKey) return;
+                    e.stopPropagation();
+                    handleEditTextArea(area);
+                  }}
+                >
+                  <rect
+                    x={textAlign === "center" ? area.x - estWidth / 2 - 4 : textAlign === "right" ? area.x - estWidth - 4 : area.x - 4}
+                    y={area.y - fontSize - 2}
+                    width={estWidth + 8}
+                    height={estHeight + 4}
+                    fill="transparent"
+                    style={{ cursor: isSelected ? "move" : "pointer" }}
+                  />
+                  <text
+                    data-testid={`area-text-${area.id}`}
+                    x={area.x}
+                    y={area.y}
+                    fill={area.color || "#000000"}
+                    fontSize={fontSize}
+                    fontFamily={area.fontFamily || "sans-serif"}
+                    textAnchor={textAnchor}
+                    style={{
+                      cursor: isSelected ? "move" : "pointer",
+                      userSelect: "none",
+                    }}
+                  >
+                    {lines.map((line, idx) => (
+                      <tspan
+                        key={idx}
+                        x={area.x}
+                        dy={idx === 0 ? 0 : lineHeight}
+                      >
+                        {line || " "}
+                      </tspan>
+                    ))}
+                  </text>
+                  {isSelected && (
+                    <rect
+                      data-testid={`area-text-selection-${area.id}`}
+                      x={textAlign === "center" ? area.x - estWidth / 2 - 4 : textAlign === "right" ? area.x - estWidth - 4 : area.x - 4}
+                      y={area.y - fontSize - 2}
+                      width={estWidth + 8}
+                      height={estHeight + 4}
+                      fill="none"
+                      stroke="#F59E0B"
+                      strokeWidth={1.5}
+                      strokeDasharray="4 3"
+                      pointerEvents="none"
+                    />
+                  )}
+                </g>
+              );
+            }
+
             // Polygon
+            const fillStyle = area.fillStyle ?? "fill";
+            const hasFill = fillStyle !== "outline";
+            const hasBorder = fillStyle === "outline" || fillStyle === "both";
+            const borderStrokeWidth = hasBorder
+              ? area.strokeWidth && area.strokeWidth > 0
+                ? area.strokeWidth
+                : 2
+              : 0;
+            const borderStrokeOpacity = hasBorder
+              ? area.strokeOpacity && area.strokeOpacity > 0
+                ? area.strokeOpacity
+                : 1
+              : 0;
+
             const polyRadii = getPolygonRadii(area);
             const hasPolyRounding = polyRadii.some((r) => r > 0) && (area.points?.length ?? 0) >= 3;
             const polyRoundedPath =
@@ -2778,26 +3538,49 @@ export function PlanCanvas({
                   <path
                     data-testid={`area-polygon-${area.id}`}
                     d={polyRoundedPath}
-                    fill={area.color}
-                    fillOpacity={area.opacity}
-                    stroke={isSelected ? "#F59E0B" : "none"}
-                    strokeWidth={isSelected ? 2 : 0}
-                    strokeOpacity={isSelected ? 1 : 0}
-                    strokeDasharray={isSelected ? "4 3" : undefined}
+                    fill={hasFill ? area.color : "transparent"}
+                    fillOpacity={hasFill ? area.opacity : 0}
+                    stroke={hasBorder ? area.color : isSelected ? "#F59E0B" : "none"}
+                    strokeWidth={hasBorder ? borderStrokeWidth : isSelected ? 2 : 0}
+                    strokeOpacity={hasBorder ? borderStrokeOpacity : isSelected ? 1 : 0}
+                    strokeDasharray={!hasBorder && isSelected ? "4 3" : undefined}
                     vectorEffect="non-scaling-stroke"
                   />
                 ) : (
                   <polygon
                     data-testid={`area-polygon-${area.id}`}
                     points={pointsStr}
-                    fill={area.color}
-                    fillOpacity={area.opacity}
-                    stroke={isSelected ? "#F59E0B" : "none"}
-                    strokeWidth={isSelected ? 2 : 0}
-                    strokeOpacity={isSelected ? 1 : 0}
-                    strokeDasharray={isSelected ? "4 3" : undefined}
+                    fill={hasFill ? area.color : "transparent"}
+                    fillOpacity={hasFill ? area.opacity : 0}
+                    stroke={hasBorder ? area.color : isSelected ? "#F59E0B" : "none"}
+                    strokeWidth={hasBorder ? borderStrokeWidth : isSelected ? 2 : 0}
+                    strokeOpacity={hasBorder ? borderStrokeOpacity : isSelected ? 1 : 0}
+                    strokeDasharray={!hasBorder && isSelected ? "4 3" : undefined}
                     vectorEffect="non-scaling-stroke"
                   />
+                )}
+                {isSelected && hasBorder && (
+                  hasPolyRounding ? (
+                    <path
+                      d={polyRoundedPath}
+                      fill="none"
+                      stroke="#F59E0B"
+                      strokeWidth={1.5}
+                      strokeDasharray="4 3"
+                      vectorEffect="non-scaling-stroke"
+                      pointerEvents="none"
+                    />
+                  ) : (
+                    <polygon
+                      points={pointsStr}
+                      fill="none"
+                      stroke="#F59E0B"
+                      strokeWidth={1.5}
+                      strokeDasharray="4 3"
+                      vectorEffect="non-scaling-stroke"
+                      pointerEvents="none"
+                    />
+                  )
                 )}
                 {isSelected &&
                   (area.points ?? []).map((p, idx) => (
@@ -2868,299 +3651,326 @@ export function PlanCanvas({
               <line
                 x1={sf.x}
                 y1={sf.y - 12}
-                x2={hX}
-                y2={hY}
-                stroke="#F59E0B"
-                strokeWidth={1.5}
-                strokeDasharray="2 2"
-                vectorEffect="non-scaling-stroke"
-                pointerEvents="none"
-              />
-              {/* Handle target */}
-              <g
-                data-handle="fixture-rotate"
-                data-fixture-id={sf.id}
-                style={{ cursor: "grab" }}
-              >
-                {/* Expanded hit area */}
-                <circle cx={hX} cy={hY} r={handleR + 6} fill="transparent" />
-                {/* Visible handle circle */}
-                <circle
-                  data-testid="fixture-rotate-handle"
-                  cx={hX}
-                  cy={hY}
-                  r={handleR}
-                  fill="#FFFFFF"
+                  x2={hX}
+                  y2={hY}
                   stroke="#F59E0B"
-                  strokeWidth={2}
+                  strokeWidth={1.5}
+                  strokeDasharray="2 2"
+                  vectorEffect="non-scaling-stroke"
+                  pointerEvents="none"
+                />
+                {/* Handle target */}
+                <g
+                  data-handle="fixture-rotate"
+                  data-fixture-id={sf.id}
+                  style={{ cursor: "grab" }}
+                >
+                  {/* Expanded hit area */}
+                  <circle cx={hX} cy={hY} r={handleR + 6} fill="transparent" />
+                  {/* Visible handle circle */}
+                  <circle
+                    data-testid="fixture-rotate-handle"
+                    cx={hX}
+                    cy={hY}
+                    r={handleR}
+                    fill="#FFFFFF"
+                    stroke="#F59E0B"
+                    strokeWidth={2}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </g>
+                {/* Angle Readout Badge when rotated */}
+                {sf.rotation !== undefined && sf.rotation !== 0 && (
+                  <g pointerEvents="none">
+                    <rect
+                      x={hX - 16 * zoomScale}
+                      y={hY - 18 * zoomScale}
+                      width={32 * zoomScale}
+                      height={14 * zoomScale}
+                      rx={3 * zoomScale}
+                      fill="#0F172A"
+                      fillOpacity={0.88}
+                    />
+                    <text
+                      x={hX}
+                      y={hY - 8 * zoomScale}
+                      textAnchor="middle"
+                      fill="#FFFFFF"
+                      fontSize={8.5 * zoomScale}
+                      fontWeight="bold"
+                      fontFamily="monospace"
+                    >
+                      {`${sf.rotation}°`}
+                    </text>
+                  </g>
+                )}
+                {/* Interactive Scale Handle */}
+                {(() => {
+                  const currentScale = sf.scale ?? 1.0;
+                  const ringR = (22 / 2 + 2) * currentScale;
+                  const scaleX = sf.x + ringR * Math.SQRT1_2;
+                  const scaleY = sf.y + ringR * Math.SQRT1_2;
+                  const sHandleSize = Math.max(7, 7 * zoomScale);
+                  return (
+                    <g
+                      data-handle="fixture-scale"
+                      data-fixture-id={sf.id}
+                      style={{ cursor: "nwse-resize" }}
+                    >
+                      {/* Expanded hit area */}
+                      <circle cx={scaleX} cy={scaleY} r={handleR + 6} fill="transparent" />
+                      {/* Visible handle square */}
+                      <rect
+                        data-testid="fixture-scale-handle"
+                        x={scaleX - sHandleSize / 2}
+                        y={scaleY - sHandleSize / 2}
+                        width={sHandleSize}
+                        height={sHandleSize}
+                        rx={1.5}
+                        fill="#FFFFFF"
+                        stroke="#F59E0B"
+                        strokeWidth={2}
+                        vectorEffect="non-scaling-stroke"
+                      />
+                      {/* Scale Readout Badge when scaled */}
+                      {sf.scale !== undefined && sf.scale !== 1.0 && (
+                        <g pointerEvents="none">
+                          <rect
+                            x={scaleX + 6 * zoomScale}
+                            y={scaleY - 7 * zoomScale}
+                            width={32 * zoomScale}
+                            height={14 * zoomScale}
+                            rx={3 * zoomScale}
+                            fill="#0F172A"
+                            fillOpacity={0.88}
+                          />
+                          <text
+                            x={scaleX + 22 * zoomScale}
+                            y={scaleY + 3 * zoomScale}
+                            textAnchor="middle"
+                            fill="#FFFFFF"
+                            fontSize={8.5 * zoomScale}
+                            fontWeight="bold"
+                            fontFamily="monospace"
+                          >
+                            {`${Math.round(sf.scale * 100)}%`}
+                          </text>
+                        </g>
+                      )}
+                    </g>
+                  );
+                })()}
+              </g>
+            );
+          })()}
+
+          {/* Smart Alignment Guides (active during drag or placement) */}
+          {activeGuides.length > 0 && (
+            <g data-testid="smart-alignment-guides" pointerEvents="none">
+              {activeGuides.map((guide) => (
+                <React.Fragment key={guide.id}>
+                  {/* Contrast underlay */}
+                  <line
+                    data-testid="alignment-guide-underlay"
+                    x1={guide.x1}
+                    y1={guide.y1}
+                    x2={guide.x2}
+                    y2={guide.y2}
+                    stroke="#FFFFFF"
+                    strokeWidth={3}
+                    strokeOpacity={0.8}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  {/* Visible dashed guide */}
+                  <line
+                    data-testid={`alignment-guide-${guide.axis}`}
+                    data-guide-type={guide.type}
+                    x1={guide.x1}
+                    y1={guide.y1}
+                    x2={guide.x2}
+                    y2={guide.y2}
+                    stroke="#F59E0B"
+                    strokeWidth={1.5}
+                    strokeDasharray="4 3"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </React.Fragment>
+              ))}
+            </g>
+          )}
+
+          {/* Active rectangle drawing preview */}
+          {drawRectBox && (
+            <rect
+              data-testid="drawing-rect-preview"
+              x={drawRectBox.x}
+              y={drawRectBox.y}
+              width={drawRectBox.width}
+              height={drawRectBox.height}
+              fill={activeAreaColor}
+              fillOpacity={activeAreaOpacity}
+              stroke={activeAreaColor}
+              strokeWidth={1.5}
+              strokeDasharray="4 3"
+              vectorEffect="non-scaling-stroke"
+              pointerEvents="none"
+            />
+          )}
+
+          {/* Active line drawing preview */}
+          {drawLineData && (
+            <line
+              data-testid="drawing-line-preview"
+              x1={drawLineData.x1}
+              y1={drawLineData.y1}
+              x2={drawLineData.x2}
+              y2={drawLineData.y2}
+              stroke={activeAreaColor}
+              strokeWidth={editor.activeLineThickness ?? 3}
+              strokeOpacity={activeAreaOpacity}
+              strokeDasharray="4 3"
+              strokeLinecap="round"
+              vectorEffect="non-scaling-stroke"
+              pointerEvents="none"
+            />
+          )}
+
+          {/* Active arrow drawing preview */}
+          {drawArrowData && (() => {
+            const strokeW = editor.activeLineThickness ?? 3;
+            const arrowGeom = computeOpenArrowGeometry(
+              { x: drawArrowData.x1, y: drawArrowData.y1 },
+              { x: drawArrowData.x2, y: drawArrowData.y2 },
+              strokeW,
+            );
+            if (!arrowGeom.pathData) return null;
+            const previewOpacity = editor.activeArrowOpacity ?? 0.6;
+            return (
+              <g data-testid="drawing-arrow-preview" pointerEvents="none">
+                <path
+                  d={arrowGeom.pathData}
+                  fill="none"
+                  stroke="#000000"
+                  strokeWidth={strokeW}
+                  strokeOpacity={previewOpacity}
+                  strokeDasharray="4 3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
                   vectorEffect="non-scaling-stroke"
                 />
               </g>
-              {/* Angle Readout Badge when rotated */}
-              {sf.rotation !== undefined && sf.rotation !== 0 && (
-                <g pointerEvents="none">
-                  <rect
-                    x={hX - 16 * zoomScale}
-                    y={hY - 18 * zoomScale}
-                    width={32 * zoomScale}
-                    height={14 * zoomScale}
-                    rx={3 * zoomScale}
-                    fill="#0F172A"
-                    fillOpacity={0.88}
-                  />
-                  <text
-                    x={hX}
-                    y={hY - 8 * zoomScale}
-                    textAnchor="middle"
-                    fill="#FFFFFF"
-                    fontSize={8.5 * zoomScale}
-                    fontWeight="bold"
-                    fontFamily="monospace"
-                  >
-                    {`${sf.rotation}°`}
-                  </text>
-                </g>
-              )}
-              {/* Interactive Scale Handle */}
-              {(() => {
-                const currentScale = sf.scale ?? 1.0;
-                const ringR = (22 / 2 + 2) * currentScale;
-                const scaleX = sf.x + ringR * Math.SQRT1_2;
-                const scaleY = sf.y + ringR * Math.SQRT1_2;
-                const sHandleSize = Math.max(7, 7 * zoomScale);
-                return (
-                  <g
-                    data-handle="fixture-scale"
-                    data-fixture-id={sf.id}
-                    style={{ cursor: "nwse-resize" }}
-                  >
-                    {/* Expanded hit area */}
-                    <circle cx={scaleX} cy={scaleY} r={handleR + 6} fill="transparent" />
-                    {/* Visible handle square */}
-                    <rect
-                      data-testid="fixture-scale-handle"
-                      x={scaleX - sHandleSize / 2}
-                      y={scaleY - sHandleSize / 2}
-                      width={sHandleSize}
-                      height={sHandleSize}
-                      rx={1.5}
-                      fill="#FFFFFF"
-                      stroke="#F59E0B"
-                      strokeWidth={2}
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    {/* Scale Readout Badge when scaled */}
-                    {sf.scale !== undefined && sf.scale !== 1.0 && (
-                      <g pointerEvents="none">
-                        <rect
-                          x={scaleX + 6 * zoomScale}
-                          y={scaleY - 7 * zoomScale}
-                          width={32 * zoomScale}
-                          height={14 * zoomScale}
-                          rx={3 * zoomScale}
-                          fill="#0F172A"
-                          fillOpacity={0.88}
-                        />
-                        <text
-                          x={scaleX + 22 * zoomScale}
-                          y={scaleY + 3 * zoomScale}
-                          textAnchor="middle"
-                          fill="#FFFFFF"
-                          fontSize={8.5 * zoomScale}
-                          fontWeight="bold"
-                          fontFamily="monospace"
-                        >
-                          {`${Math.round(sf.scale * 100)}%`}
-                        </text>
-                      </g>
-                    )}
-                  </g>
-                );
-              })()}
-            </g>
-          );
-        })()}
+            );
+          })()}
 
-        {/* Smart Alignment Guides (active during drag or placement) */}
-        {activeGuides.length > 0 && (
-          <g data-testid="smart-alignment-guides" pointerEvents="none">
-            {activeGuides.map((guide) => (
-              <React.Fragment key={guide.id}>
-                {/* Contrast underlay */}
+          {/* Active polygon drawing preview */}
+          {tool === "area-polygon" && polyPoints.length > 0 && (
+            <g data-testid="drawing-polygon-preview" pointerEvents="none">
+              <polyline
+                points={polyPoints.map((p) => `${p.x},${p.y}`).join(" ")}
+                fill="none"
+                stroke={activeAreaColor}
+                strokeWidth={1.5}
+                strokeDasharray="4 2"
+                vectorEffect="non-scaling-stroke"
+              />
+              {polyCursor && polyPoints.length > 0 && (
                 <line
-                  data-testid="alignment-guide-underlay"
-                  x1={guide.x1}
-                  y1={guide.y1}
-                  x2={guide.x2}
-                  y2={guide.y2}
-                  stroke="#FFFFFF"
-                  strokeWidth={3}
-                  strokeOpacity={0.8}
-                  vectorEffect="non-scaling-stroke"
-                />
-                {/* Visible dashed guide */}
-                <line
-                  data-testid={`alignment-guide-${guide.axis}`}
-                  data-guide-type={guide.type}
-                  x1={guide.x1}
-                  y1={guide.y1}
-                  x2={guide.x2}
-                  y2={guide.y2}
-                  stroke="#F59E0B"
+                  x1={polyPoints[polyPoints.length - 1].x}
+                  y1={polyPoints[polyPoints.length - 1].y}
+                  x2={polyCursor.x}
+                  y2={polyCursor.y}
+                  stroke={activeAreaColor}
                   strokeWidth={1.5}
-                  strokeDasharray="4 3"
+                  strokeDasharray="2 2"
                   vectorEffect="non-scaling-stroke"
                 />
-              </React.Fragment>
-            ))}
-          </g>
-        )}
+              )}
+              {polyPoints.map((p, idx) => (
+                <circle
+                  key={idx}
+                  cx={p.x}
+                  cy={p.y}
+                  r={idx === 0 ? 5 : 3.5}
+                  fill={idx === 0 ? "#10B981" : "#FFFFFF"}
+                  stroke={activeAreaColor}
+                  strokeWidth={1.5}
+                  vectorEffect="non-scaling-stroke"
+                />
+              ))}
+            </g>
+          )}
 
-        {/* Active rectangle drawing preview */}
-        {drawRectBox && (
-          <rect
-            data-testid="drawing-rect-preview"
-            x={drawRectBox.x}
-            y={drawRectBox.y}
-            width={drawRectBox.width}
-            height={drawRectBox.height}
-            fill={activeAreaColor}
-            fillOpacity={activeAreaOpacity}
-            stroke={activeAreaColor}
-            strokeWidth={1.5}
-            strokeDasharray="4 3"
-            vectorEffect="non-scaling-stroke"
-            pointerEvents="none"
-          />
-        )}
-
-        {/* Active line drawing preview */}
-        {drawLineData && (
-          <line
-            data-testid="drawing-line-preview"
-            x1={drawLineData.x1}
-            y1={drawLineData.y1}
-            x2={drawLineData.x2}
-            y2={drawLineData.y2}
-            stroke={activeAreaColor}
-            strokeWidth={editor.activeLineThickness ?? 3}
-            strokeOpacity={activeAreaOpacity}
-            strokeDasharray="4 3"
-            strokeLinecap="round"
-            vectorEffect="non-scaling-stroke"
-            pointerEvents="none"
-          />
-        )}
-
-        {/* Active polygon drawing preview */}
-        {tool === "area-polygon" && polyPoints.length > 0 && (
-          <g data-testid="drawing-polygon-preview" pointerEvents="none">
-            <polyline
-              points={polyPoints.map((p) => `${p.x},${p.y}`).join(" ")}
-              fill="none"
-              stroke={activeAreaColor}
-              strokeWidth={1.5}
-              strokeDasharray="4 2"
-              vectorEffect="non-scaling-stroke"
-            />
-            {polyCursor && polyPoints.length > 0 && (
-              <line
-                x1={polyPoints[polyPoints.length - 1].x}
-                y1={polyPoints[polyPoints.length - 1].y}
-                x2={polyCursor.x}
-                y2={polyCursor.y}
-                stroke={activeAreaColor}
-                strokeWidth={1.5}
-                strokeDasharray="2 2"
+          {/* Active crop overlay */}
+          {tool === "crop" && !planLocked && activeCropDraft && (
+            <g data-testid="active-crop-overlay" pointerEvents="none">
+              <rect
+                x={activeCropDraft.x}
+                y={activeCropDraft.y}
+                width={activeCropDraft.width}
+                height={activeCropDraft.height}
+                fill="rgba(245, 158, 11, 0.08)"
+                stroke="#F59E0B"
+                strokeWidth={2}
+                strokeDasharray="6 3"
                 vectorEffect="non-scaling-stroke"
               />
-            )}
-            {polyPoints.map((p, idx) => (
-              <circle
-                key={idx}
-                cx={p.x}
-                cy={p.y}
-                r={idx === 0 ? 5 : 3.5}
-                fill={idx === 0 ? "#10B981" : "#FFFFFF"}
-                stroke={activeAreaColor}
-                strokeWidth={1.5}
+              <rect
+                x={activeCropDraft.x - 4}
+                y={activeCropDraft.y - 4}
+                width={8}
+                height={8}
+                fill="#FFFFFF"
+                stroke="#F59E0B"
+                strokeWidth={2}
                 vectorEffect="non-scaling-stroke"
               />
-            ))}
-          </g>
-        )}
+              <rect
+                x={activeCropDraft.x + activeCropDraft.width - 4}
+                y={activeCropDraft.y - 4}
+                width={8}
+                height={8}
+                fill="#FFFFFF"
+                stroke="#F59E0B"
+                strokeWidth={2}
+                vectorEffect="non-scaling-stroke"
+              />
+              <rect
+                x={activeCropDraft.x + activeCropDraft.width - 4}
+                y={activeCropDraft.y + activeCropDraft.height - 4}
+                width={8}
+                height={8}
+                fill="#FFFFFF"
+                stroke="#F59E0B"
+                strokeWidth={2}
+                vectorEffect="non-scaling-stroke"
+              />
+              <rect
+                x={activeCropDraft.x - 4}
+                y={activeCropDraft.y + activeCropDraft.height - 4}
+                width={8}
+                height={8}
+                fill="#FFFFFF"
+                stroke="#F59E0B"
+                strokeWidth={2}
+                vectorEffect="non-scaling-stroke"
+              />
+            </g>
+          )}
 
-        {/* Active crop overlay */}
-        {tool === "crop" && !planLocked && activeCropDraft && (
-          <g data-testid="active-crop-overlay" pointerEvents="none">
+          {/* Marquee */}
+          {marqueeBox && (
             <rect
-              x={activeCropDraft.x}
-              y={activeCropDraft.y}
-              width={activeCropDraft.width}
-              height={activeCropDraft.height}
-              fill="rgba(245, 158, 11, 0.08)"
+              x={marqueeBox.x}
+              y={marqueeBox.y}
+              width={marqueeBox.width}
+              height={marqueeBox.height}
+              fill="rgba(245, 158, 11, 0.12)"
               stroke="#F59E0B"
-              strokeWidth={2}
-              strokeDasharray="6 3"
-              vectorEffect="non-scaling-stroke"
+              strokeWidth={1}
+              strokeDasharray="4 3"
+              pointerEvents="none"
             />
-            <rect
-              x={activeCropDraft.x - 4}
-              y={activeCropDraft.y - 4}
-              width={8}
-              height={8}
-              fill="#FFFFFF"
-              stroke="#F59E0B"
-              strokeWidth={2}
-              vectorEffect="non-scaling-stroke"
-            />
-            <rect
-              x={activeCropDraft.x + activeCropDraft.width - 4}
-              y={activeCropDraft.y - 4}
-              width={8}
-              height={8}
-              fill="#FFFFFF"
-              stroke="#F59E0B"
-              strokeWidth={2}
-              vectorEffect="non-scaling-stroke"
-            />
-            <rect
-              x={activeCropDraft.x + activeCropDraft.width - 4}
-              y={activeCropDraft.y + activeCropDraft.height - 4}
-              width={8}
-              height={8}
-              fill="#FFFFFF"
-              stroke="#F59E0B"
-              strokeWidth={2}
-              vectorEffect="non-scaling-stroke"
-            />
-            <rect
-              x={activeCropDraft.x - 4}
-              y={activeCropDraft.y + activeCropDraft.height - 4}
-              width={8}
-              height={8}
-              fill="#FFFFFF"
-              stroke="#F59E0B"
-              strokeWidth={2}
-              vectorEffect="non-scaling-stroke"
-            />
-          </g>
-        )}
-
-        {/* Marquee */}
-        {marqueeBox && (
-          <rect
-            x={marqueeBox.x}
-            y={marqueeBox.y}
-            width={marqueeBox.width}
-            height={marqueeBox.height}
-            fill="rgba(245, 158, 11, 0.12)"
-            stroke="#F59E0B"
-            strokeWidth={1}
-            strokeDasharray="4 3"
-            pointerEvents="none"
-          />
-        )}
+          )}
 
         {/* Placement ghost */}
         {tool === "place" && activeEntry && ghost && (
@@ -3336,6 +4146,207 @@ export function PlanCanvas({
           Click on plan to place polygon vertices · double-click to close · press <kbd className="font-mono">Esc</kbd> to exit
         </div>
       )}
+
+      {/* Arrow-mode helper */}
+      {tool === "arrow" && (
+        <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border bg-card/95 px-3 py-1 text-xs text-muted-foreground shadow-sm backdrop-blur">
+          Drag on plan to draw arrow · Snap active · press <kbd className="font-mono">Esc</kbd> to exit
+        </div>
+      )}
+
+      {/* Text-mode helper */}
+      {tool === "text" && (
+        <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border bg-card/95 px-3 py-1 text-xs text-muted-foreground shadow-sm backdrop-blur">
+          Click on plan to place text · press <kbd className="font-mono">Esc</kbd> to exit
+        </div>
+      )}
+
+      {/* Text Editor Dialog */}
+      <Dialog
+        open={textEditorOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            setTextEditorOpen(false);
+            setEditingTextArea(null);
+            setPendingTextPos(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md" data-testid="text-editor-dialog">
+          <DialogHeader>
+            <DialogTitle>{editingTextArea ? "Edit Text" : "Add Text"}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 py-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="text-editor-textarea" className="text-xs">Text</Label>
+              <Textarea
+                id="text-editor-textarea"
+                data-testid="text-editor-input"
+                placeholder="Enter text..."
+                value={textEditorContent}
+                onChange={(e) => setTextEditorContent(e.target.value)}
+                rows={3}
+                autoFocus
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <Label className="text-xs">Font Size (px)</Label>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="outline"
+                    className="size-8"
+                    onClick={() => {
+                      const next = Math.max(8, textEditorFontSize - 2);
+                      setTextEditorFontSize(next);
+                      editor.setActiveFontSize?.(next);
+                    }}
+                    data-testid="text-editor-font-size-decrease"
+                    aria-label="Decrease font size"
+                  >
+                    <MinusIcon className="size-3.5" />
+                  </Button>
+                  <Input
+                    type="number"
+                    min={8}
+                    max={96}
+                    value={textEditorFontSize}
+                    onChange={(e) => {
+                      const val = parseInt(e.target.value, 10);
+                      if (!Number.isNaN(val)) {
+                        const clamped = Math.max(8, Math.min(96, val));
+                        setTextEditorFontSize(clamped);
+                        editor.setActiveFontSize?.(clamped);
+                      }
+                    }}
+                    className="h-8 w-16 text-center text-xs"
+                    data-testid="text-editor-font-size-input"
+                  />
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="outline"
+                    className="size-8"
+                    onClick={() => {
+                      const next = Math.min(96, textEditorFontSize + 2);
+                      setTextEditorFontSize(next);
+                      editor.setActiveFontSize?.(next);
+                    }}
+                    data-testid="text-editor-font-size-increase"
+                    aria-label="Increase font size"
+                  >
+                    <PlusIcon className="size-3.5" />
+                  </Button>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs">Alignment</Label>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant={textEditorAlignment === "left" ? "secondary" : "ghost"}
+                    className="size-8"
+                    onClick={() => setTextEditorAlignment("left")}
+                    data-testid="text-editor-align-left"
+                    aria-label="Align left"
+                  >
+                    <AlignLeftIcon className="size-4" />
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant={textEditorAlignment === "center" ? "secondary" : "ghost"}
+                    className="size-8"
+                    onClick={() => setTextEditorAlignment("center")}
+                    data-testid="text-editor-align-center"
+                    aria-label="Align center"
+                  >
+                    <AlignCenterIcon className="size-4" />
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant={textEditorAlignment === "right" ? "secondary" : "ghost"}
+                    className="size-8"
+                    onClick={() => setTextEditorAlignment("right")}
+                    data-testid="text-editor-align-right"
+                    aria-label="Align right"
+                  >
+                    <AlignRightIcon className="size-4" />
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <DialogFooter className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setTextEditorOpen(false);
+                setEditingTextArea(null);
+                setPendingTextPos(null);
+              }}
+              data-testid="text-editor-cancel"
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              onClick={() => {
+                const trimmed = textEditorContent.trim();
+                if (!trimmed) {
+                  setTextEditorOpen(false);
+                  setEditingTextArea(null);
+                  setPendingTextPos(null);
+                  return;
+                }
+                const lines = textEditorContent.split("\n");
+                const estWidth = Math.max(...lines.map((l) => l.length), 1) * textEditorFontSize * 0.6;
+                const estHeight = lines.length * textEditorFontSize * 1.25;
+
+                if (editingTextArea) {
+                  updateArea(editingTextArea.id, {
+                    text: textEditorContent,
+                    fontSize: textEditorFontSize,
+                    textAlign: textEditorAlignment,
+                    width: Math.round(estWidth),
+                    height: Math.round(estHeight),
+                  });
+                } else if (pendingTextPos) {
+                  const newArea: AreaShape = {
+                    id: createAreaId(),
+                    type: "text",
+                    x: pendingTextPos.x,
+                    y: pendingTextPos.y,
+                    width: Math.round(estWidth),
+                    height: Math.round(estHeight),
+                    text: textEditorContent,
+                    fontSize: textEditorFontSize,
+                    textAlign: textEditorAlignment,
+                    color: activeAreaColor || "#000000",
+                    opacity: 1.0,
+                    strokeWidth: 0,
+                    strokeOpacity: 0,
+                    fixtureIds: [],
+                  };
+                  addArea(newArea);
+                  setSelectedAreaId(newArea.id);
+                }
+                setTextEditorOpen(false);
+                setEditingTextArea(null);
+                setPendingTextPos(null);
+              }}
+              data-testid="text-editor-submit"
+            >
+              {editingTextArea ? "Save Changes" : "Add Text"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

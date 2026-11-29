@@ -60,23 +60,34 @@ export function convertCloudFixtureRow(
   };
 
   let wattages: number[] = [];
-  if (extended.wattages) {
+  let hasExplicitWattages = false;
+  if (Array.isArray(extended.wattages)) {
     wattages = normalizeWattages(extended.wattages);
+    hasExplicitWattages = true;
+  } else if (extended.wattages) {
+    wattages = normalizeWattages(extended.wattages);
+    hasExplicitWattages = true;
   } else if (typeof extended.cct === "string" && extended.cct.startsWith("{")) {
     try {
       const parsedCct = JSON.parse(extended.cct);
       if (Array.isArray(parsedCct.wattages)) {
         wattages = normalizeWattages(parsedCct.wattages);
+        hasExplicitWattages = true;
       }
     } catch {
       // Ignore JSON parse error
     }
   }
-  if (wattages.length === 0 && typeof item.description === "string") {
-    wattages = extractWattagesFromText(item.description);
-  }
-  if (wattages.length === 0) {
-    wattages = normalizeWattages(item.wattage ?? 10);
+  if (!hasExplicitWattages) {
+    if (typeof item.description === "string") {
+      const extracted = extractWattagesFromText(item.description);
+      if (extracted.length > 0) {
+        wattages = extracted;
+      }
+    }
+    if (wattages.length === 0 && item.wattage !== undefined && item.wattage !== null && Number(item.wattage) > 0) {
+      wattages = normalizeWattages(item.wattage);
+    }
   }
 
   let canonicalSymbol: SymbolType = normalizeSymbolType(item.symbol as string);
@@ -114,7 +125,7 @@ export function convertCloudFixtureRow(
         : normalizeSeries(extended.series ?? item.family),
     model,
     description: typeof item.description === "string" ? item.description : "",
-    wattages: wattages.length > 0 ? wattages : [10],
+    wattages,
     wattageLabels,
     symbol: canonicalSymbol,
     imageUrl: imageUrl || undefined,
@@ -162,23 +173,34 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
     };
 
     let wattages: number[] = [];
-    if (extended.wattages) {
+    let hasExplicitWattages = false;
+    if (Array.isArray(extended.wattages)) {
       wattages = normalizeWattages(extended.wattages);
+      hasExplicitWattages = true;
+    } else if (extended.wattages) {
+      wattages = normalizeWattages(extended.wattages);
+      hasExplicitWattages = true;
     } else if (typeof extended.cct === "string" && extended.cct.startsWith("{")) {
       try {
         const parsedCct = JSON.parse(extended.cct);
         if (Array.isArray(parsedCct.wattages)) {
           wattages = normalizeWattages(parsedCct.wattages);
+          hasExplicitWattages = true;
         }
       } catch {
         // Ignore JSON parse error
       }
     }
-    if (wattages.length === 0 && item.description) {
-      wattages = extractWattagesFromText(item.description);
-    }
-    if (wattages.length === 0) {
-      wattages = normalizeWattages(item.wattage ?? 10);
+    if (!hasExplicitWattages) {
+      if (item.description) {
+        const extracted = extractWattagesFromText(item.description);
+        if (extracted.length > 0) {
+          wattages = extracted;
+        }
+      }
+      if (wattages.length === 0 && item.wattage !== undefined && item.wattage !== null && Number(item.wattage) > 0) {
+        wattages = normalizeWattages(item.wattage);
+      }
     }
 
     let imageUrl: string | undefined = undefined;
@@ -273,7 +295,7 @@ export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntr
       family: item.family || normalizeSeries(extended.series ?? item.family),
       model: item.model,
       description: item.description || "",
-      wattages: wattages.length > 0 ? wattages : [10],
+      wattages,
       wattageLabels,
       symbol: canonicalSymbol,
       imageUrl,
@@ -330,9 +352,12 @@ export async function syncFixtureToCloud(
   }
 
   const wattages = normalizeWattages(fixture.wattages);
-  const primaryWattage = wattages[0] ?? 0;
+  const primaryWattage: number | null = wattages.length > 0 ? wattages[0] : null;
   const description =
-    fixture.description || `${fixture.model} · ${formatWattages(wattages, fixture.wattageLabels)}`;
+    fixture.description ||
+    (wattages.length > 0
+      ? `${fixture.model} · ${formatWattages(wattages, fixture.wattageLabels)}`
+      : `${fixture.model} · ${fixture.series}`);
 
   const cctPayload = JSON.stringify({
     wattages,
@@ -362,14 +387,30 @@ export async function syncFixtureToCloud(
     { onConflict: "id" },
   );
 
-  // If rejected by database symbol check constraint, retry with legacy database symbol
-  if (
-    error &&
-    (error.code === "23514" ||
-      error.message?.includes("symbol_check") ||
-      error.message?.includes("check constraint"))
-  ) {
-    const legacySymbol = toLegacyDatabaseSymbol(fixture.symbol);
+  const isSymbolError = (err: { code?: string; message?: string } | null | undefined) =>
+    Boolean(
+      err &&
+        (err.code === "23514" ||
+          err.message?.includes("symbol_check") ||
+          err.message?.includes("check constraint")),
+    );
+
+  const isWattageNullError = (err: { code?: string; message?: string } | null | undefined) =>
+    Boolean(
+      err &&
+        (err.code === "23502" ||
+          err.message?.includes("not-null") ||
+          err.message?.includes("null value in column \"wattage\"")),
+    );
+
+  // If rejected by database NOT NULL constraint on wattage column or symbol check constraint,
+  // apply compatible fallbacks while preserving authoritative symbol and wattages in cctPayload
+  if (isSymbolError(error) || isWattageNullError(error)) {
+    const symbolToUse = isSymbolError(error)
+      ? (toLegacyDatabaseSymbol(fixture.symbol) as SymbolType)
+      : fixture.symbol;
+    const wattageToUse = isWattageNullError(error) ? 0 : primaryWattage;
+
     const retryRes = await supabase.from("fixtures").upsert(
       {
         id: fixture.id,
@@ -377,11 +418,11 @@ export async function syncFixtureToCloud(
         family: fixture.series || fixture.family,
         model: fixture.model,
         description,
-        wattage: primaryWattage,
+        wattage: wattageToUse,
         finish: "",
         cct: cctPayload,
         color: "#F59E0B",
-        symbol: legacySymbol as SymbolType,
+        symbol: symbolToUse,
         image_url: finalImageUrl,
         automation_eligible: false,
         is_archived: fixture.isArchived,
@@ -390,7 +431,32 @@ export async function syncFixtureToCloud(
       },
       { onConflict: "id" },
     );
-    error = retryRes.error;
+
+    if (retryRes.error && (isSymbolError(retryRes.error) || isWattageNullError(retryRes.error))) {
+      const retryBothRes = await supabase.from("fixtures").upsert(
+        {
+          id: fixture.id,
+          user_id: user.id,
+          family: fixture.series || fixture.family,
+          model: fixture.model,
+          description,
+          wattage: 0,
+          finish: "",
+          cct: cctPayload,
+          color: "#F59E0B",
+          symbol: toLegacyDatabaseSymbol(fixture.symbol) as SymbolType,
+          image_url: finalImageUrl,
+          automation_eligible: false,
+          is_archived: fixture.isArchived,
+          created_at: fixture.createdAt,
+          updated_at: fixture.updatedAt || new Date().toISOString(),
+        },
+        { onConflict: "id" },
+      );
+      error = retryBothRes.error;
+    } else {
+      error = retryRes.error;
+    }
   }
 
   if (error) {

@@ -246,9 +246,22 @@ export async function resolveVariantImageDataUrl(
 
     const rawUrl = entry?.imageUrl || fallbackEntry?.imageUrl || variant.imageUrl;
 
-    if (rawUrl && !rawUrl.startsWith("blob:")) {
+    if (rawUrl) {
       if (rawUrl.startsWith("data:")) {
         return rawUrl;
+      }
+      if (rawUrl.startsWith("blob:")) {
+        if (typeof fetch === "function") {
+          try {
+            const resp = await fetch(rawUrl);
+            if (resp.ok) {
+              const blob = await resp.blob();
+              return await blobToDataUrl(blob);
+            }
+          } catch {
+            // fetch blob failed
+          }
+        }
       }
       let urlToFetch = rawUrl;
       if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {

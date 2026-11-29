@@ -120,12 +120,16 @@ describe("DrawingToolsBar (Phase 8E)", () => {
     const html = renderToString(<DrawingToolsBar editor={editor} />);
 
     expect(html).toContain('data-testid="drawing-tools-bar"');
+    expect(html).toContain('data-testid="undo-btn"');
+    expect(html).toContain('data-testid="redo-btn"');
+    expect(html).toContain('data-testid="history-panel-btn"');
     expect(html).toContain('data-testid="drawing-mode-color"');
     expect(html).toContain('data-testid="drawing-mode-bw"');
     expect(html).not.toContain('data-testid="drawing-white-bg-btn"');
     expect(html).toContain('data-testid="tool-crop"');
     expect(html).toContain('data-testid="tool-area-rect"');
     expect(html).toContain('data-testid="tool-area-polygon"');
+    expect(html).toContain('data-testid="tool-area-circle"');
     expect(html).toContain('data-testid="area-opacity-btn"');
     expect(html).toContain('data-testid="area-palette-btn"');
     expect(html).not.toContain('data-testid="plan-scale-btn"');
@@ -367,5 +371,39 @@ describe("DrawingToolsBar (Phase 8E)", () => {
     expect(htmlLocked).toContain('data-testid="plan-lock-btn"');
     const cropBtn = htmlLocked.match(/<button[^>]*data-testid="tool-crop"[^>]*>/)?.[0] ?? "";
     expect(cropBtn).toContain("disabled");
+  });
+
+  it("renders Circle tool button without shape mode toggle in top toolbar", () => {
+    const editorCircle = createMockEditor({ tool: "area-circle", selectedAreaId: null });
+    const htmlCircle = renderToString(<DrawingToolsBar editor={editorCircle} />);
+    expect(htmlCircle).toContain('data-testid="tool-area-circle"');
+    expect(htmlCircle).not.toContain('data-testid="shape-mode-fill"');
+    expect(htmlCircle).not.toContain('data-testid="shape-mode-outline"');
+
+    const editorSelectedCircle = createMockEditor({
+      selectedAreaId: "circle-1",
+      doc: {
+        fixtures: [],
+        areas: [
+          {
+            id: "circle-1",
+            type: "circle",
+            x: 100,
+            y: 100,
+            width: 80,
+            height: 80,
+            color: "#0EA5E9",
+            opacity: 0.2,
+            fillStyle: "outline",
+            strokeWidth: 2,
+          },
+        ],
+      },
+    });
+    const htmlSelected = renderToString(<DrawingToolsBar editor={editorSelectedCircle} />);
+    expect(htmlSelected).toContain('data-testid="selected-area-bar"');
+    expect(htmlSelected).toContain("Circle");
+    expect(htmlSelected).not.toContain('data-testid="shape-mode-fill"');
+    expect(htmlSelected).not.toContain('data-testid="shape-mode-outline"');
   });
 });

@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import { NewProjectDialog } from "@/components/projects/new-project-dialog";
 import { EditProjectDialog } from "@/components/projects/edit-project-dialog";
 import { DeleteProjectDialog } from "@/components/projects/delete-project-dialog";
@@ -22,9 +23,18 @@ import {
   PencilIcon,
   PencilRulerIcon,
   PlusIcon,
+  Share2Icon,
   Trash2Icon,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
+
+const ExportCenterDialog = dynamic(
+  () =>
+    import("@/components/export/export-center-dialog").then(
+      (mod) => mod.ExportCenterDialog,
+    ),
+  { ssr: false },
+);
 
 function formatDate(iso: string): string {
   const date = new Date(iso);
@@ -41,6 +51,8 @@ function formatDate(iso: string): string {
 function ProjectActions({ project }: { project: Project }) {
   const router = useRouter();
   const floors = project.floors ?? [];
+  const [exportMounted, setExportMounted] = React.useState(false);
+  const [exportOpen, setExportOpen] = React.useState(false);
   const [editOpen, setEditOpen] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
 
@@ -75,6 +87,21 @@ function ProjectActions({ project }: { project: Project }) {
         </Button>
         <Button
           type="button"
+          size="xs"
+          variant="outline"
+          onClick={() => {
+            setExportMounted(true);
+            setExportOpen(true);
+          }}
+          title="Export lighting plans and schedules (PPTX / PDF)"
+          aria-label={`Export PPTX / PDF for ${project.name}`}
+        >
+          <Share2Icon aria-hidden />
+          <span className="hidden md:inline">Export PPTX / PDF</span>
+          <span className="md:hidden">Export</span>
+        </Button>
+        <Button
+          type="button"
           size="icon-xs"
           variant="ghost"
           onClick={() => setEditOpen(true)}
@@ -96,6 +123,13 @@ function ProjectActions({ project }: { project: Project }) {
         </Button>
       </div>
 
+      {exportMounted && (
+        <ExportCenterDialog
+          project={project}
+          open={exportOpen}
+          onOpenChange={setExportOpen}
+        />
+      )}
       <EditProjectDialog
         project={project}
         open={editOpen}
@@ -116,33 +150,27 @@ function ProjectsTable({ projects }: { projects: Project[] }) {
       <Table>
         <TableHeader>
           <TableRow className="hover:bg-transparent">
-            <TableHead className="pl-5">Project</TableHead>
-            <TableHead className="hidden md:table-cell">Client</TableHead>
-            <TableHead className="hidden lg:table-cell">Notes</TableHead>
-            <TableHead className="text-center">Floors</TableHead>
-            <TableHead className="hidden sm:table-cell">Created</TableHead>
-            <TableHead className="pr-5 text-right">Actions</TableHead>
+            <TableHead className="pl-5 min-w-[160px] w-full">Project</TableHead>
+            <TableHead className="w-24 text-center whitespace-nowrap">Floors</TableHead>
+            <TableHead className="hidden sm:table-cell w-36 whitespace-nowrap">Created</TableHead>
+            <TableHead className="pr-5 text-right whitespace-nowrap w-[1%]">Actions</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {projects.map((project) => (
             <TableRow key={project.id}>
               <TableCell className="pl-5 font-medium">
-                <span className="truncate">{project.name}</span>
+                <span className="block truncate max-w-[180px] sm:max-w-[320px] md:max-w-[480px] lg:max-w-none">
+                  {project.name}
+                </span>
               </TableCell>
-              <TableCell className="hidden text-muted-foreground md:table-cell">
-                {project.client || "—"}
-              </TableCell>
-              <TableCell className="hidden max-w-56 truncate text-muted-foreground lg:table-cell">
-                {project.notes || "—"}
-              </TableCell>
-              <TableCell className="text-center tabular-nums text-muted-foreground">
+              <TableCell className="text-center tabular-nums text-muted-foreground whitespace-nowrap">
                 {(project.floors ?? []).length}
               </TableCell>
-              <TableCell className="hidden text-muted-foreground sm:table-cell">
+              <TableCell className="hidden text-muted-foreground sm:table-cell whitespace-nowrap">
                 {formatDate(project.createdAt)}
               </TableCell>
-              <TableCell className="pr-5">
+              <TableCell className="pr-5 whitespace-nowrap">
                 <ProjectActions project={project} />
               </TableCell>
             </TableRow>
