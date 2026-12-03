@@ -71,6 +71,8 @@ export interface FixtureInstance {
 /** Mapping of model identifiers to assigned drawing colors and palette indices. */
 export type ModelColorMap = Record<string, { hex: string; paletteIndex: number }>;
 
+export type PlanRotation = 0 | 90 | 180 | 270;
+
 /** The editable document of a floor: fixture layout and area marking overlays. */
 export interface EditorDoc {
   fixtures: FixtureInstance[];
@@ -85,6 +87,8 @@ export interface EditorDoc {
   backgroundOpacity?: number;
   /** Fixed A3 sheet orientation for this floor */
   sheetOrientation?: SheetOrientation;
+  /** Complete plan rotation in degrees clockwise (0, 90, 180, 270) */
+  planRotation?: PlanRotation;
 }
 
 export type EditorTool =

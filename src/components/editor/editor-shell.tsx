@@ -83,6 +83,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
     initialFixtures: currentFloor.fixtures,
     initialBackground: currentFloor.background,
     initialSheetOrientation: currentFloor.sheetOrientation,
+    initialPlanRotation: currentFloor.rotation,
     initialAreas: currentFloor.areas ?? [],
     initialModelColors: currentFloor.modelColors,
     initialDeletedFixtureIds: currentFloor.deletedFixtureIds,
@@ -94,6 +95,14 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
     const activeFixtures = editor.doc?.fixtures ?? currentFloor.fixtures ?? [];
     const activeAreas = editor.doc?.areas ?? currentFloor.areas ?? [];
     const activeModelColors = editor.doc?.modelColors ?? currentFloor.modelColors;
+    const activeBackground =
+      editor.doc?.background ?? editor.backgroundMeta ?? currentFloor.background;
+    const activeRotation =
+      editor.doc?.planRotation ??
+      editor.planRotation ??
+      currentFloor.rotation;
+    const activeSheetOrientation =
+      editor.doc?.sheetOrientation ?? currentFloor.sheetOrientation;
     const nextFloors = baseFloors.map((fl) => {
       if (fl.id === currentFloor.id) {
         return {
@@ -101,6 +110,9 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           fixtures: activeFixtures,
           areas: activeAreas,
           modelColors: activeModelColors,
+          background: activeBackground,
+          rotation: activeRotation,
+          sheetOrientation: activeSheetOrientation,
         };
       }
       return fl;
@@ -115,7 +127,12 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
     currentFloor.fixtures,
     currentFloor.areas,
     currentFloor.modelColors,
+    currentFloor.background,
+    currentFloor.rotation,
+    currentFloor.sheetOrientation,
     editor.doc,
+    editor.backgroundMeta,
+    editor.planRotation,
   ]);
   const savedOpacity = currentFloor.background?.opacity ?? currentFloor.backgroundOpacity;
   const initialOpacity =

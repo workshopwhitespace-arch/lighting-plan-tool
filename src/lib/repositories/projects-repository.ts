@@ -6,7 +6,8 @@ import {
   type Floor,
   type FloorBackground,
 } from "@/lib/projects";
-import type { FixtureInstance } from "@/lib/editor/types";
+import type { FixtureInstance, PlanRotation } from "@/lib/editor/types";
+import { normalizePlanRotation } from "@/lib/editor/plan-rotation";
 import { findPaletteColorByHex, DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
 import { normalizeSymbolType, toLegacyDatabaseSymbol, VALID_SYMBOLS, type SymbolType } from "@/lib/fixtures/library";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
@@ -29,6 +30,7 @@ interface FloorMetaPayload {
   areas?: Floor["areas"];
   modelColors?: Floor["modelColors"];
   sheetOrientation?: Floor["sheetOrientation"];
+  planRotation?: PlanRotation;
   backgroundOpacity?: Floor["backgroundOpacity"];
   plan?: FloorBackground["plan"];
   crop?: FloorBackground["crop"];
@@ -145,6 +147,10 @@ function parseSingleCloudProject(
     const areas: Floor["areas"] = rawAreas
       .map(parseArea)
       .filter((a): a is NonNullable<typeof a> => a !== null);
+    const floorRotation =
+      floorMeta?.planRotation !== undefined
+        ? normalizePlanRotation(floorMeta.planRotation)
+        : undefined;
     const floor: Floor = {
       id: f.id,
       name: f.name,
@@ -152,6 +158,7 @@ function parseSingleCloudProject(
       areas,
       modelColors: floorMeta?.modelColors,
       sheetOrientation: floorMeta?.sheetOrientation,
+      ...(floorRotation !== undefined ? { rotation: floorRotation } : {}),
       backgroundOpacity: floorMeta?.backgroundOpacity,
       deletedFixtureIds: floorMeta?.deletedFixtureIds,
     };
@@ -164,6 +171,7 @@ function parseSingleCloudProject(
         displayMode: floorMeta?.displayMode,
         grayscaleIntensity: floorMeta?.grayscaleIntensity,
         opacity: floorMeta?.backgroundOpacity,
+        ...(floorRotation !== undefined ? { rotation: floorRotation } : {}),
         ...(typeof floorMeta?.locked === "boolean" ? { locked: floorMeta.locked } : {}),
       };
     }
@@ -362,10 +370,12 @@ export async function syncProjectToCloudWithResult(
     // Pack floor-level layout metadata (areas, modelColors, sheetOrientation, background opacity & plan rects)
     const floorsMeta: Record<string, unknown> = {};
     for (const fl of floors) {
+      const flRotation = normalizePlanRotation(fl.rotation ?? fl.background?.rotation);
       floorsMeta[fl.id] = {
         areas: fl.areas ?? [],
         modelColors: fl.modelColors,
         sheetOrientation: fl.sheetOrientation,
+        ...(flRotation !== 0 ? { planRotation: flRotation } : {}),
         backgroundOpacity: fl.backgroundOpacity,
         plan: fl.background?.plan,
         crop: fl.background?.crop,

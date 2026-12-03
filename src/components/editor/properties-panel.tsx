@@ -354,6 +354,57 @@ export function PropertiesPanel({
                       <span>{describeCalibration(editor.calibration)}</span>
                     </dd>
                   </div>
+                  <div className="flex justify-between items-center gap-2">
+                    <dt className="text-muted-foreground">Plan rotation</dt>
+                    <dd className="flex items-center gap-1">
+                      <Badge
+                        variant="outline"
+                        data-testid="panel-plan-rotation-value"
+                        className="text-[10px] h-5 px-1.5 font-mono font-normal"
+                      >
+                        {editor.planRotation ?? 0}°
+                      </Badge>
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="outline"
+                        disabled={!editor.rotatePlan}
+                        onClick={() => editor.rotatePlan?.(-90)}
+                        title="Rotate Left 90°"
+                        aria-label="Rotate Left 90°"
+                        data-testid="panel-plan-rotate-left"
+                        className="size-5 p-0"
+                      >
+                        <RotateCcwIcon className="size-2.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="outline"
+                        disabled={!editor.rotatePlan}
+                        onClick={() => editor.rotatePlan?.(90)}
+                        title="Rotate Right 90°"
+                        aria-label="Rotate Right 90°"
+                        data-testid="panel-plan-rotate-right"
+                        className="size-5 p-0"
+                      >
+                        <RotateCwIcon className="size-2.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={!editor.resetPlanRotation || (editor.planRotation ?? 0) === 0}
+                        onClick={() => editor.resetPlanRotation?.()}
+                        title="Reset Rotation"
+                        aria-label="Reset Rotation"
+                        data-testid="panel-plan-rotate-reset"
+                        className="h-5 px-1.5 text-[10px]"
+                      >
+                        Reset
+                      </Button>
+                    </dd>
+                  </div>
                 </>
               )}
             </dl>

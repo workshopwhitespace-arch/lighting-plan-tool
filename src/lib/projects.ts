@@ -5,6 +5,7 @@ import type {
   DrawingDisplayMode,
   FixtureInstance,
   ModelColorMap,
+  PlanRotation,
 } from "@/lib/editor/types";
 import type { ProjectExportSettings } from "@/lib/export/types";
 import type { FinalPageContent } from "@/lib/export/final-page-types";
@@ -86,6 +87,8 @@ export interface FloorBackground {
   calibration?: PlanCalibration;
   /** Whether the floor plan is locked to prevent moving, resizing, or cropping */
   locked?: boolean;
+  /** Rotation of the floor plan in degrees clockwise (0, 90, 180, 270) */
+  rotation?: PlanRotation;
 }
 
 export interface Floor {
@@ -95,6 +98,8 @@ export interface Floor {
   background?: FloorBackground;
   /** Fixed A3 sheet orientation for this floor (default landscape). */
   sheetOrientation?: SheetOrientation;
+  /** Complete plan rotation in degrees clockwise (0, 90, 180, 270). */
+  rotation?: PlanRotation;
   /** Direct floor plan background opacity override (0.0 to 1.0) */
   backgroundOpacity?: number;
   /** Fixture layout in plan units. */
@@ -190,6 +195,19 @@ function parseCrop(raw: unknown): CropBox | null {
   return { x, y, width, height };
 }
 
+function parsePlanRotation(raw: unknown): PlanRotation | undefined {
+  if (raw === 0 || raw === 90 || raw === 180 || raw === 270) {
+    return raw;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const rounded = ((Math.round(raw / 90) * 90) % 360 + 360) % 360;
+    if (rounded === 90 || rounded === 180 || rounded === 270 || rounded === 0) {
+      return rounded as PlanRotation;
+    }
+  }
+  return undefined;
+}
+
 function parseBackground(raw: unknown): FloorBackground | undefined {
   if (!isRecord(raw)) {
     return undefined;
@@ -250,6 +268,10 @@ function parseBackground(raw: unknown): FloorBackground | undefined {
   }
   if (typeof raw.locked === "boolean") {
     background.locked = raw.locked;
+  }
+  const bgRotation = parsePlanRotation(raw.rotation);
+  if (bgRotation !== undefined) {
+    background.rotation = bgRotation;
   }
   return background;
 }
@@ -414,6 +436,12 @@ function parseFloor(raw: unknown): Floor | null {
   }
   if (raw.sheetOrientation === "portrait" || raw.sheetOrientation === "landscape") {
     floor.sheetOrientation = raw.sheetOrientation;
+  }
+  const floorRotation = parsePlanRotation(raw.rotation) ?? background?.rotation;
+  if (floorRotation !== undefined && floorRotation !== 0) {
+    floor.rotation = floorRotation;
+  } else if (raw.rotation === 0) {
+    floor.rotation = 0;
   }
   const rawBgOpacity = (raw as Record<string, unknown>).backgroundOpacity;
   const bgOpacity = asFiniteNumber(rawBgOpacity, -1);

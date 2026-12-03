@@ -57,6 +57,11 @@ import {
   type Rect,
 } from "@/lib/editor/sheet";
 import { getDrawingPreviewFilter } from "@/lib/editor/drawing-detection";
+import {
+  getRotatedSize,
+  getSvgRotationTransform,
+  inverseRotateNormalizedCrop,
+} from "@/lib/editor/plan-rotation";
 import type {
   AreaPoint,
   AreaShape,
@@ -416,6 +421,7 @@ export function PlanCanvas({
     planSelected,
     setPlanSelected,
     planLocked,
+    planRotation = 0,
     updatePlanRect,
     calibrating,
     calibrationPoints,
@@ -645,23 +651,28 @@ export function PlanCanvas({
       const baseX = crop ? crop.x : 0;
       const baseY = crop ? crop.y : 0;
 
-      const relX = (activeCropDraft.x - activePlanRect.x) / activePlanRect.width;
-      const relY = (activeCropDraft.y - activePlanRect.y) / activePlanRect.height;
-      const relW = activeCropDraft.width / activePlanRect.width;
-      const relH = activeCropDraft.height / activePlanRect.height;
+      const rel = inverseRotateNormalizedCrop(
+        {
+          x: (activeCropDraft.x - activePlanRect.x) / activePlanRect.width,
+          y: (activeCropDraft.y - activePlanRect.y) / activePlanRect.height,
+          width: activeCropDraft.width / activePlanRect.width,
+          height: activeCropDraft.height / activePlanRect.height,
+        },
+        planRotation,
+      );
 
       const nextCrop: CropBox = {
-        x: Math.max(0, Math.round(baseX + relX * baseW)),
-        y: Math.max(0, Math.round(baseY + relY * baseH)),
-        width: Math.min(backgroundMeta.width, Math.max(10, Math.round(relW * baseW))),
-        height: Math.min(backgroundMeta.height, Math.max(10, Math.round(relH * baseH))),
+        x: Math.max(0, Math.round(baseX + rel.x * baseW)),
+        y: Math.max(0, Math.round(baseY + rel.y * baseH)),
+        width: Math.min(backgroundMeta.width, Math.max(10, Math.round(rel.width * baseW))),
+        height: Math.min(backgroundMeta.height, Math.max(10, Math.round(rel.height * baseH))),
       };
 
       applyCrop(nextCrop, activeCropDraft);
       setActiveCropDraft(null);
       setTool("select");
     }
-  }, [activeCropDraft, activePlanRect, applyCrop, backgroundMeta, crop, setTool]);
+  }, [activeCropDraft, activePlanRect, applyCrop, backgroundMeta, crop, planRotation, setTool]);
 
   const nextAssignedColor = React.useMemo(() => {
     return computeAutomaticFixtureColor({
@@ -2790,28 +2801,29 @@ export function PlanCanvas({
         })()}
 
         {/* Imported drawing placed inside the A3 sheet drawing area. */}
-        {backgroundUrl && activePlanRect && (
-          <svg
-            data-testid="drawing-plan-image-svg"
-            x={activePlanRect.x}
-            y={activePlanRect.y}
-            width={activePlanRect.width}
-            height={activePlanRect.height}
-            viewBox={
-              crop && crop.width > 0 && crop.height > 0
-                ? `${crop.x} ${crop.y} ${crop.width} ${crop.height}`
-                : `0 0 ${backgroundMeta?.width ?? activePlanRect.width} ${backgroundMeta?.height ?? activePlanRect.height}`
-            }
-            preserveAspectRatio="none"
-            overflow="hidden"
-            pointerEvents="none"
-          >
+        {backgroundUrl && activePlanRect && (() => {
+          const srcW = backgroundMeta?.width ?? activePlanRect.width;
+          const srcH = backgroundMeta?.height ?? activePlanRect.height;
+          const cropX = crop && crop.width > 0 && crop.height > 0 ? crop.x : 0;
+          const cropY = crop && crop.height > 0 && crop.height > 0 ? crop.y : 0;
+          const cropW = crop && crop.width > 0 && crop.height > 0 ? crop.width : srcW;
+          const cropH = crop && crop.width > 0 && crop.height > 0 ? crop.height : srcH;
+          const rotatedCropSize = getRotatedSize(
+            { width: cropW, height: cropH },
+            planRotation,
+          );
+          const rotationTransform = getSvgRotationTransform(
+            planRotation,
+            cropW,
+            cropH,
+          );
+          const imageEl = (
             <image
               href={backgroundUrl}
               x={0}
               y={0}
-              width={backgroundMeta?.width ?? activePlanRect.width}
-              height={backgroundMeta?.height ?? activePlanRect.height}
+              width={srcW}
+              height={srcH}
               opacity={backgroundOpacity / 100}
               preserveAspectRatio="none"
               style={{
@@ -2821,8 +2833,44 @@ export function PlanCanvas({
                 }),
               }}
             />
-          </svg>
-        )}
+          );
+          return (
+            <svg
+              data-testid="drawing-plan-image-svg"
+              data-plan-rotation={planRotation}
+              x={activePlanRect.x}
+              y={activePlanRect.y}
+              width={activePlanRect.width}
+              height={activePlanRect.height}
+              viewBox={
+                planRotation === 0
+                  ? `${cropX} ${cropY} ${cropW} ${cropH}`
+                  : `0 0 ${rotatedCropSize.width} ${rotatedCropSize.height}`
+              }
+              preserveAspectRatio="none"
+              overflow="hidden"
+              pointerEvents="none"
+            >
+              {rotationTransform ? (
+                <g transform={rotationTransform}>
+                  <svg
+                    x={0}
+                    y={0}
+                    width={cropW}
+                    height={cropH}
+                    viewBox={`${cropX} ${cropY} ${cropW} ${cropH}`}
+                    preserveAspectRatio="none"
+                    overflow="hidden"
+                  >
+                    {imageEl}
+                  </svg>
+                </g>
+              ) : (
+                imageEl
+              )}
+            </svg>
+          );
+        })()}
         {activePlanRect && (
           <rect
             data-plan-body="true"
@@ -3463,51 +3511,59 @@ export function PlanCanvas({
                     handleEditTextArea(area);
                   }}
                 >
-                  <rect
-                    x={textAlign === "center" ? area.x - estWidth / 2 - 4 : textAlign === "right" ? area.x - estWidth - 4 : area.x - 4}
-                    y={area.y - fontSize - 2}
-                    width={estWidth + 8}
-                    height={estHeight + 4}
-                    fill="transparent"
-                    style={{ cursor: isSelected ? "move" : "pointer" }}
-                  />
-                  <text
-                    data-testid={`area-text-${area.id}`}
-                    x={area.x}
-                    y={area.y}
-                    fill={area.color || "#000000"}
-                    fontSize={fontSize}
-                    fontFamily={area.fontFamily || "sans-serif"}
-                    textAnchor={textAnchor}
-                    style={{
-                      cursor: isSelected ? "move" : "pointer",
-                      userSelect: "none",
-                    }}
+                  <g
+                    transform={
+                      area.rotation
+                        ? `rotate(${area.rotation} ${area.x} ${area.y})`
+                        : undefined
+                    }
                   >
-                    {lines.map((line, idx) => (
-                      <tspan
-                        key={idx}
-                        x={area.x}
-                        dy={idx === 0 ? 0 : lineHeight}
-                      >
-                        {line || " "}
-                      </tspan>
-                    ))}
-                  </text>
-                  {isSelected && (
                     <rect
-                      data-testid={`area-text-selection-${area.id}`}
                       x={textAlign === "center" ? area.x - estWidth / 2 - 4 : textAlign === "right" ? area.x - estWidth - 4 : area.x - 4}
                       y={area.y - fontSize - 2}
                       width={estWidth + 8}
                       height={estHeight + 4}
-                      fill="none"
-                      stroke="#F59E0B"
-                      strokeWidth={1.5}
-                      strokeDasharray="4 3"
-                      pointerEvents="none"
+                      fill="transparent"
+                      style={{ cursor: isSelected ? "move" : "pointer" }}
                     />
-                  )}
+                    <text
+                      data-testid={`area-text-${area.id}`}
+                      x={area.x}
+                      y={area.y}
+                      fill={area.color || "#000000"}
+                      fontSize={fontSize}
+                      fontFamily={area.fontFamily || "sans-serif"}
+                      textAnchor={textAnchor}
+                      style={{
+                        cursor: isSelected ? "move" : "pointer",
+                        userSelect: "none",
+                      }}
+                    >
+                      {lines.map((line, idx) => (
+                        <tspan
+                          key={idx}
+                          x={area.x}
+                          dy={idx === 0 ? 0 : lineHeight}
+                        >
+                          {line || " "}
+                        </tspan>
+                      ))}
+                    </text>
+                    {isSelected && (
+                      <rect
+                        data-testid={`area-text-selection-${area.id}`}
+                        x={textAlign === "center" ? area.x - estWidth / 2 - 4 : textAlign === "right" ? area.x - estWidth - 4 : area.x - 4}
+                        y={area.y - fontSize - 2}
+                        width={estWidth + 8}
+                        height={estHeight + 4}
+                        fill="none"
+                        stroke="#F59E0B"
+                        strokeWidth={1.5}
+                        strokeDasharray="4 3"
+                        pointerEvents="none"
+                      />
+                    )}
+                  </g>
                 </g>
               );
             }

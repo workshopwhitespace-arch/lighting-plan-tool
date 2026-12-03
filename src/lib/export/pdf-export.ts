@@ -12,10 +12,16 @@ import { computeOpenArrowGeometry } from "@/lib/editor/arrow";
 import type { AreaPoint } from "@/lib/editor/types";
 import {
   DEFAULT_PLAN_LAYOUT,
+  MM_PER_PLAN_UNIT,
+  PLAN_UNITS_PER_MM,
   normalizeSheetOrientation,
   resolveExportDrawing,
   isPlanInsideSheet,
 } from "@/lib/editor/sheet";
+import {
+  getCompletePlanBounds,
+  normalizePlanRotation,
+} from "@/lib/editor/plan-rotation";
 import {
   buildExportFilename,
   type ExportOptions,
@@ -173,7 +179,13 @@ export {
   buildLegendItemsFromFinalContent,
 } from "./final-page-types";
 
-const PLAN_FIXTURE_DOT_RADIUS_MM = 1.6;
+/**
+ * Base fixture dot radius on an A3 sheet (1.4 mm = 5.6 plan units at 0.25 mm/plan-unit),
+ * matching PPTX export's `baseDotRadius = 1.4` mm and scaling with `fit.scale` and `fixture.scale`.
+ */
+const PLAN_FIXTURE_DOT_RADIUS_MM = 1.4;
+const PLAN_FIXTURE_DOT_RADIUS_PLAN_UNITS =
+  PLAN_FIXTURE_DOT_RADIUS_MM * PLAN_UNITS_PER_MM;
 
 /**
  * Renders a placed fixture marker on the PDF lighting plan as a small solid circular color dot
@@ -184,11 +196,12 @@ function renderPdfPlanFixtureDot(
   color: string,
   cx: number,
   cy: number,
+  radiusMm: number,
 ): void {
   const [r, g, b] = hexToRgb(color);
   doc.saveGraphicsState();
   doc.setFillColor(r, g, b);
-  doc.circle(cx, cy, PLAN_FIXTURE_DOT_RADIUS_MM, "F");
+  doc.circle(cx, cy, radiusMm, "F");
   doc.restoreGraphicsState();
 }
 
@@ -460,31 +473,65 @@ export async function exportToPdf(
 
         const raster = await loadFloorDrawingRaster(floor, renderContext, quality);
 
+        const floorOrientation = normalizeSheetOrientation(floor.sheetOrientation);
+        const floorRotation = normalizePlanRotation(floor.rotation ?? floor.background?.rotation);
         const geometry = resolveExportDrawing(
           raster ? { width: raster.width, height: raster.height } : null,
           floor.background?.plan ?? DEFAULT_PLAN_LAYOUT,
-          normalizeSheetOrientation(floor.sheetOrientation),
+          floorOrientation,
         );
         const contentSize = geometry.worldSize;
 
         let fit: { x: number; y: number; width: number; height: number; scale: number };
+        let sheetOriginX = 0;
+        let sheetOriginY = 0;
         if (geometry.usesSheet) {
           // In sheet mode, the editor coordinate system is the full drawing sheet (1 plan unit = 0.25 mm).
           // Map the sheet directly onto the physical export page so plan dimensions, aspect ratio,
           // and exact (X, Y) positions configured in the Plan Editor are preserved 1:1 on paper.
           const curPageW = doc.internal.pageSize.getWidth();
           const curPageH = doc.internal.pageSize.getHeight();
-          const sheetScale = Math.min(
-            curPageW / geometry.worldSize.width,
-            curPageH / geometry.worldSize.height,
-          );
-          fit = {
-            scale: sheetScale,
-            x: (curPageW - geometry.worldSize.width * sheetScale) / 2,
-            y: (curPageH - geometry.worldSize.height * sheetScale) / 2,
-            width: geometry.worldSize.width * sheetScale,
-            height: geometry.worldSize.height * sheetScale,
-          };
+          const completeBounds =
+            floorRotation !== 0
+              ? getCompletePlanBounds(
+                {
+                  fixtures: floor.fixtures ?? [],
+                  areas: floor.areas ?? [],
+                  background: floor.background ?? null,
+                  planRotation: floorRotation,
+                  sheetOrientation: floorOrientation,
+                },
+                floorOrientation,
+              )
+              : null;
+          const rotatedOverflowsSheet =
+            completeBounds !== null &&
+            (completeBounds.x < -0.5 ||
+              completeBounds.y < -0.5 ||
+              completeBounds.x + completeBounds.width > geometry.worldSize.width + 0.5 ||
+              completeBounds.y + completeBounds.height > geometry.worldSize.height + 0.5);
+
+          if (rotatedOverflowsSheet && completeBounds) {
+            // Keep rotated content completely inside the exported page without cropping/clipping
+            fit = aspectFit(
+              { width: completeBounds.width, height: completeBounds.height },
+              { x: 0, y: 0, width: curPageW, height: curPageH },
+            );
+            sheetOriginX = completeBounds.x;
+            sheetOriginY = completeBounds.y;
+          } else {
+            const sheetScale = Math.min(
+              curPageW / geometry.worldSize.width,
+              curPageH / geometry.worldSize.height,
+            );
+            fit = {
+              scale: sheetScale,
+              x: (curPageW - geometry.worldSize.width * sheetScale) / 2,
+              y: (curPageH - geometry.worldSize.height * sheetScale) / 2,
+              width: geometry.worldSize.width * sheetScale,
+              height: geometry.worldSize.height * sheetScale,
+            };
+          }
         } else {
           // Legacy floors (no plan metadata): fit raw image within drawBox
           fit = aspectFit(contentSize, drawBox);
@@ -492,8 +539,8 @@ export async function exportToPdf(
 
         const planRect = geometry.imageRect;
         const crop = floor.background?.crop;
-        const cropX = geometry.usesSheet || !crop ? 0 : crop.x;
-        const cropY = geometry.usesSheet || !crop ? 0 : crop.y;
+        const cropX = geometry.usesSheet ? sheetOriginX : crop ? crop.x : 0;
+        const cropY = geometry.usesSheet ? sheetOriginY : crop ? crop.y : 0;
 
         // Verify if plan fits within sheet boundaries; warn appropriately instead of altering geometry
         if (
@@ -515,8 +562,8 @@ export async function exportToPdf(
 
           const imgFormat = raster.dataUrl.startsWith("data:image/jpeg") ? "JPEG" : "PNG";
           const rasterAlias = `floor_raster_${floor.id}`;
-          const imageX = fit.x + planRect.x * fit.scale;
-          const imageY = fit.y + planRect.y * fit.scale;
+          const imageX = fit.x + (planRect.x - cropX) * fit.scale;
+          const imageY = fit.y + (planRect.y - cropY) * fit.scale;
           const imageW = planRect.width * fit.scale;
           const imageH = planRect.height * fit.scale;
 
@@ -576,12 +623,12 @@ export async function exportToPdf(
           const borderThickness = Math.max(
             0.3,
             (area.strokeWidth && area.strokeWidth > 0 ? area.strokeWidth : hasBorder ? 2 : 0) *
-              fit.scale,
+            fit.scale,
           );
           const borderOpacity =
             typeof area.strokeOpacity === "number" &&
-            !Number.isNaN(area.strokeOpacity) &&
-            area.strokeOpacity > 0
+              !Number.isNaN(area.strokeOpacity) &&
+              area.strokeOpacity > 0
               ? Math.max(0.01, Math.min(1.0, area.strokeOpacity))
               : 1.0;
 
@@ -730,7 +777,14 @@ export async function exportToPdf(
             doc.setGState(getGState(fillOpacity));
             doc.setTextColor(r, g, b);
             doc.setFontSize(fontSizePt);
-            doc.text(area.text, tx, ty, { align });
+            doc.text(
+              area.text,
+              tx,
+              ty,
+              area.rotation
+                ? { align, angle: ((-area.rotation % 360) + 360) % 360 }
+                : { align },
+            );
             doc.restoreGraphicsState();
           } else if (area.type === "polygon" && area.points && area.points.length >= 3) {
             const areaPoints = area.points;
@@ -811,9 +865,15 @@ export async function exportToPdf(
 
           const fx = fit.x + (f.x - cropX) * fit.scale;
           const fy = fit.y + (f.y - cropY) * fit.scale;
+          const fixtureScale = typeof f.scale === "number" && Number.isFinite(f.scale) && f.scale > 0 ? f.scale : 1.0;
+          const dotRadiusMm = geometry.usesSheet
+            ? PLAN_FIXTURE_DOT_RADIUS_PLAN_UNITS * fit.scale * fixtureScale
+            : PLAN_FIXTURE_DOT_RADIUS_MM * fixtureScale;
+          // Ensure MM_PER_PLAN_UNIT symmetry check remains consistent
+          void MM_PER_PLAN_UNIT;
 
           doc.setGState(getGState(1.0));
-          renderPdfPlanFixtureDot(doc, f.color || "#F59E0B", fx, fy);
+          renderPdfPlanFixtureDot(doc, f.color || "#F59E0B", fx, fy, dotRadiusMm);
         });
 
         renderSideFixtureLegendCard(floor);

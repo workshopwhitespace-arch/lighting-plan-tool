@@ -80,10 +80,20 @@ import type {
   FixtureId,
   FixtureInstance,
   ModelColorMap,
+  PlanRotation,
 } from "@/lib/editor/types";
+import {
+  getCompletePlanBounds,
+  getRotatedSize,
+  getSourceImageSize,
+  normalizePlanRotation,
+  resetPlanDocumentRotation,
+  rotatePlanDocument,
+} from "@/lib/editor/plan-rotation";
 import type { FixtureCatalogEntry } from "@/lib/fixtures/catalog";
 import {
   DEFAULT_PLAN_LAYOUT,
+  a3SheetRect,
   a3SheetSize,
   autoPlanRect,
   centerPlan,
@@ -121,6 +131,8 @@ export interface UseEditorOptions {
   initialBackground?: FloorBackground;
   /** Fixed A3 sheet orientation for this floor. */
   initialSheetOrientation?: SheetOrientation;
+  /** Complete plan rotation in degrees clockwise (0, 90, 180, 270). */
+  initialPlanRotation?: PlanRotation;
   /** Initial floor plan opacity (0-100 or 0-1) */
   initialBackgroundOpacity?: number;
   /** Custom area marking shapes (Phase 8E) */
@@ -284,6 +296,9 @@ export interface UseEditorResult {
   /* A3 sheet, plan placement & real-world scale */
   sheetOrientation: SheetOrientation;
   setSheetOrientation: (orientation: SheetOrientation) => void;
+  planRotation?: PlanRotation;
+  rotatePlan?: (deltaDegrees: number) => void;
+  resetPlanRotation?: () => void;
   sheetSize: Size;
   /** Plan rectangle inside the sheet (null when no drawing is loaded). */
   planRect: { x: number; y: number; width: number; height: number } | null;
@@ -365,6 +380,27 @@ function isSameBackground(
   );
 }
 
+function fitViewportToUnionBounds(
+  doc: Pick<EditorDoc, "fixtures" | "areas" | "background" | "planRotation" | "sheetOrientation">,
+  sheetOrientation: SheetOrientation,
+  container: Size,
+): Viewport {
+  const sheet = a3SheetRect(sheetOrientation);
+  const planBounds = getCompletePlanBounds(doc, sheetOrientation);
+  const minX = Math.min(sheet.x, planBounds.x);
+  const minY = Math.min(sheet.y, planBounds.y);
+  const maxX = Math.max(sheet.x + sheet.width, planBounds.x + planBounds.width);
+  const maxY = Math.max(sheet.y + sheet.height, planBounds.y + planBounds.height);
+  const unionW = Math.max(1, maxX - minX);
+  const unionH = Math.max(1, maxY - minY);
+  const vp = fitViewport({ width: unionW, height: unionH }, container);
+  return {
+    ...vp,
+    x: minX + unionW / 2 - vp.width / 2,
+    y: minY + unionH / 2 - vp.height / 2,
+  };
+}
+
 function isDocStateUnchanged(
   doc: EditorDoc,
   backgroundMeta: FloorBackground | null,
@@ -373,9 +409,13 @@ function isDocStateUnchanged(
     areas: AreaShape[];
     meta: FloorBackground | null;
     modelColors?: ModelColorMap;
+    planRotation?: PlanRotation;
   },
 ): boolean {
   if (doc.fixtures !== saved.fixtures) {
+    return false;
+  }
+  if (normalizePlanRotation(doc.planRotation) !== normalizePlanRotation(saved.planRotation)) {
     return false;
   }
   const docAreas = doc.areas;
@@ -412,6 +452,7 @@ function persistFloor(
   modelColors?: ModelColorMap,
   deletedFixtureIds?: string[],
   sheetOrientation?: SheetOrientation,
+  planRotation?: PlanRotation,
 ): Floor {
   const mergedDeleted = Array.from(
     new Set([...(floor.deletedFixtureIds ?? []), ...(deletedFixtureIds ?? [])]),
@@ -426,8 +467,14 @@ function persistFloor(
   if (sheetOrientation) {
     next.sheetOrientation = sheetOrientation;
   }
+  const normalizedRot = normalizePlanRotation(planRotation ?? background?.rotation);
+  if (normalizedRot !== 0) {
+    next.rotation = normalizedRot;
+  } else {
+    delete next.rotation;
+  }
   if (background) {
-    next.background = background;
+    next.background = normalizedRot !== 0 ? { ...background, rotation: normalizedRot } : background;
     if (background.opacity !== undefined) {
       next.backgroundOpacity = background.opacity;
     }
@@ -463,7 +510,12 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     initialModelColors,
     initialDeletedFixtureIds,
     initialSheetOrientation,
+    initialPlanRotation,
   } = options;
+
+  const resolvedInitialPlanRotation = normalizePlanRotation(
+    initialPlanRotation ?? initialBackground?.rotation,
+  );
 
   const initialOpacity =
     initialBackground?.opacity !== undefined
@@ -495,6 +547,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       background: initialBackground ?? null,
       backgroundOpacity: initialOpacity,
       sheetOrientation: initialOrientation,
+      planRotation: resolvedInitialPlanRotation,
     };
     editorHistoryManager.pruneOtherProjects(project.id);
     const existing = editorHistoryManager.getTimeline(project.id, floorId, initialDoc);
@@ -639,16 +692,19 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   /* ── A3 sheet & plan placement ───────────────────────────────────────── */
 
+  const planRotation: PlanRotation = normalizePlanRotation(
+    doc.planRotation ?? backgroundMeta?.rotation,
+  );
+  const planRotationRef = React.useRef<PlanRotation>(planRotation);
+  React.useEffect(() => {
+    planRotationRef.current = planRotation;
+  }, [planRotation]);
+
   const planLayout = backgroundMeta?.plan;
   const planImage: Size | null = React.useMemo(() => {
-    if (!backgroundMeta || backgroundMeta.width <= 0 || backgroundMeta.height <= 0) {
-      return null;
-    }
-    if (backgroundMeta.crop && backgroundMeta.crop.width > 0 && backgroundMeta.crop.height > 0) {
-      return { width: backgroundMeta.crop.width, height: backgroundMeta.crop.height };
-    }
-    return { width: backgroundMeta.width, height: backgroundMeta.height };
-  }, [backgroundMeta]);
+    const src = getSourceImageSize(backgroundMeta);
+    return src ? getRotatedSize(src, planRotation) : null;
+  }, [backgroundMeta, planRotation]);
   const planRect = React.useMemo(
     () => resolvePlanRect(planImage, planLayout, sheetOrientation),
     [planImage, planLayout, sheetOrientation],
@@ -789,6 +845,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           next.sheetOrientation !== undefined
             ? next.sheetOrientation
             : sheetOrientationRef.current,
+        planRotation:
+          next.planRotation !== undefined
+            ? next.planRotation
+            : planRotationRef.current,
         ...next,
       };
       latestDocRef.current = fullDoc;
@@ -813,6 +873,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         sheetOrientationRef.current = next.sheetOrientation;
         setSheetOrientationState(next.sheetOrientation);
       }
+      planRotationRef.current = normalizePlanRotation(
+        fullDoc.planRotation ?? fullDoc.background?.rotation,
+      );
       const nextTimeline = editorHistoryManager.commit(project.id, floorId, fullDoc, {
         action: meta?.action ?? "Edit Plan",
         category: meta?.category ?? "system",
@@ -837,6 +900,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       setLiveDoc(null);
       latestDocRef.current = targetDoc;
       committedDocRef.current = targetDoc;
+      planRotationRef.current = normalizePlanRotation(
+        targetDoc.planRotation ?? targetDoc.background?.rotation,
+      );
       setTimeline(nextTimeline);
 
       if (targetDoc.background !== undefined) {
@@ -953,13 +1019,15 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       let updatedAreas = activeDoc.areas ?? [];
 
       if (current.width > 0 && current.height > 0) {
+        const srcSize = getSourceImageSize(current) ?? { width: current.width, height: current.height };
+        const effSize = getRotatedSize(srcSize, planRotationRef.current);
         const fromRect = resolvePlanRect(
-          { width: current.width, height: current.height },
+          effSize,
           prevLayout,
           sheetOrientation,
         );
         const toRect = resolvePlanRect(
-          { width: current.width, height: current.height },
+          effSize,
           nextLayout,
           sheetOrientation,
         );
@@ -1038,19 +1106,18 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     ) => {
       const current = backgroundMetaRef.current;
       if (!current || !current.width || !current.height) return;
+      const imageSize = getSourceImageSize(current);
+      if (!imageSize) return;
+      const effImageSize = getRotatedSize(imageSize, planRotationRef.current);
       const currentLayout = current.plan ?? DEFAULT_PLAN_LAYOUT;
-      const imageSize =
-        current.crop && current.crop.width > 0 && current.crop.height > 0
-          ? { width: current.crop.width, height: current.crop.height }
-          : { width: current.width, height: current.height };
       const auto = autoPlanRect(
-        imageSize,
+        effImageSize,
         currentLayout.fit,
         sheetOrientation,
       );
       if (auto.width <= 0 || auto.height <= 0) return;
 
-      const fromRect = opts?.fromRect ?? resolvePlanRect(imageSize, currentLayout, sheetOrientation);
+      const fromRect = opts?.fromRect ?? resolvePlanRect(effImageSize, currentLayout, sheetOrientation);
       const baseDoc = opts?.baseDoc ?? committedDocRef.current;
 
       const newScale = (toRect.width / auto.width) * 100;
@@ -1119,13 +1186,15 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       let updatedAreas = activeDoc.areas ?? [];
 
       if (current && current.width > 0 && current.height > 0) {
+        const srcSize = getSourceImageSize(current) ?? { width: current.width, height: current.height };
+        const effSize = getRotatedSize(srcSize, planRotationRef.current);
         const fromRect = resolvePlanRect(
-          { width: current.width, height: current.height },
+          effSize,
           current.plan,
           sheetOrientation,
         );
         const toRect = resolvePlanRect(
-          { width: current.width, height: current.height },
+          effSize,
           current.plan,
           next,
         );
@@ -1185,6 +1254,39 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     },
     [commit, currentDoc, floorId, project.id, sheetOrientation],
   );
+
+  const rotatePlan = React.useCallback(
+    (deltaDegrees: number) => {
+      const normalizedDelta = normalizePlanRotation(deltaDegrees);
+      if (normalizedDelta === 0) return;
+      const activeDoc = currentDoc();
+      const rotatedDoc = rotatePlanDocument(activeDoc, normalizedDelta, sheetOrientation);
+      const label =
+        normalizedDelta === 90
+          ? "Rotate Plan Right 90°"
+          : normalizedDelta === 270
+            ? "Rotate Plan Left 90°"
+            : "Rotate Plan 180°";
+      commit(rotatedDoc, {
+        action: label,
+        category: "plan",
+      });
+    },
+    [commit, currentDoc, sheetOrientation],
+  );
+
+  const resetPlanRotation = React.useCallback(() => {
+    const activeDoc = currentDoc();
+    const currentRot = normalizePlanRotation(
+      activeDoc.planRotation ?? activeDoc.background?.rotation ?? backgroundMetaRef.current?.rotation,
+    );
+    if (currentRot === 0) return;
+    const resetDoc = resetPlanDocumentRotation(activeDoc, sheetOrientation);
+    commit(resetDoc, {
+      action: "Reset Plan Rotation",
+      category: "plan",
+    });
+  }, [commit, currentDoc, sheetOrientation]);
 
   const placeFixture = React.useCallback(
     (
@@ -1445,6 +1547,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               currentFloorDoc.modelColors,
               currentFloorDoc.deletedFixtureIds,
               currentFloorDoc.sheetOrientation,
+              currentFloorDoc.planRotation,
             );
           }
         }
@@ -1938,8 +2041,12 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       if (!current) return;
       let nextPlan = current.plan ?? DEFAULT_PLAN_LAYOUT;
       if (cropRect && cropRect.width > 0 && cropRect.height > 0) {
-        const auto = autoPlanRect(
+        const effCropSize = getRotatedSize(
           { width: nextCrop.width, height: nextCrop.height },
+          planRotationRef.current,
+        );
+        const auto = autoPlanRect(
+          effCropSize,
           nextPlan.fit,
           sheetOrientation,
         );
@@ -2009,7 +2116,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       setContainerSizeState(size);
       if (!initialFitRef.current && size.width > 0 && size.height > 0) {
         initialFitRef.current = true;
-        setViewportState(fitViewport(contentSize, size));
+        setViewportState(fitViewportToUnionBounds(currentDoc(), sheetOrientation, size));
         return;
       }
       // Keep the view's aspect ratio matched to the container so the SVG
@@ -2025,15 +2132,15 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         });
       }
     },
-    [contentSize],
+    [currentDoc, sheetOrientation],
   );
 
   const fitToScreen = React.useCallback(() => {
     if (containerSize.width <= 0 || containerSize.height <= 0) {
       return;
     }
-    setViewportState(fitViewport(contentSize, containerSize));
-  }, [containerSize, contentSize]);
+    setViewportState(fitViewportToUnionBounds(currentDoc(), sheetOrientation, containerSize));
+  }, [containerSize, currentDoc, sheetOrientation]);
 
   const resetView = React.useCallback(() => {
     setViewportState(resetViewport(contentSize, containerSize));
@@ -2078,7 +2185,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   );
 
   const applyBackground = React.useCallback(
-    (url: string, meta: FloorBackground) => {
+    (url: string, meta: FloorBackground, options?: { resetRotation?: boolean }) => {
       if (backgroundUrlRef.current) {
         URL.revokeObjectURL(backgroundUrlRef.current);
       }
@@ -2088,21 +2195,30 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         meta.opacity !== undefined
           ? (meta.opacity > 1 ? meta.opacity / 100 : meta.opacity)
           : (backgroundOpacity / 100);
+      const activeDoc = currentDoc();
+      const nextRotation = options?.resetRotation
+        ? 0
+        : normalizePlanRotation(meta.rotation ?? activeDoc.planRotation);
       const nextMeta: FloorBackground = {
         ...meta,
         opacity: metaOpacity,
+        ...(nextRotation !== 0 ? { rotation: nextRotation } : {}),
       };
       setBackgroundMeta(nextMeta);
       setImportError(null);
       const container = containerSizeRef.current;
       setViewportState(
-        fitViewport(a3SheetSize(sheetOrientation), container.width > 0 ? container : DEFAULT_WORLD),
+        fitViewportToUnionBounds(
+          { ...activeDoc, background: nextMeta, planRotation: nextRotation },
+          sheetOrientation,
+          container.width > 0 ? container : DEFAULT_WORLD,
+        ),
       );
-      const activeDoc = currentDoc();
       commit(
         {
           ...activeDoc,
           background: nextMeta,
+          planRotation: nextRotation,
         },
         {
           action: "Import Floor Plan",
@@ -2135,6 +2251,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             plan: { ...DEFAULT_PLAN_LAYOUT },
             ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
           },
+          { resetRotation: true },
         );
       } catch (error) {
         URL.revokeObjectURL(url);
@@ -2171,6 +2288,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             plan: { ...DEFAULT_PLAN_LAYOUT },
             ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
           },
+          { resetRotation: true },
         );
       } catch (error) {
         setImportError(
@@ -2231,6 +2349,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               plan: { ...DEFAULT_PLAN_LAYOUT },
               ...(cloudResult?.storagePath ? { storagePath: cloudResult.storagePath } : {}),
             },
+            { resetRotation: true },
           );
         }
 
@@ -2389,11 +2508,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     areas: AreaShape[];
     meta: FloorBackground | null;
     modelColors?: ModelColorMap;
+    planRotation?: PlanRotation;
   }>({
     fixtures: initialFixtures,
     areas: initialAreas ?? [],
     meta: initialBackground ?? null,
     modelColors: initialModelColors,
+    planRotation: resolvedInitialPlanRotation,
   });
 
   const latestStateRef = React.useRef<{
@@ -2401,11 +2522,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     areas: AreaShape[];
     meta: FloorBackground | null;
     modelColors?: ModelColorMap;
+    planRotation?: PlanRotation;
   }>({
     fixtures: initialFixtures,
     areas: initialAreas ?? [],
     meta: initialBackground ?? null,
     modelColors: initialModelColors,
+    planRotation: resolvedInitialPlanRotation,
   });
 
   React.useEffect(() => {
@@ -2414,8 +2537,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       areas: doc.areas ?? [],
       meta: backgroundMeta,
       modelColors: doc.modelColors,
+      planRotation,
     };
-  }, [doc.fixtures, doc.areas, doc.modelColors, backgroundMeta]);
+  }, [doc.fixtures, doc.areas, doc.modelColors, backgroundMeta, planRotation]);
 
   const flushSave = React.useCallback(
     (explicitDoc?: EditorDoc): void => {
@@ -2429,6 +2553,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       const modelColors = docToPersist.modelColors;
       const deletedFixtureIds = docToPersist.deletedFixtureIds;
       const orientation = docToPersist.sheetOrientation;
+      const rotationToPersist = normalizePlanRotation(docToPersist.planRotation ?? meta?.rotation);
 
       const saved = lastSavedRef.current;
       if (!explicitDoc && isDocStateUnchanged(docToPersist, meta, saved)) {
@@ -2444,7 +2569,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         const index = floors.findIndex((floor) => floor.id === floorId);
         const nextFloor =
           index >= 0
-            ? persistFloor(floors[index], fixtures, areas, meta, modelColors, deletedFixtureIds, orientation)
+            ? persistFloor(floors[index], fixtures, areas, meta, modelColors, deletedFixtureIds, orientation, rotationToPersist)
             : persistFloor(
               { id: floorId, name: floorName, fixtures: [], areas: [] },
               fixtures,
@@ -2453,6 +2578,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               modelColors,
               deletedFixtureIds,
               orientation,
+              rotationToPersist,
             );
         const nextFloors = [...floors];
         nextFloors[index >= 0 ? index : nextFloors.length] = nextFloor;
@@ -2462,7 +2588,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           floors: nextFloors,
         };
       });
-      lastSavedRef.current = { fixtures, areas, meta, modelColors };
+      lastSavedRef.current = { fixtures, areas, meta, modelColors, planRotation: rotationToPersist };
       if (isCloudConfigured()) {
         setSaveStatus("pending_sync");
         void (async () => {
@@ -2592,6 +2718,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     const incomingModelColors = currentFloor.modelColors ?? {};
     const incomingOrientation = normalizeSheetOrientation(currentFloor.sheetOrientation);
     const incomingBackground = currentFloor.background ?? null;
+    const incomingPlanRotation = normalizePlanRotation(
+      currentFloor.rotation ?? incomingBackground?.rotation,
+    );
 
     lastHydratedProjectTimeRef.current = projTime;
     lastSavedRef.current = {
@@ -2599,6 +2728,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       areas: incomingAreas,
       meta: incomingBackground,
       modelColors: incomingModelColors,
+      planRotation: incomingPlanRotation,
     };
 
     const baseExternal = committedDocRef.current;
@@ -2608,6 +2738,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       areas: incomingAreas,
       modelColors: incomingModelColors,
       sheetOrientation: incomingOrientation,
+      planRotation: incomingPlanRotation,
       background: incomingBackground ?? baseExternal.background,
     });
     if (synced) {
@@ -2831,6 +2962,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
     sheetOrientation,
     setSheetOrientation,
+    planRotation,
+    rotatePlan,
+    resetPlanRotation,
     sheetSize: contentSize,
     planRect,
     planSelected,

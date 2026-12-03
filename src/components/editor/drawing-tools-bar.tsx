@@ -45,6 +45,7 @@ import {
   Radius,
   Redo2Icon,
   RotateCcwIcon,
+  RotateCwIcon,
   SquareIcon,
   SunIcon,
   Trash2Icon,
@@ -75,6 +76,9 @@ export function DrawingToolsBar({
   const {
     planLocked,
     togglePlanLock,
+    planRotation = 0,
+    rotatePlan,
+    resetPlanRotation,
     tool,
     setTool,
     drawingDisplayMode,
@@ -409,6 +413,83 @@ export function DrawingToolsBar({
               </TooltipContent>
             </Tooltip>
           )}
+
+          <div
+            className="flex items-center gap-0.5 pl-1 ml-0.5 border-l border-border/50"
+            role="group"
+            aria-label="Plan rotation controls"
+          >
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  disabled={!rotatePlan}
+                  onClick={() => rotatePlan?.(-90)}
+                  title="Rotate Left 90°"
+                  aria-label="Rotate Left 90°"
+                  data-testid="plan-rotate-left-btn"
+                  className="size-7 p-0 text-muted-foreground hover:text-foreground"
+                >
+                  <RotateCcwIcon className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" sideOffset={6}>
+                Rotate Left 90°
+              </TooltipContent>
+            </Tooltip>
+
+            <span
+              data-testid="plan-rotation-display"
+              className="min-w-[30px] text-center font-mono text-[10px] font-medium tabular-nums text-muted-foreground select-none"
+              title={`Current plan rotation: ${planRotation}°`}
+            >
+              {planRotation}°
+            </span>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  disabled={!rotatePlan}
+                  onClick={() => rotatePlan?.(90)}
+                  title="Rotate Right 90°"
+                  aria-label="Rotate Right 90°"
+                  data-testid="plan-rotate-right-btn"
+                  className="size-7 p-0 text-muted-foreground hover:text-foreground"
+                >
+                  <RotateCwIcon className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" sideOffset={6}>
+                Rotate Right 90°
+              </TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={!resetPlanRotation || planRotation === 0}
+                  onClick={() => resetPlanRotation?.()}
+                  title="Reset Rotation"
+                  aria-label="Reset Rotation"
+                  data-testid="plan-rotate-reset-btn"
+                  className="h-7 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                >
+                  Reset Rotation
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" sideOffset={6}>
+                Reset Rotation (0°)
+              </TooltipContent>
+            </Tooltip>
+          </div>
         </div>
 
         {/* ── 3. Drawing Tools: Rectangle / Polygon / Circle / Line ─────────── */}

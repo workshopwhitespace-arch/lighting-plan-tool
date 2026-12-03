@@ -227,9 +227,9 @@ describe("PDF Fixture Legend Wattage & Fixture Vector Symbols", () => {
     const result = await exportToPdf(testProject, libraryMap, drawingExportOptions);
     expect(result.success).toBe(true);
 
-    // 3 placed fixtures on the plan -> 3 solid plan dots (r=1.6mm, style="F")
+    // 3 placed fixtures on the plan -> 3 solid plan dots (r=1.4mm matching PPTX, style="F")
     const planDots = recordedPdfCircles.filter(
-      (c) => c.style === "F" && Math.abs(c.r - 1.6) < 0.01,
+      (c) => c.style === "F" && Math.abs(c.r - 1.4) < 0.01,
     );
     expect(planDots.length).toBe(3);
     expect(planDots[0].fillRgb).toEqual([245, 158, 11]); // #F59E0B (fx-1)
@@ -249,7 +249,7 @@ describe("PDF Fixture Legend Wattage & Fixture Vector Symbols", () => {
     expect(result.success).toBe(true);
 
     const planDots = recordedPdfCircles.filter(
-      (c) => c.style === "F" && Math.abs(c.r - 1.6) < 0.01,
+      (c) => c.style === "F" && Math.abs(c.r - 1.4) < 0.01,
     );
     expect(planDots.length).toBe(3);
 

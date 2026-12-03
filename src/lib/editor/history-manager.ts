@@ -104,6 +104,9 @@ export function cloneEditorDocSnapshot(doc: EditorDoc): EditorDoc {
     ...(doc.sheetOrientation !== undefined
       ? { sheetOrientation: doc.sheetOrientation }
       : {}),
+    ...(doc.planRotation !== undefined
+      ? { planRotation: doc.planRotation }
+      : {}),
   };
 }
 
@@ -126,6 +129,7 @@ export function areEditorDocsEqual(a: EditorDoc, b: EditorDoc): boolean {
   if (Object.is(a, b)) return true;
   if (a.backgroundOpacity !== b.backgroundOpacity) return false;
   if (a.sheetOrientation !== b.sheetOrientation) return false;
+  if ((a.planRotation ?? 0) !== (b.planRotation ?? 0)) return false;
   if (a.fixtures.length !== b.fixtures.length) return false;
 
   const areasA = a.areas ?? [];

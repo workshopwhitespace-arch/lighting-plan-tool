@@ -10,10 +10,15 @@ import {
 import { getRectangleRadii, getPolygonRadii, getPolygonSegments } from "@/lib/editor/corner-radius";
 import {
   DEFAULT_PLAN_LAYOUT,
+  MM_PER_PLAN_UNIT,
   normalizeSheetOrientation,
   resolveExportDrawing,
   isPlanInsideSheet,
 } from "@/lib/editor/sheet";
+import {
+  getCompletePlanBounds,
+  normalizePlanRotation,
+} from "@/lib/editor/plan-rotation";
 import {
   buildExportFilename,
   type ExportOptions,
@@ -430,35 +435,70 @@ export async function exportToPowerPoint(
           height: pageHeight - 38,
         };
 
+        const floorOrientation = normalizeSheetOrientation(floor.sheetOrientation);
+        const floorRotation = normalizePlanRotation(floor.rotation ?? floor.background?.rotation);
         const raster = await loadFloorDrawingRaster(floor, renderContext);
         const geometry = resolveExportDrawing(
           raster ? { width: raster.width, height: raster.height } : null,
           floor.background?.plan ?? DEFAULT_PLAN_LAYOUT,
-          normalizeSheetOrientation(floor.sheetOrientation),
+          floorOrientation,
         );
         const contentSize = geometry.worldSize;
 
         let fit: { x: number; y: number; width: number; height: number; scale: number };
+        let sheetOriginX = 0;
+        let sheetOriginY = 0;
+        let overflowFitted = false;
         if (geometry.usesSheet) {
-          const sheetScale = Math.min(
-            pageWidth / geometry.worldSize.width,
-            pageHeight / geometry.worldSize.height,
-          );
-          fit = {
-            scale: sheetScale,
-            x: (pageWidth - geometry.worldSize.width * sheetScale) / 2,
-            y: (pageHeight - geometry.worldSize.height * sheetScale) / 2,
-            width: geometry.worldSize.width * sheetScale,
-            height: geometry.worldSize.height * sheetScale,
-          };
+          const completeBounds =
+            floorRotation !== 0
+              ? getCompletePlanBounds(
+                  {
+                    fixtures: floor.fixtures ?? [],
+                    areas: floor.areas ?? [],
+                    background: floor.background ?? null,
+                    planRotation: floorRotation,
+                    sheetOrientation: floorOrientation,
+                  },
+                  floorOrientation,
+                )
+              : null;
+          const rotatedOverflowsSheet =
+            completeBounds !== null &&
+            (completeBounds.x < -0.5 ||
+              completeBounds.y < -0.5 ||
+              completeBounds.x + completeBounds.width > geometry.worldSize.width + 0.5 ||
+              completeBounds.y + completeBounds.height > geometry.worldSize.height + 0.5);
+
+          if (rotatedOverflowsSheet && completeBounds) {
+            fit = aspectFit(
+              { width: completeBounds.width, height: completeBounds.height },
+              { x: 0, y: 0, width: pageWidth, height: pageHeight },
+            );
+            sheetOriginX = completeBounds.x;
+            sheetOriginY = completeBounds.y;
+            overflowFitted = true;
+          } else {
+            const sheetScale = Math.min(
+              pageWidth / geometry.worldSize.width,
+              pageHeight / geometry.worldSize.height,
+            );
+            fit = {
+              scale: sheetScale,
+              x: (pageWidth - geometry.worldSize.width * sheetScale) / 2,
+              y: (pageHeight - geometry.worldSize.height * sheetScale) / 2,
+              width: geometry.worldSize.width * sheetScale,
+              height: geometry.worldSize.height * sheetScale,
+            };
+          }
         } else {
           fit = aspectFit(contentSize, drawBox);
         }
 
         const planRect = geometry.imageRect;
         const crop = floor.background?.crop;
-        const cropX = geometry.usesSheet || !crop ? 0 : crop.x;
-        const cropY = geometry.usesSheet || !crop ? 0 : crop.y;
+        const cropX = geometry.usesSheet ? sheetOriginX : crop ? crop.x : 0;
+        const cropY = geometry.usesSheet ? sheetOriginY : crop ? crop.y : 0;
 
         if (
           planRect &&
@@ -482,8 +522,8 @@ export async function exportToPowerPoint(
             underlayDataUrl = await applyOpacityToImage(raster.dataUrl, clampedOpacity);
           }
 
-          const imageX = fit.x + planRect.x * fit.scale;
-          const imageY = fit.y + planRect.y * fit.scale;
+          const imageX = fit.x + (planRect.x - cropX) * fit.scale;
+          const imageY = fit.y + (planRect.y - cropY) * fit.scale;
           const imageW = planRect.width * fit.scale;
           const imageH = planRect.height * fit.scale;
 
@@ -684,6 +724,9 @@ export async function exportToPowerPoint(
               align,
               valign: "top",
               margin: 0,
+              ...(area.rotation
+                ? { rotate: ((area.rotation % 360) + 360) % 360 }
+                : {}),
             });
           } else if (area.type === "polygon" && area.points && area.points.length >= 3) {
             const areaPoints = area.points;
@@ -762,7 +805,8 @@ export async function exportToPowerPoint(
           const fx = fit.x + (f.x - cropX) * fit.scale;
           const fy = fit.y + (f.y - cropY) * fit.scale;
           const hex = cleanHex(f.color, "F59E0B");
-          const dotRadius = baseDotRadius * (f.scale ?? 1.0);
+          const pageScaleFactor = overflowFitted ? fit.scale / MM_PER_PLAN_UNIT : 1.0;
+          const dotRadius = baseDotRadius * pageScaleFactor * (f.scale ?? 1.0);
           const dotDiameter = dotRadius * 2;
 
           drawingSlide.addShape(pptx.ShapeType.ellipse, {

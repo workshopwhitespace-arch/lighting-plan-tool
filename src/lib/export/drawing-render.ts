@@ -1,6 +1,8 @@
 import { getDrawing } from "@/lib/editor/idb";
 import { loadFloorDrawing } from "@/lib/editor/drawing-loader";
 import type { Floor, FloorBackground } from "@/lib/projects";
+import type { PlanRotation } from "@/lib/editor/types";
+import { getRotatedSize, normalizePlanRotation } from "@/lib/editor/plan-rotation";
 import { DEFAULT_WORLD, type Size } from "@/lib/editor/geometry";
 import { type ExportQuality, PDF_QUALITY_PRESETS } from "@/lib/export/types";
 
@@ -95,6 +97,7 @@ export async function processDrawingRaster(
   raster: RasterDrawingData,
   background?: FloorBackground,
   quality: ExportQuality = "balanced",
+  planRotation?: PlanRotation,
 ): Promise<RasterDrawingData> {
   if (!background) {
     return raster;
@@ -103,21 +106,25 @@ export async function processDrawingRaster(
   const config = PDF_QUALITY_PRESETS[quality] ?? PDF_QUALITY_PRESETS.balanced;
   const isBw = background.displayMode === "bw";
   const crop = background.crop;
+  const rotation = normalizePlanRotation(planRotation ?? background.rotation);
   const isOriginalPng = raster.dataUrl.startsWith("data:image/png");
 
   // Fallback for non-DOM / test environments
   if (typeof document === "undefined" || typeof Image === "undefined") {
+    const croppedW = crop ? crop.width : raster.width;
+    const croppedH = crop ? crop.height : raster.height;
+    const rotated = getRotatedSize({ width: croppedW, height: croppedH }, rotation);
     return {
       dataUrl: raster.dataUrl,
-      width: crop ? crop.width : raster.width,
-      height: crop ? crop.height : raster.height,
+      width: rotated.width,
+      height: rotated.height,
     };
   }
 
   const needsResize =
     raster.width > config.maxDrawingDimension || raster.height > config.maxDrawingDimension;
-  // If no crop, not B&W, not PNG, and already within target dimension, return as-is
-  if (!crop && !isBw && !isOriginalPng && !needsResize) {
+  // If no crop, no rotation, not B&W, not PNG, and already within target dimension, return as-is
+  if (!crop && rotation === 0 && !isBw && !isOriginalPng && !needsResize) {
     return raster;
   }
 
@@ -228,15 +235,40 @@ export async function processDrawingRaster(
     ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
   }
 
+  // Apply plan rotation (0 / 90 / 180 / 270 deg CW) once at rasterization time
+  let finalCanvas: HTMLCanvasElement = canvas;
+  let finalOutW = outW;
+  let finalOutH = outH;
+  if (rotation !== 0) {
+    const rotCanvas = document.createElement("canvas");
+    const swap = rotation === 90 || rotation === 270;
+    rotCanvas.width = swap ? canvas.height : canvas.width;
+    rotCanvas.height = swap ? canvas.width : canvas.height;
+    const rotCtx = rotCanvas.getContext("2d");
+    if (rotCtx) {
+      if (!hasAlpha) {
+        rotCtx.fillStyle = "#FFFFFF";
+        rotCtx.fillRect(0, 0, rotCanvas.width, rotCanvas.height);
+      }
+      rotCtx.translate(rotCanvas.width / 2, rotCanvas.height / 2);
+      rotCtx.rotate((rotation * Math.PI) / 180);
+      rotCtx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+      finalCanvas = rotCanvas;
+      const rotatedOut = getRotatedSize({ width: outW, height: outH }, rotation);
+      finalOutW = rotatedOut.width;
+      finalOutH = rotatedOut.height;
+    }
+  }
+
   // Use JPEG for opaque underlays (5-10x smaller payload, fast native DCTDecode in PDF)
   // Preserve PNG only if genuine alpha transparency exists
   const exportMime = hasAlpha ? "image/png" : "image/jpeg";
-  const dataUrl = canvas.toDataURL(exportMime, config.drawingJpegQuality);
+  const dataUrl = finalCanvas.toDataURL(exportMime, config.drawingJpegQuality);
 
   return {
     dataUrl,
-    width: outW,
-    height: outH,
+    width: finalOutW,
+    height: finalOutH,
   };
 }
 
@@ -350,7 +382,8 @@ export async function loadFloorDrawingRaster(
     );
     return null;
   }
-  const cacheKey = `${bg.storagePath || floor.id}__p${bg.page || 1}__c${bg.crop ? `${bg.crop.x},${bg.crop.y},${bg.crop.width},${bg.crop.height}` : "none"}__m${bg.displayMode || "default"}__g${bg.grayscaleIntensity ?? 100}__q${quality}`;
+  const floorRotation = normalizePlanRotation(floor.rotation ?? bg.rotation);
+  const cacheKey = `${bg.storagePath || floor.id}__p${bg.page || 1}__c${bg.crop ? `${bg.crop.x},${bg.crop.y},${bg.crop.width},${bg.crop.height}` : "none"}__r${floorRotation}__m${bg.displayMode || "default"}__g${bg.grayscaleIntensity ?? 100}__q${quality}`;
 
   if (context?.rasterCache.has(cacheKey)) {
     return context.rasterCache.get(cacheKey)!;
@@ -376,8 +409,13 @@ export async function loadFloorDrawingRaster(
     };
   }
 
-  // Apply non-destructive crop, B&W filtering, and quality-tuned compression
-  const finalRaster = await processDrawingRaster(rawRaster, floor.background, quality);
+  // Apply non-destructive crop, plan rotation, B&W filtering, and quality-tuned compression
+  const finalRaster = await processDrawingRaster(
+    rawRaster,
+    floor.background,
+    quality,
+    floorRotation,
+  );
 
   if (context) {
     context.rasterCache.set(cacheKey, finalRaster);
