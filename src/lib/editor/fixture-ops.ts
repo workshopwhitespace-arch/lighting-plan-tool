@@ -492,7 +492,7 @@ export function alignFixtures(
     return { ...fixture, x: nextX, y: nextY };
   });
 
-  return changed ? { fixtures } : doc;
+  return changed ? { ...doc, fixtures } : doc;
 }
 
 /**
@@ -552,7 +552,7 @@ export function distributeFixtures(
       return { ...fixture, x: nextX };
     });
 
-    return changed ? { fixtures } : doc;
+    return changed ? { ...doc, fixtures } : doc;
   } else {
     // Sort by y ascending, breaking ties by x and id
     const sorted = [...targets].sort(
@@ -587,7 +587,7 @@ export function distributeFixtures(
       return { ...fixture, y: nextY };
     });
 
-    return changed ? { fixtures } : doc;
+    return changed ? { ...doc, fixtures } : doc;
   }
 }
 

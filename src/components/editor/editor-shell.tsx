@@ -140,11 +140,11 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
       ? (savedOpacity <= 1 ? Math.round(savedOpacity * 100) : Math.round(savedOpacity))
       : 100;
 
-  const [prevFloorId, setPrevFloorId] = React.useState(floor.id);
+  const [prevFloorId, setPrevFloorId] = React.useState(currentFloor.id);
   const [backgroundOpacity, setBackgroundOpacity] = React.useState(initialOpacity);
 
-  if (prevFloorId !== floor.id) {
-    setPrevFloorId(floor.id);
+  if (prevFloorId !== currentFloor.id) {
+    setPrevFloorId(currentFloor.id);
     setBackgroundOpacity(initialOpacity);
   }
 
@@ -154,32 +154,8 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
       if (editor.setBackgroundOpacity) {
         editor.setBackgroundOpacity(newOpacity);
       }
-      const normalized = newOpacity > 1 ? newOpacity / 100 : newOpacity;
-      updateProject(project.id, (current) => {
-        const floors = current.floors ?? [];
-        const index = floors.findIndex((f) => f.id === floor.id);
-        if (index < 0) return current;
-        const currentFloor = floors[index];
-        const nextBg = currentFloor.background
-          ? {
-            ...currentFloor.background,
-            opacity: normalized,
-          }
-          : undefined;
-        const nextFloors = [...floors];
-        nextFloors[index] = {
-          ...currentFloor,
-          background: nextBg,
-          backgroundOpacity: normalized,
-        };
-        return {
-          ...current,
-          updatedAt: new Date().toISOString(),
-          floors: nextFloors,
-        };
-      });
     },
-    [editor, floor.id, project.id],
+    [editor],
   );
   const [activeAreaColor, setActiveAreaColor] = React.useState<string>(
     DEFAULT_PALETTE_COLOR.hex,
@@ -204,16 +180,16 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
   const activeEntry = editor.activeTypeId
     ? getCatalogEntry(editor.activeTypeId) ?? null
     : null;
-  const floors = project.floors ?? [];
+  const floors = currentProject.floors ?? [];
 
   const handleAddFloor = () => {
-    const nextNumber = floors.length + 1;
-    const newFloor = buildFloor(`Floor ${nextNumber}`);
-    updateProject(project.id, (current) => ({
+    editor.flushAutosave();
+    const newFloor = buildFloor(`Floor ${floors.length + 1}`);
+    updateProject(currentProject.id, (current) => ({
       ...current,
       floors: [...(current.floors ?? []), newFloor],
     }));
-    router.push(`/projects/${project.id}/floors/${newFloor.id}`);
+    router.push(`/projects/${currentProject.id}/floors/${newFloor.id}`);
   };
 
   return (
@@ -232,15 +208,16 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           </Button>
 
           <span className="max-w-20 sm:max-w-32 lg:max-w-36 xl:max-w-48 truncate font-semibold">
-            {project.name}
+            {currentProject.name}
           </span>
           <span className="text-muted-foreground">/</span>
           {floors.length > 1 ? (
             <Select
-              value={floor.id}
+              value={currentFloor.id}
               onValueChange={(value) => {
+                if (!value || value === currentFloor.id) return;
                 editor.flushAutosave();
-                router.push(`/projects/${project.id}/floors/${value}`);
+                router.push(`/projects/${currentProject.id}/floors/${value}`);
               }}
             >
               <SelectTrigger
@@ -263,7 +240,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
               </SelectContent>
             </Select>
           ) : (
-            <span className="text-xs font-medium text-foreground truncate max-w-20 sm:max-w-none">{floor.name}</span>
+            <span className="text-xs font-medium text-foreground truncate max-w-20 sm:max-w-none">{currentFloor.name}</span>
           )}
 
           {/* Floor actions: Rename, Add Floor, Delete Floor */}
@@ -274,7 +251,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
               variant="ghost"
               onClick={() => setRenameFloorOpen(true)}
               title="Rename this floor"
-              aria-label={floor.name ? `Rename floor ${floor.name}` : "Rename floor"}
+              aria-label={currentFloor.name ? `Rename floor ${currentFloor.name}` : "Rename floor"}
             >
               <PencilIcon className="size-3" aria-hidden />
             </Button>
@@ -298,7 +275,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
                   ? "Cannot delete the only remaining floor"
                   : "Delete this floor"
               }
-              aria-label={floor.name ? `Delete floor ${floor.name}` : "Delete floor"}
+              aria-label={currentFloor.name ? `Delete floor ${currentFloor.name}` : "Delete floor"}
               className={
                 floors.length <= 1
                   ? "text-muted-foreground/50 hover:bg-transparent cursor-not-allowed"
@@ -347,7 +324,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
 
           <ExportCenterDialog
             project={liveProject}
-            defaultFloorId={floor.id}
+            defaultFloorId={currentFloor.id}
             trigger={
               <Button
                 size="sm"
@@ -383,13 +360,13 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
       {/* Dialogs for Floor Lifecycle */}
       <RenameFloorDialog
         project={currentProject}
-        floor={floor}
+        floor={currentFloor}
         open={renameFloorOpen}
         onOpenChange={setRenameFloorOpen}
       />
       <DeleteFloorDialog
         project={currentProject}
-        floor={floor}
+        floor={currentFloor}
         open={deleteFloorOpen}
         onOpenChange={setDeleteFloorOpen}
       />
@@ -471,7 +448,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
 
           <PlanCanvas
             editor={editor}
-            floorName={floor.name}
+            floorName={currentFloor.name}
             activeEntry={activeEntry}
             backgroundOpacity={backgroundOpacity}
             activeAreaColor={activeAreaColor}
@@ -490,7 +467,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           <div className="w-60 lg:w-72">
             <PropertiesPanel
               editor={editor}
-              floorName={floor.name}
+              floorName={currentFloor.name}
               projectName={currentProject.name}
               project={currentProject}
               onClose={() => setRightSidebarOpen(false)}
@@ -530,7 +507,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           <div className="flex-1 overflow-y-auto p-2">
             <PropertiesPanel
               editor={editor}
-              floorName={floor.name}
+              floorName={currentFloor.name}
               projectName={currentProject.name}
               project={currentProject}
               onClose={() => setMobilePropertiesOpen(false)}

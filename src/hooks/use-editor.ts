@@ -58,6 +58,7 @@ import {
 } from "@/lib/editor/fixture-ops";
 import {
   areEditorDocsEqual,
+  buildScopeKey,
   canRedoTimeline,
   canUndoTimeline,
   cloneEditorDocSnapshot,
@@ -372,11 +373,22 @@ function isSameBackground(
     a.storagePath === b.storagePath &&
     a.kind === b.kind &&
     a.name === b.name &&
+    a.mime === b.mime &&
     a.sizeBytes === b.sizeBytes &&
     a.width === b.width &&
     a.height === b.height &&
+    a.pageCount === b.pageCount &&
     a.page === b.page &&
-    a.importedAt === b.importedAt
+    a.importedAt === b.importedAt &&
+    a.displayMode === b.displayMode &&
+    a.grayscaleIntensity === b.grayscaleIntensity &&
+    Boolean(a.whiteBackground) === Boolean(b.whiteBackground) &&
+    a.opacity === b.opacity &&
+    Boolean(a.locked) === Boolean(b.locked) &&
+    normalizePlanRotation(a.rotation) === normalizePlanRotation(b.rotation) &&
+    JSON.stringify(a.crop ?? null) === JSON.stringify(b.crop ?? null) &&
+    JSON.stringify(a.plan ?? null) === JSON.stringify(b.plan ?? null) &&
+    JSON.stringify(a.calibration ?? null) === JSON.stringify(b.calibration ?? null)
   );
 }
 
@@ -410,12 +422,20 @@ function isDocStateUnchanged(
     meta: FloorBackground | null;
     modelColors?: ModelColorMap;
     planRotation?: PlanRotation;
+    sheetOrientation?: SheetOrientation;
+    deletedFixtureIds?: string[];
   },
 ): boolean {
   if (doc.fixtures !== saved.fixtures) {
     return false;
   }
   if (normalizePlanRotation(doc.planRotation) !== normalizePlanRotation(saved.planRotation)) {
+    return false;
+  }
+  if (
+    saved.sheetOrientation !== undefined &&
+    normalizeSheetOrientation(doc.sheetOrientation) !== normalizeSheetOrientation(saved.sheetOrientation)
+  ) {
     return false;
   }
   const docAreas = doc.areas;
@@ -439,6 +459,11 @@ function isDocStateUnchanged(
     ((!docColors || Object.keys(docColors).length === 0) &&
       (!savedColors || Object.keys(savedColors).length === 0));
   if (!colorsEqual) {
+    return false;
+  }
+  const docDel = doc.deletedFixtureIds ?? [];
+  const savedDel = saved.deletedFixtureIds ?? [];
+  if (docDel !== savedDel && (docDel.length !== savedDel.length || docDel.some((id, idx) => id !== savedDel[idx]))) {
     return false;
   }
   return true;
@@ -529,14 +554,30 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     projectFloorsRef.current = project.floors ?? [];
   }, [project.floors]);
 
-  const [backgroundOpacity, setBackgroundOpacityState] = React.useState<number>(initialOpacity);
+  const activeScopeRef = React.useRef({
+    projectId: project.id,
+    floorId,
+    floorName,
+  });
+  const wasFloorPresentRef = React.useRef(
+    Boolean(project.floors?.some((f) => f.id === floorId)),
+  );
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const syncWaitSeqRef = React.useRef(0);
+  const autosaveTimersRef = React.useRef<{ markUnsaved?: number; saveTimer?: number }>({});
 
-  const [timeline, setTimeline] = React.useState<HistoryTimelineState<EditorDoc>>(() => {
-    const floorDeleted = project?.floors?.find((f) => f.id === floorId)?.deletedFixtureIds ?? [];
+  const buildInitialDocFromOptions = React.useCallback((): EditorDoc => {
+    const floorDeleted = project.floors?.find((f) => f.id === floorId)?.deletedFixtureIds ?? [];
     const mergedDeleted = new Set([...(initialDeletedFixtureIds ?? []), ...floorDeleted]);
     const cleanFixtures = initialFixtures.filter((f) => !mergedDeleted.has(f.id));
     const initialOrientation = normalizeSheetOrientation(initialSheetOrientation);
-    const initialDoc: EditorDoc = {
+    return {
       fixtures: cleanFixtures,
       areas: initialAreas ?? [],
       modelColors: resolveFloorModelColors({
@@ -549,6 +590,23 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       sheetOrientation: initialOrientation,
       planRotation: resolvedInitialPlanRotation,
     };
+  }, [
+    floorId,
+    initialAreas,
+    initialBackground,
+    initialDeletedFixtureIds,
+    initialFixtures,
+    initialModelColors,
+    initialOpacity,
+    initialSheetOrientation,
+    project.floors,
+    resolvedInitialPlanRotation,
+  ]);
+
+  const [backgroundOpacity, setBackgroundOpacityState] = React.useState<number>(initialOpacity);
+
+  const [timeline, setTimeline] = React.useState<HistoryTimelineState<EditorDoc>>(() => {
+    const initialDoc = buildInitialDocFromOptions();
     editorHistoryManager.pruneOtherProjects(project.id);
     const existing = editorHistoryManager.getTimeline(project.id, floorId, initialDoc);
     if (!areEditorDocsEqual(getCurrentHistoryEntry(existing).snapshot, initialDoc)) {
@@ -646,6 +704,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       if (!mounted) return;
       if (isAuth) {
         setSaveMode("cloud");
+        if (saveStatusRef.current === "unsaved" || saveStatusRef.current === "saving") {
+          return;
+        }
         const syncStatus = getProjectSyncStatus(project.id);
         const pending = getPendingSyncProjectIds();
         if (syncStatus.status === "error") {
@@ -661,7 +722,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       } else {
         setSaveMode("local");
         setSaveError(null);
-        setSaveStatus("saved");
+        if (saveStatusRef.current !== "unsaved" && saveStatusRef.current !== "saving") {
+          setSaveStatus("saved");
+        }
       }
     });
 
@@ -678,8 +741,15 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   /* ── Derived ─────────────────────────────────────────────────────────── */
 
-  const doc = liveDoc ?? docState;
-  const quantities = React.useMemo(() => computeQuantities(docState), [docState]);
+  const isScopeMismatch = timeline.scopeKey !== buildScopeKey(project.id, floorId);
+  const doc = React.useMemo(
+    () => (isScopeMismatch ? buildInitialDocFromOptions() : (liveDoc ?? docState)),
+    [isScopeMismatch, buildInitialDocFromOptions, liveDoc, docState],
+  );
+  const quantities = React.useMemo(
+    () => computeQuantities(isScopeMismatch ? doc : docState),
+    [isScopeMismatch, doc, docState],
+  );
   const selectedFixtures = React.useMemo(() => {
     if (selection.length === 0) {
       return [];
@@ -733,39 +803,6 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         return [point];
       }
       return [...current, point];
-    });
-  }, []);
-
-  const applyCalibration = React.useCallback(
-    (value: number, unit: import("@/lib/editor/sheet").DistanceUnit): boolean => {
-      if (calibrationPoints.length !== 2) {
-        return false;
-      }
-      const result = createCalibration(
-        calibrationPoints[0],
-        calibrationPoints[1],
-        value,
-        unit,
-      );
-      if (!result) {
-        return false;
-      }
-      setBackgroundMeta((current) => (current ? { ...current, calibration: result } : current));
-      setCalibrating(false);
-      setCalibrationPoints([]);
-      return true;
-    },
-    [calibrationPoints],
-  );
-
-  const clearCalibration = React.useCallback(() => {
-    setBackgroundMeta((current) => {
-      if (!current) {
-        return current;
-      }
-      const next = { ...current };
-      delete next.calibration;
-      return next;
     });
   }, []);
 
@@ -835,6 +872,12 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   const commit = React.useCallback(
     (next: EditorDoc, meta?: Partial<CommitHistoryMeta>) => {
+      if (
+        activeScopeRef.current.projectId !== project.id ||
+        activeScopeRef.current.floorId !== floorId
+      ) {
+        return;
+      }
       const fullDoc: EditorDoc = {
         background: next.background !== undefined ? next.background : backgroundMetaRef.current,
         backgroundOpacity:
@@ -890,6 +933,60 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     },
     [floorId, project.id],
   );
+
+  const applyCalibration = React.useCallback(
+    (value: number, unit: import("@/lib/editor/sheet").DistanceUnit): boolean => {
+      if (calibrationPoints.length !== 2) {
+        return false;
+      }
+      const result = createCalibration(
+        calibrationPoints[0],
+        calibrationPoints[1],
+        value,
+        unit,
+      );
+      if (!result) {
+        return false;
+      }
+      const current = backgroundMetaRef.current;
+      if (current) {
+        const nextMeta: FloorBackground = { ...current, calibration: result };
+        backgroundMetaRef.current = nextMeta;
+        setBackgroundMeta(nextMeta);
+        const activeDoc = currentDoc();
+        commit(
+          {
+            ...activeDoc,
+            background: nextMeta,
+          },
+          { action: "Calibrate Floor Plan Scale", category: "plan" },
+        );
+      }
+      setCalibrating(false);
+      setCalibrationPoints([]);
+      return true;
+    },
+    [calibrationPoints, commit, currentDoc],
+  );
+
+  const clearCalibration = React.useCallback(() => {
+    const current = backgroundMetaRef.current;
+    if (!current || !current.calibration) {
+      return;
+    }
+    const nextMeta: FloorBackground = { ...current };
+    delete nextMeta.calibration;
+    backgroundMetaRef.current = nextMeta;
+    setBackgroundMeta(nextMeta);
+    const activeDoc = currentDoc();
+    commit(
+      {
+        ...activeDoc,
+        background: nextMeta,
+      },
+      { action: "Clear Floor Plan Calibration", category: "plan" },
+    );
+  }, [commit, currentDoc]);
 
   const restoreTimelineState = React.useCallback(
     (nextTimeline: HistoryTimelineState<EditorDoc> | null) => {
@@ -1241,18 +1338,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         },
         { action: "Change Sheet Orientation", category: "plan" },
       );
-      updateProject(project.id, (currentProj) => {
-        const floors = currentProj.floors ?? [];
-        const index = floors.findIndex((floor) => floor.id === floorId);
-        if (index < 0) {
-          return currentProj;
-        }
-        const nextFloors = [...floors];
-        nextFloors[index] = { ...floors[index], sheetOrientation: next };
-        return { ...currentProj, updatedAt: new Date().toISOString(), floors: nextFloors };
-      });
     },
-    [commit, currentDoc, floorId, project.id, sheetOrientation],
+    [commit, currentDoc, sheetOrientation],
   );
 
   const rotatePlan = React.useCallback(
@@ -1529,7 +1616,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       const nowTime = new Date(nowIso).getTime();
       lastHydratedProjectTimeRef.current = Math.max(lastHydratedProjectTimeRef.current, nowTime);
 
-      updateProject(project.id, (current) => {
+      const updatedProj = updateProject(project.id, (current) => {
         const res = applyVariantColorMappingToOtherFloors(
           current.floors ?? [],
           floorId,
@@ -1558,6 +1645,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           floors: nextFloors,
         };
       });
+      if (updatedProj) {
+        const updatedTime = new Date(updatedProj.updatedAt || updatedProj.createdAt).getTime();
+        lastHydratedProjectTimeRef.current = Math.max(lastHydratedProjectTimeRef.current, updatedTime);
+      }
     },
     [floorId, project.id],
   );
@@ -1909,8 +2000,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const canCopy = Boolean(selectedAreaId || selection.length > 0);
   const canPaste = Boolean(
     clipboard &&
-      ((clipboard.areas && clipboard.areas.length > 0) ||
-        (clipboard.fixtures && clipboard.fixtures.length > 0)),
+    ((clipboard.areas && clipboard.areas.length > 0) ||
+      (clipboard.fixtures && clipboard.fixtures.length > 0)),
   );
 
   const copySelected = React.useCallback(() => {
@@ -2231,12 +2322,22 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
 
   const importImage = React.useCallback(
     async (file: File): Promise<void> => {
+      const targetProjectId = project.id;
+      const targetFloorId = floorId;
       const url = URL.createObjectURL(file);
       try {
         const size = await readImageSize(url);
 
         // Persist locally in IndexedDB & to Supabase Cloud if authenticated
-        const { cloudResult } = await persistFloorDrawing(floorId, file, file.name);
+        const { cloudResult } = await persistFloorDrawing(targetFloorId, file, file.name);
+        if (
+          !mountedRef.current ||
+          activeScopeRef.current.projectId !== targetProjectId ||
+          activeScopeRef.current.floorId !== targetFloorId
+        ) {
+          URL.revokeObjectURL(url);
+          return;
+        }
 
         applyBackground(
           url,
@@ -2255,23 +2356,39 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         );
       } catch (error) {
         URL.revokeObjectURL(url);
-        setImportError(
-          error instanceof Error ? error.message : "Failed to import the image.",
-        );
+        if (
+          mountedRef.current &&
+          activeScopeRef.current.projectId === targetProjectId &&
+          activeScopeRef.current.floorId === targetFloorId
+        ) {
+          setImportError(
+            error instanceof Error ? error.message : "Failed to import the image.",
+          );
+        }
       }
     },
-    [applyBackground, floorId],
+    [applyBackground, floorId, project.id],
   );
 
   const importPdf = React.useCallback(
     async (file: File, pageNumber = 1): Promise<void> => {
+      const targetProjectId = project.id;
+      const targetFloorId = floorId;
       try {
         const result = await renderPdfPage(file, pageNumber);
         const url = URL.createObjectURL(result.blob);
         const world: Size = { width: result.width, height: result.height };
 
         // Persist the original PDF file locally and in cloud storage
-        const { cloudResult } = await persistFloorDrawing(floorId, file, file.name);
+        const { cloudResult } = await persistFloorDrawing(targetFloorId, file, file.name);
+        if (
+          !mountedRef.current ||
+          activeScopeRef.current.projectId !== targetProjectId ||
+          activeScopeRef.current.floorId !== targetFloorId
+        ) {
+          URL.revokeObjectURL(url);
+          return;
+        }
 
         applyBackground(
           url,
@@ -2291,12 +2408,18 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           { resetRotation: true },
         );
       } catch (error) {
-        setImportError(
-          error instanceof Error ? error.message : "Failed to import the PDF.",
-        );
+        if (
+          mountedRef.current &&
+          activeScopeRef.current.projectId === targetProjectId &&
+          activeScopeRef.current.floorId === targetFloorId
+        ) {
+          setImportError(
+            error instanceof Error ? error.message : "Failed to import the PDF.",
+          );
+        }
       }
     },
-    [applyBackground, floorId],
+    [applyBackground, floorId, project.id],
   );
 
   const importMultiplePdfPages = React.useCallback(
@@ -2394,10 +2517,17 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           }
 
           // Add the new floors to the project in the shared store
-          updateProject(project.id, (current) => ({
+          const updatedProj = updateProject(project.id, (current) => ({
             ...current,
             floors: [...(current.floors ?? []), ...newFloors],
           }));
+          if (updatedProj) {
+            const updatedTime = new Date(updatedProj.updatedAt || updatedProj.createdAt).getTime();
+            lastHydratedProjectTimeRef.current = Math.max(
+              lastHydratedProjectTimeRef.current,
+              updatedTime,
+            );
+          }
         }
       } catch (error) {
         setImportError(
@@ -2433,10 +2563,19 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   // Restore drawing automatically on reload/refresh
   React.useEffect(() => {
     let cancelled = false;
+    const targetProjectId = project.id;
+    const targetFloorId = floorId;
     if (initialBackground && !backgroundUrlRef.current) {
-      loadFloorDrawing(floorId, initialBackground.storagePath)
+      const seq = ++drawingHydrationSeqRef.current;
+      loadFloorDrawing(targetFloorId, initialBackground.storagePath)
         .then(async (result) => {
-          if (cancelled || !result) {
+          if (
+            cancelled ||
+            !result ||
+            seq !== drawingHydrationSeqRef.current ||
+            activeScopeRef.current.projectId !== targetProjectId ||
+            activeScopeRef.current.floorId !== targetFloorId
+          ) {
             return;
           }
           const blob = result.blob;
@@ -2451,10 +2590,38 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             try {
               const pageToLoad = initialBackground.page || 1;
               const rendered = await renderPdfPage(blob, pageToLoad);
-              if (!cancelled) {
-                const url = URL.createObjectURL(rendered.blob);
-                applyBackground(url, initialBackground);
+              if (
+                cancelled ||
+                seq !== drawingHydrationSeqRef.current ||
+                activeScopeRef.current.projectId !== targetProjectId ||
+                activeScopeRef.current.floorId !== targetFloorId
+              ) {
+                return;
               }
+              const url = URL.createObjectURL(rendered.blob);
+              if (backgroundUrlRef.current) {
+                URL.revokeObjectURL(backgroundUrlRef.current);
+              }
+              backgroundUrlRef.current = url;
+              setBackgroundUrl(url);
+              setBackgroundMeta(initialBackground);
+              backgroundMetaRef.current = initialBackground;
+              setImportError(null);
+              const container = containerSizeRef.current;
+              const activeDoc = currentDoc();
+              setViewportState(
+                fitViewportToUnionBounds(
+                  {
+                    ...activeDoc,
+                    background: initialBackground,
+                    planRotation: normalizePlanRotation(
+                      initialBackground.rotation ?? activeDoc.planRotation,
+                    ),
+                  },
+                  sheetOrientationRef.current,
+                  container.width > 0 ? container : DEFAULT_WORLD,
+                ),
+              );
             } catch (err) {
               console.warn("Failed to render PDF drawing on restore:", err);
             }
@@ -2464,21 +2631,49 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               width: initialBackground.width || DEFAULT_WORLD.width,
               height: initialBackground.height || DEFAULT_WORLD.height,
             }));
-            if (!cancelled) {
-              const corrected: FloorBackground = {
-                ...initialBackground,
-                kind: "image",
-                mime: blob.type || initialBackground.mime,
-                sizeBytes: blob.size,
-                width: size.width,
-                height: size.height,
-              };
-              applyBackground(
-                url,
-                sameBackgroundMeta(initialBackground, corrected)
-                  ? initialBackground
-                  : corrected,
+            if (
+              cancelled ||
+              seq !== drawingHydrationSeqRef.current ||
+              activeScopeRef.current.projectId !== targetProjectId ||
+              activeScopeRef.current.floorId !== targetFloorId
+            ) {
+              URL.revokeObjectURL(url);
+              return;
+            }
+            const corrected: FloorBackground = {
+              ...initialBackground,
+              kind: "image",
+              mime: blob.type || initialBackground.mime,
+              sizeBytes: blob.size,
+              width: size.width,
+              height: size.height,
+            };
+            if (sameBackgroundMeta(initialBackground, corrected)) {
+              if (backgroundUrlRef.current) {
+                URL.revokeObjectURL(backgroundUrlRef.current);
+              }
+              backgroundUrlRef.current = url;
+              setBackgroundUrl(url);
+              setBackgroundMeta(initialBackground);
+              backgroundMetaRef.current = initialBackground;
+              setImportError(null);
+              const container = containerSizeRef.current;
+              const activeDoc = currentDoc();
+              setViewportState(
+                fitViewportToUnionBounds(
+                  {
+                    ...activeDoc,
+                    background: initialBackground,
+                    planRotation: normalizePlanRotation(
+                      initialBackground.rotation ?? activeDoc.planRotation,
+                    ),
+                  },
+                  sheetOrientationRef.current,
+                  container.width > 0 ? container : DEFAULT_WORLD,
+                ),
               );
+            } else {
+              applyBackground(url, corrected);
             }
           }
         })
@@ -2490,7 +2685,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     return () => {
       cancelled = true;
     };
-  }, [floorId, initialBackground, applyBackground]);
+  }, [project.id, floorId, initialBackground, applyBackground, currentDoc]);
 
   React.useEffect(() => {
     const urlRef = backgroundUrlRef;
@@ -2509,12 +2704,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     meta: FloorBackground | null;
     modelColors?: ModelColorMap;
     planRotation?: PlanRotation;
+    sheetOrientation?: SheetOrientation;
+    deletedFixtureIds?: string[];
   }>({
-    fixtures: initialFixtures,
+    fixtures: docState.fixtures,
     areas: initialAreas ?? [],
     meta: initialBackground ?? null,
-    modelColors: initialModelColors,
+    modelColors: docState.modelColors,
     planRotation: resolvedInitialPlanRotation,
+    sheetOrientation: normalizeSheetOrientation(initialSheetOrientation),
+    deletedFixtureIds: docState.deletedFixtureIds,
   });
 
   const latestStateRef = React.useRef<{
@@ -2523,12 +2722,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     meta: FloorBackground | null;
     modelColors?: ModelColorMap;
     planRotation?: PlanRotation;
+    sheetOrientation?: SheetOrientation;
+    deletedFixtureIds?: string[];
   }>({
-    fixtures: initialFixtures,
+    fixtures: docState.fixtures,
     areas: initialAreas ?? [],
     meta: initialBackground ?? null,
-    modelColors: initialModelColors,
+    modelColors: docState.modelColors,
     planRotation: resolvedInitialPlanRotation,
+    sheetOrientation: normalizeSheetOrientation(initialSheetOrientation),
+    deletedFixtureIds: docState.deletedFixtureIds,
   });
 
   React.useEffect(() => {
@@ -2538,18 +2741,32 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       meta: backgroundMeta,
       modelColors: doc.modelColors,
       planRotation,
+      sheetOrientation,
+      deletedFixtureIds: doc.deletedFixtureIds,
     };
-  }, [doc.fixtures, doc.areas, doc.modelColors, backgroundMeta, planRotation]);
+  }, [doc.fixtures, doc.areas, doc.modelColors, doc.deletedFixtureIds, backgroundMeta, planRotation, sheetOrientation]);
 
-  const flushSave = React.useCallback(
-    (explicitDoc?: EditorDoc): void => {
-      if (liveDocRef.current !== null && !explicitDoc) {
-        return;
-      }
-      const docToPersist = explicitDoc ?? latestDocRef.current;
+  const clearPendingAutosaveTimers = React.useCallback(() => {
+    if (autosaveTimersRef.current.markUnsaved !== undefined) {
+      window.clearTimeout(autosaveTimersRef.current.markUnsaved);
+      autosaveTimersRef.current.markUnsaved = undefined;
+    }
+    if (autosaveTimersRef.current.saveTimer !== undefined) {
+      window.clearTimeout(autosaveTimersRef.current.saveTimer);
+      autosaveTimersRef.current.saveTimer = undefined;
+    }
+  }, []);
+
+  const persistFloorSnapshotForScope = React.useCallback(
+    (
+      scope: { projectId: string; floorId: string; floorName: string; wasFloorPresent: boolean },
+      docToPersist: EditorDoc,
+      metaToPersist: FloorBackground | null,
+      explicitDoc?: boolean,
+    ): void => {
       const fixtures = docToPersist.fixtures;
       const areas = docToPersist.areas ?? [];
-      const meta = docToPersist.background !== undefined ? docToPersist.background : backgroundMeta;
+      const meta = docToPersist.background !== undefined ? docToPersist.background : metaToPersist;
       const modelColors = docToPersist.modelColors;
       const deletedFixtureIds = docToPersist.deletedFixtureIds;
       const orientation = docToPersist.sheetOrientation;
@@ -2564,14 +2781,27 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       const nowTime = new Date(nowIso).getTime();
       lastHydratedProjectTimeRef.current = Math.max(lastHydratedProjectTimeRef.current, nowTime);
 
-      updateProject(project.id, (current) => {
+      const updatedProj = updateProject(scope.projectId, (current) => {
         const floors = current.floors ?? [];
-        const index = floors.findIndex((floor) => floor.id === floorId);
+        const index = floors.findIndex((floor) => floor.id === scope.floorId);
+        if (index < 0 && scope.wasFloorPresent) {
+          // Floor was deleted from this project; never resurrect it on unmount/flush.
+          return current;
+        }
         const nextFloor =
           index >= 0
-            ? persistFloor(floors[index], fixtures, areas, meta, modelColors, deletedFixtureIds, orientation, rotationToPersist)
+            ? persistFloor(
+              floors[index],
+              fixtures,
+              areas,
+              meta,
+              modelColors,
+              deletedFixtureIds,
+              orientation,
+              rotationToPersist,
+            )
             : persistFloor(
-              { id: floorId, name: floorName, fixtures: [], areas: [] },
+              { id: scope.floorId, name: scope.floorName, fixtures: [], areas: [] },
               fixtures,
               areas,
               meta,
@@ -2588,12 +2818,43 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           floors: nextFloors,
         };
       });
-      lastSavedRef.current = { fixtures, areas, meta, modelColors, planRotation: rotationToPersist };
+
+      if (updatedProj) {
+        const updatedTime = new Date(updatedProj.updatedAt || updatedProj.createdAt).getTime();
+        lastHydratedProjectTimeRef.current = Math.max(
+          lastHydratedProjectTimeRef.current,
+          updatedTime,
+        );
+      }
+
+      lastSavedRef.current = {
+        fixtures,
+        areas,
+        meta,
+        modelColors,
+        planRotation: rotationToPersist,
+        sheetOrientation: orientation,
+        deletedFixtureIds,
+      };
+
+      const isCurrentActiveScope = () =>
+        mountedRef.current &&
+        activeScopeRef.current.projectId === scope.projectId &&
+        activeScopeRef.current.floorId === scope.floorId;
+
+      if (!isCurrentActiveScope()) {
+        return;
+      }
+
       if (isCloudConfigured()) {
+        const waitSeq = ++syncWaitSeqRef.current;
         setSaveStatus("pending_sync");
         void (async () => {
           try {
             const isAuth = await isUserAuthenticated();
+            if (!isCurrentActiveScope() || waitSeq !== syncWaitSeqRef.current) {
+              return;
+            }
             if (!isAuth) {
               setSaveMode("local");
               setSaveError(null);
@@ -2604,12 +2865,15 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             }
 
             setSaveMode("cloud");
-            console.log(`[Autosave] Waiting for server confirmation on project ${project.id}...`);
-            await waitForPendingSync(project.id);
+            console.log(`[Autosave] Waiting for server confirmation on project ${scope.projectId}...`);
+            await waitForPendingSync(scope.projectId);
+            if (!isCurrentActiveScope() || waitSeq !== syncWaitSeqRef.current) {
+              return;
+            }
             const pending = getPendingSyncProjectIds();
-            const syncStatus = getProjectSyncStatus(project.id);
+            const syncStatus = getProjectSyncStatus(scope.projectId);
             console.log(`[Autosave] Cloud sync status resolved:`, {
-              projectId: project.id,
+              projectId: scope.projectId,
               pending: Array.from(pending),
               syncStatus,
               currentSaveStatus: saveStatusRef.current,
@@ -2630,16 +2894,19 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             if (syncStatus.status === "error") {
               setSaveStatus("error");
               setSaveError(syncStatus.error ?? "Cloud sync failed");
-              console.error(`[Autosave] Cloud sync error for project ${project.id}:`, syncStatus.error);
-            } else if (!pending.has(project.id) && syncStatus.status === "synced") {
+              console.error(`[Autosave] Cloud sync error for project ${scope.projectId}:`, syncStatus.error);
+            } else if (!pending.has(scope.projectId) && syncStatus.status === "synced") {
               setSaveStatus("saved");
               setSaveError(null);
-              console.log(`[Autosave] Server write confirmed! Status set to "saved" for project ${project.id}`);
+              console.log(`[Autosave] Server write confirmed! Status set to "saved" for project ${scope.projectId}`);
             } else {
               setSaveStatus("pending_sync");
               setSaveError(null);
             }
           } catch (err) {
+            if (!isCurrentActiveScope() || waitSeq !== syncWaitSeqRef.current) {
+              return;
+            }
             const msg = err instanceof Error ? err.message : "Sync failed";
             if (saveStatusRef.current !== "unsaved" && saveStatusRef.current !== "saving") {
               setSaveStatus("error");
@@ -2653,16 +2920,155 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         setSaveStatus("saved");
       }
     },
-    [project.id, floorId, floorName, backgroundMeta],
+    [],
+  );
+
+  const flushSave = React.useCallback(
+    (explicitDoc?: EditorDoc): void => {
+      if (
+        activeScopeRef.current.projectId !== project.id ||
+        activeScopeRef.current.floorId !== floorId
+      ) {
+        return;
+      }
+      if (liveDocRef.current !== null && !explicitDoc) {
+        return;
+      }
+      clearPendingAutosaveTimers();
+      const docToPersist = explicitDoc ?? latestDocRef.current;
+      persistFloorSnapshotForScope(
+        {
+          projectId: project.id,
+          floorId,
+          floorName,
+          wasFloorPresent: wasFloorPresentRef.current,
+        },
+        docToPersist,
+        backgroundMetaRef.current,
+        Boolean(explicitDoc),
+      );
+    },
+    [clearPendingAutosaveTimers, floorId, floorName, persistFloorSnapshotForScope, project.id],
   );
 
   React.useEffect(() => {
     flushSaveRef.current = flushSave;
   }, [flushSave]);
 
+  // Handle direct floorId / project.id prop changes safely even when caller does not remount via key.
+  React.useEffect(() => {
+    const prevScope = activeScopeRef.current;
+    if (prevScope.projectId === project.id && prevScope.floorId === floorId) {
+      return;
+    }
+
+    // 1. Cancel any pending autosave timers from the previous floor so they cannot write under the new floorId
+    clearPendingAutosaveTimers();
+    syncWaitSeqRef.current += 1;
+    drawingHydrationSeqRef.current += 1;
+
+    // 2. Persist any pending edits for the previous floor under its own floorId
+    if (liveDocRef.current === null) {
+      persistFloorSnapshotForScope(
+        {
+          ...prevScope,
+          wasFloorPresent: wasFloorPresentRef.current,
+        },
+        latestDocRef.current,
+        backgroundMetaRef.current,
+        false,
+      );
+    }
+
+    // 3. Clean up previous floor drawing object URL
+    if (backgroundUrlRef.current) {
+      URL.revokeObjectURL(backgroundUrlRef.current);
+      backgroundUrlRef.current = null;
+    }
+
+    // 4. Switch active scope and hydrate state strictly for the newly selected floor
+    activeScopeRef.current = {
+      projectId: project.id,
+      floorId,
+      floorName,
+    };
+    wasFloorPresentRef.current = Boolean(project.floors?.some((f) => f.id === floorId));
+
+    const nextInitialDoc = buildInitialDocFromOptions();
+    editorHistoryManager.pruneOtherProjects(project.id);
+    const existing = editorHistoryManager.getTimeline(project.id, floorId, nextInitialDoc);
+    const nextTimeline = !areEditorDocsEqual(getCurrentHistoryEntry(existing).snapshot, nextInitialDoc)
+      ? (editorHistoryManager.syncExternal(project.id, floorId, nextInitialDoc) ?? existing)
+      : existing;
+    const nextSnapshot = getCurrentHistoryEntry(nextTimeline).snapshot;
+    const nextOrientation = normalizeSheetOrientation(
+      nextSnapshot.sheetOrientation ?? initialSheetOrientation,
+    );
+    const nextMeta = nextSnapshot.background ?? initialBackground ?? null;
+    const nextRotation = normalizePlanRotation(
+      nextSnapshot.planRotation ?? nextMeta?.rotation ?? resolvedInitialPlanRotation,
+    );
+
+    liveDocRef.current = null;
+    latestDocRef.current = nextSnapshot;
+    committedDocRef.current = nextSnapshot;
+    backgroundMetaRef.current = nextMeta;
+    backgroundOpacityRef.current = initialOpacity;
+    sheetOrientationRef.current = nextOrientation;
+    planRotationRef.current = nextRotation;
+    selectionRef.current = [];
+    selectedAreaIdRef.current = null;
+    initialFitRef.current = false;
+    lastHydratedProjectTimeRef.current = new Date(project.updatedAt || project.createdAt).getTime();
+    lastSavedRef.current = {
+      fixtures: nextSnapshot.fixtures,
+      areas: nextSnapshot.areas ?? [],
+      meta: nextMeta,
+      modelColors: nextSnapshot.modelColors,
+      planRotation: nextRotation,
+      sheetOrientation: nextOrientation,
+      deletedFixtureIds: nextSnapshot.deletedFixtureIds,
+    };
+
+    setLiveDoc(null);
+    setTimeline(nextTimeline);
+    setBackgroundUrl(null);
+    setBackgroundMeta(nextMeta);
+    setBackgroundOpacityState(initialOpacity);
+    setSheetOrientationState(nextOrientation);
+    setSelectionState([]);
+    setSelectedAreaId(null);
+    setPlanSelectedState(false);
+    setCalibrating(false);
+    setCalibrationPoints([]);
+    setImportError(null);
+    setSaveError(null);
+    setSaveStatus("saved");
+  }, [
+    buildInitialDocFromOptions,
+    clearPendingAutosaveTimers,
+    floorId,
+    floorName,
+    initialBackground,
+    initialOpacity,
+    initialSheetOrientation,
+    persistFloorSnapshotForScope,
+    project.createdAt,
+    project.floors,
+    project.id,
+    project.updatedAt,
+    resolvedInitialPlanRotation,
+  ]);
+
   React.useEffect(() => {
     // Never persist a mid-drag preview; the commit triggers this again.
     if (liveDoc !== null) {
+      return;
+    }
+    if (
+      activeScopeRef.current.projectId !== project.id ||
+      activeScopeRef.current.floorId !== floorId
+    ) {
       return;
     }
     const saved = lastSavedRef.current;
@@ -2670,34 +3076,59 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       return;
     }
 
-    console.log(`[Autosave] Local document changes detected, scheduling autosave for project ${project.id}`);
-    const markUnsaved = window.setTimeout(() => setSaveStatus("unsaved"), 0);
+    const scheduledProjectId = project.id;
+    const scheduledFloorId = floorId;
+    console.log(`[Autosave] Local document changes detected, scheduling autosave for project ${scheduledProjectId}`);
+    const markUnsaved = window.setTimeout(() => {
+      if (
+        mountedRef.current &&
+        activeScopeRef.current.projectId === scheduledProjectId &&
+        activeScopeRef.current.floorId === scheduledFloorId
+      ) {
+        setSaveStatus("unsaved");
+      }
+    }, 0);
     const saveTimer = window.setTimeout(() => {
-      setSaveStatus("saving");
-      flushSave();
+      if (
+        mountedRef.current &&
+        activeScopeRef.current.projectId === scheduledProjectId &&
+        activeScopeRef.current.floorId === scheduledFloorId
+      ) {
+        setSaveStatus("saving");
+        flushSave();
+      }
     }, AUTOSAVE_DELAY_MS);
+
+    autosaveTimersRef.current = { markUnsaved, saveTimer };
 
     return () => {
       window.clearTimeout(markUnsaved);
       window.clearTimeout(saveTimer);
+      autosaveTimersRef.current = {};
     };
-  }, [doc, liveDoc, backgroundMeta, flushSave, project.id]);
+  }, [doc, liveDoc, backgroundMeta, flushSave, project.id, floorId]);
 
   // Flush any pending unsaved changes immediately on unmount or beforeunload
   React.useEffect(() => {
     const handleBeforeUnload = () => {
-      flushSave();
+      flushSaveRef.current();
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
 
     return () => {
       window.removeEventListener("beforeunload", handleBeforeUnload);
-      flushSave();
+      flushSaveRef.current();
     };
-  }, [flushSave]);
+  }, []);
 
   // ── Multi-PC Realtime Hydration: Update editor when external project state arrives ──
   React.useEffect(() => {
+    if (
+      activeScopeRef.current.projectId !== project.id ||
+      activeScopeRef.current.floorId !== floorId
+    ) {
+      return;
+    }
     const currentFloor = project.floors?.find((f) => f.id === floorId);
     if (!currentFloor) return;
 
@@ -2707,7 +3138,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     }
 
     // Only hydrate from cloud when user does NOT have active unsaved edits in progress
-    if (saveStatusRef.current === "unsaved" || saveStatusRef.current === "saving") {
+    const hasUnsavedChanges =
+      saveStatusRef.current === "unsaved" ||
+      saveStatusRef.current === "saving" ||
+      liveDocRef.current !== null ||
+      !isDocStateUnchanged(latestDocRef.current, backgroundMetaRef.current, lastSavedRef.current);
+
+    if (hasUnsavedChanges) {
       lastHydratedProjectTimeRef.current = projTime;
       return;
     }
@@ -2721,6 +3158,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     const incomingPlanRotation = normalizePlanRotation(
       currentFloor.rotation ?? incomingBackground?.rotation,
     );
+    const incomingDeletedIds = currentFloor.deletedFixtureIds;
 
     lastHydratedProjectTimeRef.current = projTime;
     lastSavedRef.current = {
@@ -2729,6 +3167,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       meta: incomingBackground,
       modelColors: incomingModelColors,
       planRotation: incomingPlanRotation,
+      sheetOrientation: incomingOrientation,
+      deletedFixtureIds: incomingDeletedIds,
     };
 
     const baseExternal = committedDocRef.current;
@@ -2737,6 +3177,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       fixtures: incomingFixtures,
       areas: incomingAreas,
       modelColors: incomingModelColors,
+      ...(incomingDeletedIds ? { deletedFixtureIds: incomingDeletedIds } : {}),
       sheetOrientation: incomingOrientation,
       planRotation: incomingPlanRotation,
       background: incomingBackground ?? baseExternal.background,
@@ -2756,7 +3197,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       Boolean(currentMeta?.locked) !== Boolean(incomingBackground?.locked)
     ) {
       queueMicrotask(() => {
-        setBackgroundMeta(incomingBackground);
+        if (
+          mountedRef.current &&
+          activeScopeRef.current.projectId === project.id &&
+          activeScopeRef.current.floorId === floorId
+        ) {
+          setBackgroundMeta(incomingBackground);
+        }
       });
     } else if (!isSameBackground(currentMeta, incomingBackground)) {
       if (!incomingBackground) {
@@ -2766,28 +3213,40 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           backgroundUrlRef.current = null;
         }
         queueMicrotask(() => {
-          setBackgroundUrl(null);
-          setBackgroundMeta(null);
-          setCalibrating(false);
-          setCalibrationPoints([]);
+          if (
+            mountedRef.current &&
+            activeScopeRef.current.projectId === project.id &&
+            activeScopeRef.current.floorId === floorId
+          ) {
+            setBackgroundUrl(null);
+            setBackgroundMeta(null);
+            setCalibrating(false);
+            setCalibrationPoints([]);
+          }
         });
         void removeFloorDrawing(floorId);
       } else {
         // Drawing added or replaced on another device
+        const targetProjectId = project.id;
+        const targetFloorId = floorId;
         const loadSeq = ++drawingHydrationSeqRef.current;
         void (async () => {
           try {
             const hasActiveLocalEdits = () =>
               (saveStatusRef.current as SaveStatus) === "unsaved" ||
-              (saveStatusRef.current as SaveStatus) === "saving";
+              (saveStatusRef.current as SaveStatus) === "saving" ||
+              liveDocRef.current !== null ||
+              activeScopeRef.current.projectId !== targetProjectId ||
+              activeScopeRef.current.floorId !== targetFloorId;
 
             const result = await loadFloorDrawing(
-              floorId,
+              targetFloorId,
               incomingBackground.storagePath,
               { forceCloud: Boolean(incomingBackground.storagePath) },
             );
             if (
               !result ||
+              !mountedRef.current ||
               loadSeq !== drawingHydrationSeqRef.current ||
               hasActiveLocalEdits()
             ) {
@@ -2803,6 +3262,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               const pageToLoad = incomingBackground.page || 1;
               const rendered = await renderPdfPage(blob, pageToLoad);
               if (
+                !mountedRef.current ||
                 loadSeq !== drawingHydrationSeqRef.current ||
                 hasActiveLocalEdits()
               ) {
@@ -2823,6 +3283,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
                 height: incomingBackground.height || DEFAULT_WORLD.height,
               }));
               if (
+                !mountedRef.current ||
                 loadSeq !== drawingHydrationSeqRef.current ||
                 hasActiveLocalEdits()
               ) {

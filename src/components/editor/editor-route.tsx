@@ -137,7 +137,7 @@ function EditorRouteClient() {
     return <FloorMissing project={project} requestedFloorId={floorId} />;
   }
 
-  return <EditorShell key={floor.id} project={project} floor={floor} />;
+  return <EditorShell key={`${project.id}::${floor.id}`} project={project} floor={floor} />;
 }
 
 /** Recovery UI when the requested floor id is missing from the project. */

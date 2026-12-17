@@ -97,6 +97,7 @@ function parseSingleCloudProject(
     let wattageLabel: string | undefined = undefined;
     let colorMode: "auto" | "manual" = "auto";
     let parsedPaletteIndex: number | undefined = undefined;
+    let parsedCreationIndex: number | undefined = undefined;
 
     if (typeof f.cct === "string" && f.cct.startsWith("{")) {
       try {
@@ -113,6 +114,9 @@ function parseSingleCloudProject(
         }
         if (typeof parsed.paletteIndex === "number") {
           parsedPaletteIndex = parsed.paletteIndex;
+        }
+        if (typeof parsed.creationIndex === "number" && parsed.creationIndex >= 1) {
+          parsedCreationIndex = parsed.creationIndex;
         }
       } catch {
         // Ignore JSON parse error
@@ -136,7 +140,7 @@ function parseSingleCloudProject(
       isAutomated: f.is_automated,
       colorMode,
       paletteIndex: match ? match.index : parsedPaletteIndex,
-      creationIndex: list.length + 1,
+      creationIndex: parsedCreationIndex ?? list.length + 1,
     });
     fixturesByFloor.set(f.floor_id, list);
   }
@@ -231,11 +235,16 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
   const projectIds = dbProjects.map((p) => p.id);
 
   // 2. Fetch floors for these projects
-  const { data: dbFloors } = await supabase
+  const { data: dbFloors, error: floorsErr } = await supabase
     .from("floors")
     .select("*")
     .in("project_id", projectIds)
     .order("sort_order", { ascending: true });
+
+  if (floorsErr) {
+    console.warn("Failed to fetch cloud floors:", floorsErr);
+    return null;
+  }
 
   const floorIds = (dbFloors || []).map((f) => f.id);
 
@@ -252,6 +261,13 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
         .in("floor_id", floorIds)
         .order("created_at", { ascending: true }),
     ]);
+    if (drawingsRes.error || fixturesRes.error) {
+      console.warn("Failed to fetch cloud drawings or fixture instances:", {
+        drawingsError: drawingsRes.error,
+        fixturesError: fixturesRes.error,
+      });
+      return null;
+    }
     dbDrawings = drawingsRes.data || [];
     dbFixtures = fixturesRes.data || [];
   }
@@ -308,11 +324,16 @@ export async function fetchProjectByIdFromCloud(
     return null;
   }
 
-  const { data: dbFloors } = await supabase
+  const { data: dbFloors, error: floorsErr } = await supabase
     .from("floors")
     .select("*")
     .eq("project_id", projectId)
     .order("sort_order", { ascending: true });
+
+  if (floorsErr) {
+    console.warn("Failed to fetch cloud floors for project:", projectId, floorsErr);
+    return null;
+  }
 
   const floorIds = (dbFloors || []).map((f) => f.id);
   let dbDrawings: DbDrawing[] = [];
@@ -327,6 +348,13 @@ export async function fetchProjectByIdFromCloud(
         .in("floor_id", floorIds)
         .order("created_at", { ascending: true }),
     ]);
+    if (drawingsRes.error || fixturesRes.error) {
+      console.warn("Failed to fetch cloud drawings or fixture instances for project:", projectId, {
+        drawingsError: drawingsRes.error,
+        fixturesError: fixturesRes.error,
+      });
+      return null;
+    }
     dbDrawings = drawingsRes.data || [];
     dbFixtures = fixturesRes.data || [];
   }
@@ -387,6 +415,17 @@ export async function syncProjectToCloudWithResult(
     }
 
     const nextRevision = (project.revision ?? 0) + 1;
+    // Ensure parent project row exists before upserting child floors/fixtures,
+    // without bumping revision or overwriting floorsMeta until all child rows succeed.
+    const preCommitRevision = Math.max(0, (project.revision ?? 1) - 1);
+    const preCommitNotesPayload = JSON.stringify({
+      __lumen_v1: true,
+      userNotes: project.notes || "",
+      revision: preCommitRevision,
+      floorsMeta,
+      finalPageContent: project.finalPageContent ?? null,
+      exportSettings: project.exportSettings ?? null,
+    });
     const notesPayload = JSON.stringify({
       __lumen_v1: true,
       userNotes: project.notes || "",
@@ -396,46 +435,42 @@ export async function syncProjectToCloudWithResult(
       exportSettings: project.exportSettings ?? null,
     });
 
-    // 1. Upsert project
-    const upsertQuery = supabase.from("projects").upsert(
-      {
-        id: project.id,
-        user_id: user.id,
-        name: project.name,
-        client: project.client || "",
-        notes: notesPayload,
-        created_at: project.createdAt,
-        updated_at: updatedAt,
-      },
-      { onConflict: "id" },
-    );
+    const upsertProjectRow = async (notes: string) => {
+      const upsertQuery = supabase.from("projects").upsert(
+        {
+          id: project.id,
+          user_id: user.id,
+          name: project.name,
+          client: project.client || "",
+          notes,
+          created_at: project.createdAt,
+          updated_at: updatedAt,
+        },
+        { onConflict: "id" },
+      );
 
-    let projData: { updated_at?: string } | null = null;
-    let projErr: { message: string } | null = null;
-
-    if (typeof (upsertQuery as unknown as { select?: unknown }).select === "function") {
-      const res = await (
-        upsertQuery as unknown as {
-          select: (cols: string) => {
-            maybeSingle: () => Promise<{
-              data: { updated_at?: string } | null;
-              error: { message: string } | null;
-            }>;
-          };
-        }
-      )
-        .select("updated_at")
-        .maybeSingle();
-      projData = res.data;
-      projErr = res.error;
-    } else {
+      if (typeof (upsertQuery as unknown as { select?: unknown }).select === "function") {
+        const res = await (
+          upsertQuery as unknown as {
+            select: (cols: string) => {
+              maybeSingle: () => Promise<{
+                data: { updated_at?: string } | null;
+                error: { message: string } | null;
+              }>;
+            };
+          }
+        )
+          .select("updated_at")
+          .maybeSingle();
+        return { data: res.data, error: res.error };
+      }
       const res = await upsertQuery;
-      projErr = res.error;
-    }
+      return { data: null as { updated_at?: string } | null, error: res.error };
+    };
 
-    if (projErr) throw projErr;
-
-    const confirmedUpdatedAt = projData?.updated_at || updatedAt;
+    // 1. Ensure parent project exists for floor FK constraints
+    const { error: preProjErr } = await upsertProjectRow(preCommitNotesPayload);
+    if (preProjErr) throw preProjErr;
 
     // 2. Sync floors
     const currentFloorIds = new Set(floors.map((f) => f.id));
@@ -461,6 +496,8 @@ export async function syncProjectToCloudWithResult(
     // 3. Upsert current floors and their fixtures/drawings
     for (let i = 0; i < floors.length; i++) {
       const floor = floors[i];
+      if (!floor.id) continue;
+
       const { error: floorErr } = await supabase.from("floors").upsert(
         {
           id: floor.id,
@@ -502,10 +539,17 @@ export async function syncProjectToCloudWithResult(
         if (delDrawErr) throw delDrawErr;
       }
 
-      // Sync fixture instances
+      // Sync fixture instances strictly scoped to this floor
       const fixtures = floor.fixtures ?? [];
       const currentFixtureIds = new Set(fixtures.map((f) => f.id));
       const tombstonedIds = new Set(floor.deletedFixtureIds ?? []);
+      const otherFloorFixtureIds = new Set<string>();
+      for (const other of floors) {
+        if (other.id === floor.id) continue;
+        for (const ofix of other.fixtures ?? []) {
+          otherFloorFixtureIds.add(ofix.id);
+        }
+      }
 
       // Fetch existing fixtures in Supabase for this floor to detect deletions
       const { data: dbExistingFixtures, error: fetchFixErr } = await supabase
@@ -526,7 +570,9 @@ export async function syncProjectToCloudWithResult(
         }
       }
       for (const id of tombstonedIds) {
-        toDeleteIds.add(id);
+        if (!otherFloorFixtureIds.has(id)) {
+          toDeleteIds.add(id);
+        }
       }
 
       if (toDeleteIds.size > 0) {
@@ -540,7 +586,7 @@ export async function syncProjectToCloudWithResult(
       }
 
       // Upsert current fixtures (strictly filtering out any tombstoned IDs)
-      const validFixtures = fixtures.filter((f) => !tombstonedIds.has(f.id));
+      const validFixtures = fixtures.filter((f) => f.id && !tombstonedIds.has(f.id));
       for (const fix of validFixtures) {
         const fixtureMeta = {
           cct: fix.cct || "",
@@ -550,6 +596,7 @@ export async function syncProjectToCloudWithResult(
           wattageLabel: fix.wattageLabel,
           ...(fix.colorMode ? { colorMode: fix.colorMode } : {}),
           ...(typeof fix.paletteIndex === "number" ? { paletteIndex: fix.paletteIndex } : {}),
+          ...(typeof fix.creationIndex === "number" ? { creationIndex: fix.creationIndex } : {}),
         };
         const packedCct = JSON.stringify(fixtureMeta);
 
@@ -605,6 +652,11 @@ export async function syncProjectToCloudWithResult(
         }
       }
     }
+
+    // 4. Finalize project revision & metadata ONLY after all floors, drawings, and fixtures succeeded
+    const { data: projData, error: projErr } = await upsertProjectRow(notesPayload);
+    if (projErr) throw projErr;
+    const confirmedUpdatedAt = projData?.updated_at || updatedAt;
 
     return {
       success: true,
