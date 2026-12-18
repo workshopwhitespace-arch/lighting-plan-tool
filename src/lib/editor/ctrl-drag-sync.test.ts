@@ -88,10 +88,13 @@ const mockSupabase = {
             order: vi.fn().mockResolvedValue({ data: mockDbFixtures, error: null }),
           }),
         }),
-        upsert: vi.fn().mockImplementation((payload: DbRow) => {
-          const idx = mockDbFixtures.findIndex((f) => f.id === payload.id);
-          if (idx >= 0) mockDbFixtures[idx] = { ...mockDbFixtures[idx], ...payload };
-          else mockDbFixtures.push(payload);
+        upsert: vi.fn().mockImplementation((payload: DbRow | DbRow[]) => {
+          const rows = Array.isArray(payload) ? payload : [payload];
+          for (const row of rows) {
+            const idx = mockDbFixtures.findIndex((f) => f.id === row.id);
+            if (idx >= 0) mockDbFixtures[idx] = { ...mockDbFixtures[idx], ...row };
+            else mockDbFixtures.push(row);
+          }
           return Promise.resolve({ error: null });
         }),
         delete: vi.fn().mockReturnValue({

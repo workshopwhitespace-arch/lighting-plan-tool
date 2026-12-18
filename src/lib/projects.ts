@@ -25,6 +25,8 @@ export interface Project {
   updatedAt?: string;
   /** Monotonically increasing revision counter to avoid stale overwrite */
   revision?: number;
+  /** Central monotonic drawing colour sequence counter (last assigned 1..20..N across the whole project) */
+  colorSequence?: number;
   /**
    * Floors of the project (Phase 2). Optional so Phase 1 records keep
    * parsing unchanged; treat a missing/empty array as "no floors yet".
@@ -108,6 +110,8 @@ export interface Floor {
   areas?: AreaShape[];
   /** Model-to-color assignments for automatic fixture coloring */
   modelColors?: ModelColorMap;
+  /** Monotonically increasing sequence counter of the last assigned drawing color */
+  colorSequence?: number;
   /** Deleted fixture IDs preserved as tombstones to prevent resurrection */
   deletedFixtureIds?: string[];
 }
@@ -460,6 +464,9 @@ function parseFloor(raw: unknown): Floor | null {
       floor.modelColors = modelColors;
     }
   }
+  if (typeof raw.colorSequence === "number" && Number.isFinite(raw.colorSequence) && raw.colorSequence >= 0) {
+    floor.colorSequence = Math.floor(raw.colorSequence);
+  }
   if (Array.isArray(raw.deletedFixtureIds)) {
     const deletedFixtureIds: string[] = [];
     for (const item of raw.deletedFixtureIds) {
@@ -530,6 +537,10 @@ export function parseProjects(raw: string | null): Project[] {
       const floors = parseFloors(entry.floors);
       if (floors) {
         project.floors = floors;
+      }
+      const parsedColorSeq = asFiniteNumber(entry.colorSequence, 0);
+      if (parsedColorSeq > 0) {
+        project.colorSequence = Math.floor(parsedColorSeq);
       }
       if (isRecord(entry.exportSettings)) {
         project.exportSettings = {

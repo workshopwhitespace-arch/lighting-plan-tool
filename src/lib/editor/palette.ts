@@ -107,11 +107,16 @@ export interface AutoColorOptions {
   wattage?: number | string | null;
   /** Existing model-to-color assignments map for this floor/doc */
   modelColors?: ModelColorMap;
-  /** Optional project-wide floors to keep wattage-to-color mapping consistent across all floors */
+  /** Optional project-wide floors to keep wattage-to-color mapping and sequence consistent across all floors */
   projectFloors?: readonly {
     fixtures?: readonly FixtureInstance[];
     modelColors?: ModelColorMap;
+    colorSequence?: number;
   }[];
+  /** Explicit monotonic sequence counter of the last assigned drawing color */
+  lastColorSequence?: number;
+  /** Project-wide monotonic color sequence counter */
+  projectColorSequence?: number;
 }
 
 export interface AssignedColorResult {
@@ -122,6 +127,8 @@ export interface AssignedColorResult {
   modelKey?: string;
   /** Updated floor model colors mapping */
   modelColors?: ModelColorMap;
+  /** Updated monotonic sequence counter after this assignment */
+  nextColorSequence?: number;
   /** True when all 20 colors have already been assigned */
   isAllAssigned?: boolean;
   /** Warning message when all 20 palette colors are in use */
@@ -172,6 +179,7 @@ export function getModelWattageKey(
     model?: string;
     wattage?: number | null;
     wattageLabel?: string;
+    wattages?: readonly number[];
   } | string | null,
   explicitWattage?: number | string | null,
 ): string {
@@ -195,6 +203,13 @@ export function getModelWattageKey(
       }
     } else if (typeof item.wattage === "number" && !Number.isNaN(item.wattage) && item.wattage > 0) {
       wattagePart = String(item.wattage);
+    } else if (
+      Array.isArray(item.wattages) &&
+      item.wattages.length > 0 &&
+      typeof item.wattages[0] === "number" &&
+      item.wattages[0] > 0
+    ) {
+      wattagePart = String(item.wattages[0]);
     }
   }
 
@@ -202,20 +217,30 @@ export function getModelWattageKey(
 }
 
 /**
- * Resolves or reconstructs the model+wattage-to-color mapping for a floor or document.
- * Preserves existing saved mappings (even if instances are temporarily deleted or
- * changed to another wattage) so switching back restores the prior color cleanly.
+ * Resolves or reconstructs the active model+wattage-to-color mapping for a floor or document.
+ * Prunes abandoned variant keys (whose fixture instances were all deleted, replaced, or changed
+ * to another wattage) so re-adding an abandoned variant advances cleanly in sequence rather than
+ * jumping backward to an old color.
  */
 export function resolveFloorModelColors(floorOrDoc: {
   fixtures?: readonly FixtureInstance[];
   modelColors?: ModelColorMap;
 }): ModelColorMap {
   const fixtures = floorOrDoc.fixtures ?? [];
+  const activeKeys = new Set<string>();
+  for (const f of fixtures) {
+    const key = getModelWattageKey(f);
+    if (key) {
+      activeKeys.add(key);
+    }
+  }
+
   const result: ModelColorMap = {};
 
-  // 1. Preserve existing saved mappings (normalizing paletteIndex from hex if needed)
+  // 1. Preserve existing saved mappings ONLY for Model+Wattage variants actively present on this floor
   if (floorOrDoc.modelColors && typeof floorOrDoc.modelColors === "object") {
     for (const [key, val] of Object.entries(floorOrDoc.modelColors)) {
+      if (!activeKeys.has(key)) continue;
       if (val && typeof val.hex === "string" && typeof val.paletteIndex === "number") {
         const hexMatch = findPaletteColorByHex(val.hex);
         result[key] = {
@@ -226,9 +251,10 @@ export function resolveFloorModelColors(floorOrDoc: {
     }
   }
 
-  // 2. Discover/reconstruct missing Model+Wattage assignments from placed fixtures
+  // 2. Discover/reconstruct missing Model+Wattage assignments from placed auto-colored fixtures
   const sorted = [...fixtures].sort((a, b) => (a.creationIndex ?? 0) - (b.creationIndex ?? 0));
   for (const f of sorted) {
+    if (f.colorMode === "manual") continue;
     const key = getModelWattageKey(f);
     if (!key || result[key]) continue;
 
@@ -246,38 +272,149 @@ export function resolveFloorModelColors(floorOrDoc: {
 }
 
 /**
- * Deterministically assigns a unique (Model + Wattage)-based palette color.
- *
- * Rules:
- * 1. Assign colors sequentially starting from Color 1 (#82A066) for each new Model + Wattage variant.
- * 2. Different wattage variants of the same model receive distinct palette colors (1..20).
- * 3. Same Model + Wattage reuses its exact color across instances, floors, pages, and refreshes.
- * 4. Changing wattage updates the fixture color and preserves previous variant mappings.
- * 5. Manually selected Drawing Colors are preserved across edits, moves, duplicates, and saves.
- * 6. If all 20 colors are assigned, wrap around deterministically with a warning.
+ * Resolves the highest deterministic color sequence number assigned so far so the next
+ * color always advances sequentially (lastAssignedSequence + 1 -> 1..20..1) without
+ * scanning gaps backwards, using array indices, timestamps, randomness, or manual swatches.
+ */
+export function resolveLastColorSequence(options: {
+  explicitSequence?: number;
+  projectColorSequence?: number;
+  currentPaletteIndex?: number;
+  currentColorMode?: "auto" | "manual";
+  existingFixtures?: readonly FixtureInstance[];
+  modelColors?: ModelColorMap;
+  projectFloors?: readonly {
+    fixtures?: readonly FixtureInstance[];
+    modelColors?: ModelColorMap;
+    colorSequence?: number;
+  }[];
+}): number {
+  let maxSeq = 0;
+  const bump = (candidate: number | undefined) => {
+    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > maxSeq) {
+      maxSeq = Math.floor(candidate);
+    }
+  };
+
+  bump(options.projectColorSequence);
+  bump(options.explicitSequence);
+
+  if (options.currentColorMode !== "manual") {
+    bump(options.currentPaletteIndex);
+  }
+
+  const recordAutoOnlyMapMax = (
+    map: ModelColorMap | undefined,
+    fixtures: readonly FixtureInstance[] | undefined,
+  ) => {
+    if (!map) return;
+    const manualKeys = new Set<string>();
+    const activeKeys = new Set<string>();
+    for (const f of fixtures ?? []) {
+      const k = getModelWattageKey(f);
+      if (!k) continue;
+      activeKeys.add(k);
+      if (f.colorMode === "manual") {
+        manualKeys.add(k);
+      }
+    }
+    for (const [key, entry] of Object.entries(map)) {
+      if (manualKeys.has(key)) continue;
+      if (fixtures && fixtures.length > 0 && !activeKeys.has(key)) continue;
+      const match = findPaletteColorByHex(entry.hex);
+      const idx = match?.index ?? entry.paletteIndex;
+      if (typeof idx === "number" && idx >= 1 && idx <= FIXED_20_PALETTE.length) {
+        bump(idx);
+      }
+    }
+  };
+
+  const recordFixturesMax = (fixtures?: readonly FixtureInstance[]) => {
+    if (!fixtures) return;
+    for (const f of fixtures) {
+      if (f.colorMode === "manual") continue;
+      const match = f.color ? findPaletteColorByHex(f.color) : undefined;
+      const idx = match?.index ?? f.paletteIndex;
+      if (typeof idx === "number" && idx >= 1 && idx <= FIXED_20_PALETTE.length) {
+        bump(idx);
+      }
+    }
+  };
+
+  recordFixturesMax(options.existingFixtures);
+  recordAutoOnlyMapMax(options.modelColors, options.existingFixtures);
+
+  for (const fl of options.projectFloors ?? []) {
+    bump(fl.colorSequence);
+    recordFixturesMax(fl.fixtures);
+    recordAutoOnlyMapMax(fl.modelColors, fl.fixtures);
+  }
+
+  return maxSeq;
+}
+
+function findActiveVariantColor(
+  fixtures: readonly FixtureInstance[] | undefined,
+  requestedKey: string,
+  requestedModelName: string | undefined,
+  resolvedMap: ModelColorMap,
+): { hex: string; paletteIndex: number } | undefined {
+  if (!requestedKey || !fixtures || fixtures.length === 0) {
+    return undefined;
+  }
+  const normalizedReqModel = requestedModelName?.trim().toLowerCase() || "";
+  const matchingFixture = fixtures.find((f) => {
+    if (getModelWattageKey(f) !== requestedKey) return false;
+    if (normalizedReqModel && f.model?.trim()) {
+      return f.model.trim().toLowerCase() === normalizedReqModel;
+    }
+    return true;
+  });
+  if (!matchingFixture) {
+    return undefined;
+  }
+
+  if (matchingFixture.colorMode === "manual" && matchingFixture.color) {
+    const match = findPaletteColorByHex(matchingFixture.color);
+    return {
+      hex: match?.hex ?? matchingFixture.color,
+      paletteIndex: match?.index ?? matchingFixture.paletteIndex ?? 0,
+    };
+  }
+  if (resolvedMap[requestedKey]) {
+    return resolvedMap[requestedKey];
+  }
+  if (matchingFixture.color) {
+    const match = findPaletteColorByHex(matchingFixture.color);
+    return {
+      hex: match?.hex ?? matchingFixture.color,
+      paletteIndex: match?.index ?? matchingFixture.paletteIndex ?? 0,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Deterministically assigns a unique (Model + Wattage)-based palette color in strict
+ * monotonic sequential order (1 -> 2 -> ... -> 20 -> 1) based on the last assigned
+ * sequence number across the project.
  */
 export function computeAutomaticFixtureColor(options: AutoColorOptions): AssignedColorResult {
   const { existingFixtures = [], projectFloors = [] } = options;
 
-  // Resolve current floor model+wattage color map (preserving saved entries)
+  // Resolve current floor active model+wattage color map (pruning abandoned keys)
   const currentModelColors = resolveFloorModelColors({
     fixtures: existingFixtures,
     modelColors: options.modelColors,
   });
 
-  // Resolve project-wide assignments across all floors for cross-floor consistency
-  const projectWideColors: ModelColorMap = {};
-  for (const fl of projectFloors) {
-    const flMap = resolveFloorModelColors({
-      fixtures: fl.fixtures,
-      modelColors: fl.modelColors,
-    });
-    for (const [k, v] of Object.entries(flMap)) {
-      if (!projectWideColors[k]) {
-        projectWideColors[k] = v;
-      }
-    }
-  }
+  const lastSeq = resolveLastColorSequence({
+    projectColorSequence: options.projectColorSequence,
+    explicitSequence: options.lastColorSequence,
+    existingFixtures,
+    modelColors: currentModelColors,
+    projectFloors,
+  });
 
   const rawRequested = options.modelKey?.trim() || "";
   const requestedKey = rawRequested
@@ -288,11 +425,27 @@ export function computeAutomaticFixtureColor(options: AutoColorOptions): Assigne
           options.wattage ?? options.entry?.wattage ?? options.entry?.wattageLabel,
         )
     : getModelWattageKey(options.entry, options.wattage);
+  const requestedModelName = options.entry?.model;
 
-  // RULE 2 & 3: If this Model + Wattage combination already has an assigned color, reuse it directly!
-  const existingOnFloor = requestedKey ? currentModelColors[requestedKey] : undefined;
-  const existingInProject = requestedKey ? projectWideColors[requestedKey] : undefined;
-  const existing = existingOnFloor ?? existingInProject;
+  // Only reuse a color if at least one ACTIVE placed fixture in the project currently holds this Model + Wattage.
+  // Abandoned/deleted/changed variants never hijack new placements back to an old color.
+  let existing = findActiveVariantColor(
+    existingFixtures,
+    requestedKey,
+    requestedModelName,
+    currentModelColors,
+  );
+  if (!existing && requestedKey) {
+    for (const fl of projectFloors) {
+      const flMap = resolveFloorModelColors({
+        fixtures: fl.fixtures,
+        modelColors: fl.modelColors,
+      });
+      existing = findActiveVariantColor(fl.fixtures, requestedKey, requestedModelName, flMap);
+      if (existing) break;
+    }
+  }
+
   if (requestedKey && existing) {
     const nextMap: ModelColorMap = {
       ...currentModelColors,
@@ -304,70 +457,35 @@ export function computeAutomaticFixtureColor(options: AutoColorOptions): Assigne
       colorMode: "auto",
       modelKey: requestedKey,
       modelColors: nextMap,
+      nextColorSequence: lastSeq,
       isAllAssigned: false,
     };
   }
 
-  // Find all palette indices currently used by active models/fixtures on this floor and project
-  const usedIndices = new Set<number>();
-  for (const m of [...Object.values(currentModelColors), ...Object.values(projectWideColors)]) {
-    const match = findPaletteColorByHex(m.hex);
-    const idx = match?.index ?? m.paletteIndex;
-    if (idx >= 1 && idx <= FIXED_20_PALETTE.length) {
-      usedIndices.add(idx);
-    }
-  }
-  for (const f of existingFixtures) {
-    const match = f.color ? findPaletteColorByHex(f.color) : undefined;
-    const idx = match?.index ?? f.paletteIndex;
-    if (typeof idx === "number" && idx >= 1 && idx <= FIXED_20_PALETTE.length) {
-      usedIndices.add(idx);
-    }
-  }
-
-  // RULE 1 & 3: Find the lowest available index in 1..20
-  for (let i = 1; i <= FIXED_20_PALETTE.length; i++) {
-    if (!usedIndices.has(i)) {
-      const candidate = FIXED_20_PALETTE[i - 1];
-      const nextMap: ModelColorMap = { ...currentModelColors };
-      if (requestedKey) {
-        nextMap[requestedKey] = {
-          hex: candidate.hex,
-          paletteIndex: candidate.index,
-        };
-      }
-      return {
-        hex: candidate.hex,
-        paletteIndex: candidate.index,
-        colorMode: "auto",
-        modelKey: requestedKey || undefined,
-        modelColors: nextMap,
-        isAllAssigned: false,
-      };
-    }
-  }
-
-  // RULE 9: All 20 colors are already in use on this floor:
-  // Deterministic wrap-around to Color 1 and clear warning
-  const assignedModelCount = Object.keys(currentModelColors).length;
-  const fallbackIndex = (Math.max(0, assignedModelCount - 20) % FIXED_20_PALETTE.length) + 1;
-  const fallback = getPaletteColorByIndex(fallbackIndex);
+  // Strictly advance from the last assigned sequence number (1 -> 2 -> ... -> 20 -> 1)
+  const nextSeq = lastSeq + 1;
+  const candidateIndex = ((nextSeq - 1) % FIXED_20_PALETTE.length) + 1;
+  const candidate = getPaletteColorByIndex(candidateIndex);
   const nextMap: ModelColorMap = { ...currentModelColors };
   if (requestedKey) {
     nextMap[requestedKey] = {
-      hex: fallback.hex,
-      paletteIndex: fallback.index,
+      hex: candidate.hex,
+      paletteIndex: candidate.index,
     };
   }
 
+  const wrapped = nextSeq > FIXED_20_PALETTE.length;
   return {
-    hex: fallback.hex,
-    paletteIndex: fallback.index,
+    hex: candidate.hex,
+    paletteIndex: candidate.index,
     colorMode: "auto",
     modelKey: requestedKey || undefined,
     modelColors: nextMap,
-    isAllAssigned: true,
-    warning: "All 20 configured colors are assigned to models. Reusing palette colors.",
+    nextColorSequence: nextSeq,
+    isAllAssigned: wrapped,
+    ...(wrapped
+      ? { warning: "All 20 configured colors are assigned. Wrapping to next sequential palette color." }
+      : {}),
   };
 }
 
@@ -376,72 +494,74 @@ export interface ShiftColorOptions {
   currentColor?: string;
   /** Current 1-based palette index of the fixture before the edit */
   currentPaletteIndex?: number;
-  /** Other active fixtures remaining on the floor whose colors should be skipped when free slots exist */
+  /** Whether the edited fixture previously had a manual swatch override */
+  currentColorMode?: "auto" | "manual";
+  /** Other active fixtures on the floor */
   existingFixtures?: readonly FixtureInstance[];
   /** Updated Model + Wattage variant key to record in modelColors */
   modelKey?: string;
   /** Existing modelColors map on the floor */
   modelColors?: ModelColorMap;
+  /** Project-wide floors for monotonic sequence lookup */
+  projectFloors?: readonly {
+    fixtures?: readonly FixtureInstance[];
+    modelColors?: ModelColorMap;
+    colorSequence?: number;
+  }[];
+  /** Explicit monotonic sequence counter of the last assigned drawing color */
+  lastColorSequence?: number;
+  /** Project-wide monotonic color sequence counter */
+  projectColorSequence?: number;
 }
 
 /**
- * Shifts a fixture to the next color in the 20-color sequence (1 -> 2 -> ... -> 20 -> 1)
- * whenever the fixture itself is changed or its wattage is updated, skipping indices used
- * by other active fixtures when free slots remain.
+ * Advances a changed fixture/wattage to the next sequential color (1 -> 2 -> ... -> 20 -> 1)
+ * strictly based on the last assigned sequence number in the project.
  */
 export function shiftSequentialPaletteColor(options: ShiftColorOptions): AssignedColorResult {
   const colorMatch = options.currentColor ? findPaletteColorByHex(options.currentColor) : undefined;
   const rawIndex = colorMatch?.index ?? options.currentPaletteIndex ?? 0;
   const currentIndex = rawIndex >= 1 && rawIndex <= FIXED_20_PALETTE.length ? rawIndex : 0;
 
-  const usedIndices = new Set<number>();
-  for (const f of options.existingFixtures ?? []) {
-    const match = f.color ? findPaletteColorByHex(f.color) : undefined;
-    const idx = match?.index ?? f.paletteIndex;
-    if (typeof idx === "number" && idx >= 1 && idx <= FIXED_20_PALETTE.length) {
-      usedIndices.add(idx);
-    }
-  }
+  const baseModelColors = resolveFloorModelColors({
+    fixtures: options.existingFixtures,
+    modelColors: options.modelColors,
+  });
 
-  const nextMap: ModelColorMap = { ...(options.modelColors ?? {}) };
-  for (let step = 1; step <= FIXED_20_PALETTE.length; step++) {
-    const candidateIndex =
-      ((currentIndex - 1 + step + FIXED_20_PALETTE.length) % FIXED_20_PALETTE.length) + 1;
-    if (!usedIndices.has(candidateIndex)) {
-      const candidate = getPaletteColorByIndex(candidateIndex);
-      if (options.modelKey) {
-        nextMap[options.modelKey] = {
-          hex: candidate.hex,
-          paletteIndex: candidate.index,
-        };
-      }
-      return {
-        hex: candidate.hex,
-        paletteIndex: candidate.index,
-        colorMode: "auto",
-        modelKey: options.modelKey,
-        modelColors: nextMap,
-        isAllAssigned: false,
-      };
-    }
-  }
+  const lastSeq = resolveLastColorSequence({
+    projectColorSequence: options.projectColorSequence,
+    explicitSequence: options.lastColorSequence,
+    currentPaletteIndex: currentIndex,
+    currentColorMode: options.currentColorMode,
+    existingFixtures: options.existingFixtures,
+    modelColors: baseModelColors,
+    projectFloors: options.projectFloors,
+  });
 
-  const fallbackIndex = (currentIndex % FIXED_20_PALETTE.length) + 1;
-  const fallback = getPaletteColorByIndex(fallbackIndex);
+  const nextSeq = lastSeq + 1;
+  const nextIndex = ((nextSeq - 1) % FIXED_20_PALETTE.length) + 1;
+  const nextColor = getPaletteColorByIndex(nextIndex);
+
+  const nextMap: ModelColorMap = { ...baseModelColors };
   if (options.modelKey) {
     nextMap[options.modelKey] = {
-      hex: fallback.hex,
-      paletteIndex: fallback.index,
+      hex: nextColor.hex,
+      paletteIndex: nextColor.index,
     };
   }
+
+  const wrapped = nextSeq > FIXED_20_PALETTE.length;
   return {
-    hex: fallback.hex,
-    paletteIndex: fallback.index,
+    hex: nextColor.hex,
+    paletteIndex: nextColor.index,
     colorMode: "auto",
     modelKey: options.modelKey,
     modelColors: nextMap,
-    isAllAssigned: true,
-    warning: "All 20 configured colors are assigned. Wrapping to next palette color.",
+    nextColorSequence: nextSeq,
+    isAllAssigned: wrapped,
+    ...(wrapped
+      ? { warning: "All 20 configured colors are assigned. Wrapping to next palette color." }
+      : {}),
   };
 }
 

@@ -6,6 +6,7 @@ import { renderPdfPage } from "@/lib/editor/pdf-import";
 import {
   updateProject,
   waitForPendingSync,
+  retryProjectCloudSync,
   getPendingSyncProjectIds,
   getProjectSyncStatus,
 } from "@/hooks/use-projects";
@@ -25,6 +26,7 @@ import {
   findPaletteColorByHex,
   getModelWattageKey,
   resolveFloorModelColors,
+  resolveLastColorSequence,
 } from "@/lib/editor/palette";
 import {
   addArea,
@@ -67,6 +69,7 @@ import {
   describeFixturePatch,
   editorHistoryManager,
   getCurrentHistoryEntry,
+  HISTORY_COALESCE_WINDOW_MS,
   type CommitHistoryMeta,
   type HistoryCategory,
   type HistoryEntry,
@@ -141,6 +144,8 @@ export interface UseEditorOptions {
   initialAreas?: AreaShape[];
   /** Floor-level model color assignments */
   initialModelColors?: ModelColorMap;
+  /** Floor-level last assigned sequential color counter */
+  initialColorSequence?: number;
   /** Deleted fixture IDs preserved as tombstones */
   initialDeletedFixtureIds?: string[];
 }
@@ -337,6 +342,7 @@ export interface UseEditorResult {
   saveMode?: SaveMode;
   saveError?: string | null;
   flushAutosave: () => void;
+  flushAndWaitForSave?: () => Promise<{ saved: boolean; error?: string }>;
 }
 
 /** Reads the natural pixel size of an image object URL. */
@@ -422,6 +428,7 @@ function isDocStateUnchanged(
     areas: AreaShape[];
     meta: FloorBackground | null;
     modelColors?: ModelColorMap;
+    colorSequence?: number;
     planRotation?: PlanRotation;
     sheetOrientation?: SheetOrientation;
     deletedFixtureIds?: string[];
@@ -462,6 +469,9 @@ function isDocStateUnchanged(
   if (!colorsEqual) {
     return false;
   }
+  if ((doc.colorSequence ?? 0) !== (saved.colorSequence ?? 0)) {
+    return false;
+  }
   const docDel = doc.deletedFixtureIds ?? [];
   const savedDel = saved.deletedFixtureIds ?? [];
   if (docDel !== savedDel && (docDel.length !== savedDel.length || docDel.some((id, idx) => id !== savedDel[idx]))) {
@@ -479,6 +489,7 @@ function persistFloor(
   deletedFixtureIds?: string[],
   sheetOrientation?: SheetOrientation,
   planRotation?: PlanRotation,
+  colorSequence?: number,
 ): Floor {
   const mergedDeleted = Array.from(
     new Set([...(floor.deletedFixtureIds ?? []), ...(deletedFixtureIds ?? [])]),
@@ -490,6 +501,9 @@ function persistFloor(
     areas,
     ...(mergedDeleted.length > 0 ? { deletedFixtureIds: mergedDeleted } : {}),
   };
+  if (typeof colorSequence === "number" && Number.isFinite(colorSequence) && colorSequence > 0) {
+    next.colorSequence = Math.floor(colorSequence);
+  }
   if (sheetOrientation) {
     next.sheetOrientation = sheetOrientation;
   }
@@ -515,6 +529,20 @@ function persistFloor(
   return next;
 }
 
+const coalescedColorShiftByScope = new Map<
+  string,
+  {
+    key: string;
+    lastAt: number;
+    baseSequence: number;
+    baseById: Record<string, { color: string; paletteIndex?: number; colorMode?: "auto" | "manual" }>;
+  }
+>();
+
+function clearCoalescedColorShift(scopeKey: string): void {
+  coalescedColorShiftByScope.delete(scopeKey);
+}
+
 /**
  * Central editor state: document + Photoshop-style floor-scoped HistoryManager,
  * selection, tools, viewport, background and debounced persistence into the
@@ -534,6 +562,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     initialBackgroundOpacity,
     initialAreas,
     initialModelColors,
+    initialColorSequence,
     initialDeletedFixtureIds,
     initialSheetOrientation,
     initialPlanRotation,
@@ -551,9 +580,22 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         : 100);
 
   const projectFloorsRef = React.useRef(project.floors ?? []);
+  const projectColorSequenceRef = React.useRef<number>(
+    resolveLastColorSequence({
+      projectColorSequence: project.colorSequence,
+      projectFloors: project.floors,
+    }),
+  );
   React.useEffect(() => {
     projectFloorsRef.current = project.floors ?? [];
-  }, [project.floors]);
+    const resolved = resolveLastColorSequence({
+      projectColorSequence: project.colorSequence,
+      projectFloors: project.floors,
+    });
+    if (resolved > projectColorSequenceRef.current) {
+      projectColorSequenceRef.current = resolved;
+    }
+  }, [project.colorSequence, project.floors]);
 
   const activeScopeRef = React.useRef({
     projectId: project.id,
@@ -574,17 +616,27 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const autosaveTimersRef = React.useRef<{ markUnsaved?: number; saveTimer?: number }>({});
 
   const buildInitialDocFromOptions = React.useCallback((): EditorDoc => {
-    const floorDeleted = project.floors?.find((f) => f.id === floorId)?.deletedFixtureIds ?? [];
+    const floorFromProject = project.floors?.find((f) => f.id === floorId);
+    const floorDeleted = floorFromProject?.deletedFixtureIds ?? [];
     const mergedDeleted = new Set([...(initialDeletedFixtureIds ?? []), ...floorDeleted]);
     const cleanFixtures = initialFixtures.filter((f) => !mergedDeleted.has(f.id));
     const initialOrientation = normalizeSheetOrientation(initialSheetOrientation);
+    const resolvedModelColors = resolveFloorModelColors({
+      fixtures: cleanFixtures,
+      modelColors: initialModelColors,
+    });
+    const resolvedSeq = resolveLastColorSequence({
+      projectColorSequence: project.colorSequence,
+      explicitSequence: initialColorSequence ?? floorFromProject?.colorSequence,
+      existingFixtures: cleanFixtures,
+      modelColors: resolvedModelColors,
+      projectFloors: project.floors,
+    });
     return {
       fixtures: cleanFixtures,
       areas: initialAreas ?? [],
-      modelColors: resolveFloorModelColors({
-        fixtures: cleanFixtures,
-        modelColors: initialModelColors,
-      }),
+      modelColors: resolvedModelColors,
+      ...(resolvedSeq > 0 ? { colorSequence: resolvedSeq } : {}),
       deletedFixtureIds: Array.from(mergedDeleted),
       background: initialBackground ?? null,
       backgroundOpacity: initialOpacity,
@@ -595,11 +647,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     floorId,
     initialAreas,
     initialBackground,
+    initialColorSequence,
     initialDeletedFixtureIds,
     initialFixtures,
     initialModelColors,
     initialOpacity,
     initialSheetOrientation,
+    project.colorSequence,
     project.floors,
     resolvedInitialPlanRotation,
   ]);
@@ -1046,17 +1100,20 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   );
 
   const undo = React.useCallback(() => {
+    clearCoalescedColorShift(buildScopeKey(project.id, floorId));
     const nextTimeline = editorHistoryManager.undo(project.id, floorId);
     restoreTimelineState(nextTimeline);
   }, [floorId, project.id, restoreTimelineState]);
 
   const redo = React.useCallback(() => {
+    clearCoalescedColorShift(buildScopeKey(project.id, floorId));
     const nextTimeline = editorHistoryManager.redo(project.id, floorId);
     restoreTimelineState(nextTimeline);
   }, [floorId, project.id, restoreTimelineState]);
 
   const jumpToHistory = React.useCallback(
     (index: number) => {
+      clearCoalescedColorShift(buildScopeKey(project.id, floorId));
       const nextTimeline = editorHistoryManager.jumpTo(project.id, floorId, index);
       restoreTimelineState(nextTimeline);
     },
@@ -1385,6 +1442,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       const current = currentDoc();
       const effectiveWattage = options?.wattage ?? activeWattage ?? entry.wattages?.[0] ?? null;
       const modelKey = getModelWattageKey(entry, effectiveWattage);
+      const effectiveProjectSeq = Math.max(
+        project.colorSequence ?? 0,
+        projectColorSequenceRef.current,
+      );
       const assigned = computeAutomaticFixtureColor({
         targetPoint: at,
         existingFixtures: current.fixtures,
@@ -1393,7 +1454,15 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         wattage: effectiveWattage,
         modelColors: current.modelColors,
         projectFloors: projectFloorsRef.current,
+        projectColorSequence: effectiveProjectSeq,
+        lastColorSequence: Math.max(effectiveProjectSeq, current.colorSequence ?? 0),
       });
+      if (
+        typeof assigned.nextColorSequence === "number" &&
+        assigned.nextColorSequence > projectColorSequenceRef.current
+      ) {
+        projectColorSequenceRef.current = assigned.nextColorSequence;
+      }
 
       if (assigned.isAllAssigned) {
         console.warn(
@@ -1429,6 +1498,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         {
           ...current,
           modelColors: assigned.modelColors ?? current.modelColors,
+          ...(typeof assigned.nextColorSequence === "number" && assigned.nextColorSequence > 0
+            ? { colorSequence: assigned.nextColorSequence }
+            : {}),
         },
         fixture,
       );
@@ -1441,9 +1513,20 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         category: "fixture",
         selection: { fixtureIds: [next.id], areaId: null },
       });
+      clearCoalescedColorShift(buildScopeKey(project.id, floorId));
+      flushSaveRef.current(next.doc);
       return next.id;
     },
-    [activeWattage, commit, currentDoc, placementCct, placementFinish],
+    [
+      activeWattage,
+      commit,
+      currentDoc,
+      floorId,
+      placementCct,
+      placementFinish,
+      project.colorSequence,
+      project.id,
+    ],
   );
 
   const beginInteraction = React.useCallback((): EditorDoc => {
@@ -1468,6 +1551,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           action: action ?? "Transform Selection",
           category: category ?? "system",
         });
+        flushSaveRef.current(current);
       }
     },
     [commit],
@@ -1522,6 +1606,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       category: "fixture",
       selection: { fixtureIds: ids, areaId: null },
     });
+    flushSaveRef.current(next);
   }, [commit, currentDoc, selection]);
 
   const nudgeSelection = React.useCallback(
@@ -1566,11 +1651,6 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     [commit, currentDoc, selection],
   );
 
-  const coalescedColorShiftRef = React.useRef<{
-    key: string;
-    baseById: Record<string, { color: string; paletteIndex?: number }>;
-  } | null>(null);
-
   const applySequentialColorShiftForChanges = React.useCallback(
     (
       prevDoc: EditorDoc,
@@ -1579,14 +1659,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       patch: Partial<Omit<FixtureInstance, "id">>,
       coalesceKey?: string,
     ): EditorDoc => {
+      const scopeKey = buildScopeKey(project.id, floorId);
       if (patch.color) {
-        coalescedColorShiftRef.current = null;
+        clearCoalescedColorShift(scopeKey);
         return nextDoc;
       }
 
       const touchesFixtureOrWattage =
         patch.typeId !== undefined ||
         patch.model !== undefined ||
+        patch.symbol !== undefined ||
         patch.wattage !== undefined ||
         patch.wattageLabel !== undefined;
       if (!touchesFixtureOrWattage) {
@@ -1602,6 +1684,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         return (
           before.typeId !== after.typeId ||
           before.model !== after.model ||
+          before.symbol !== after.symbol ||
           before.wattage !== after.wattage ||
           before.wattageLabel !== after.wattageLabel
         );
@@ -1610,33 +1693,82 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         return nextDoc;
       }
 
-      // Preserve the starting color across coalesced keystrokes (e.g. typing into Model name)
-      // so a single rename shifts one step instead of skipping colors per keystroke.
-      let baseById: Record<string, { color: string; paletteIndex?: number }>;
-      if (coalesceKey && coalescedColorShiftRef.current?.key === coalesceKey) {
-        baseById = coalescedColorShiftRef.current.baseById;
+      // Preserve the starting color across rapid coalesced keystrokes (e.g. typing into Model name)
+      // within HISTORY_COALESCE_WINDOW_MS so a single rename shifts one step instead of skipping per keystroke,
+      // while separate editing sessions after the window advance to the next color in sequence.
+      const now = Date.now();
+      const existingCoalesce = coalescedColorShiftByScope.get(scopeKey);
+      let baseById: Record<
+        string,
+        { color: string; paletteIndex?: number; colorMode?: "auto" | "manual" }
+      >;
+      let runningSequence: number;
+      if (
+        coalesceKey &&
+        existingCoalesce?.key === coalesceKey &&
+        now - existingCoalesce.lastAt <= HISTORY_COALESCE_WINDOW_MS
+      ) {
+        baseById = existingCoalesce.baseById;
+        runningSequence = existingCoalesce.baseSequence;
+        coalescedColorShiftByScope.set(scopeKey, {
+          key: coalesceKey,
+          lastAt: now,
+          baseSequence: runningSequence,
+          baseById,
+        });
       } else {
         baseById = {};
         for (const fid of changedIds) {
           const before = prevById.get(fid);
           if (before) {
-            baseById[fid] = { color: before.color, paletteIndex: before.paletteIndex };
+            baseById[fid] = {
+              color: before.color,
+              paletteIndex: before.paletteIndex,
+              colorMode: before.colorMode,
+            };
           }
         }
-        coalescedColorShiftRef.current = coalesceKey ? { key: coalesceKey, baseById } : null;
+        const effectiveProjectSeq = Math.max(
+          project.colorSequence ?? 0,
+          projectColorSequenceRef.current,
+        );
+        runningSequence = resolveLastColorSequence({
+          projectColorSequence: effectiveProjectSeq,
+          explicitSequence: prevDoc.colorSequence,
+          existingFixtures: prevDoc.fixtures,
+          modelColors: prevDoc.modelColors,
+          projectFloors: projectFloorsRef.current,
+        });
+        if (coalesceKey) {
+          coalescedColorShiftByScope.set(scopeKey, {
+            key: coalesceKey,
+            lastAt: now,
+            baseSequence: runningSequence,
+            baseById,
+          });
+        } else {
+          clearCoalescedColorShift(scopeKey);
+        }
       }
 
       const changedSet = new Set(changedIds);
       const staticFixtures = nextDoc.fixtures.filter((other) => !changedSet.has(other.id));
       const occupiedFixtures: FixtureInstance[] = [...staticFixtures];
       let updatedDoc = nextDoc;
-      let nextModelColors = { ...(nextDoc.modelColors ?? {}) };
+      let nextModelColors = resolveFloorModelColors({
+        fixtures: occupiedFixtures,
+        modelColors: nextDoc.modelColors,
+      });
       const batchGroupColors = new Map<string, { hex: string; paletteIndex: number }>();
 
       for (const fid of changedIds) {
         const f = afterById.get(fid);
         if (!f) continue;
-        const base = baseById[fid] ?? { color: f.color, paletteIndex: f.paletteIndex };
+        const base = baseById[fid] ?? {
+          color: f.color,
+          paletteIndex: f.paletteIndex,
+          colorMode: f.colorMode,
+        };
         const variantKey = getModelWattageKey(f);
         const baseIndex =
           findPaletteColorByHex(base.color)?.index ?? base.paletteIndex ?? 0;
@@ -1647,11 +1779,16 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           const assigned = shiftSequentialPaletteColor({
             currentColor: base.color,
             currentPaletteIndex: base.paletteIndex,
+            currentColorMode: base.colorMode,
             existingFixtures: occupiedFixtures,
             modelKey: variantKey || undefined,
             modelColors: nextModelColors,
+            projectFloors: projectFloorsRef.current,
+            projectColorSequence: runningSequence,
+            lastColorSequence: runningSequence,
           });
           nextModelColors = assigned.modelColors ?? nextModelColors;
+          runningSequence = assigned.nextColorSequence ?? (runningSequence + 1);
           shifted = { hex: assigned.hex, paletteIndex: assigned.paletteIndex };
           if (variantKey) {
             batchGroupColors.set(batchKey, shifted);
@@ -1672,12 +1809,22 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         });
       }
 
+      if (runningSequence > projectColorSequenceRef.current) {
+        projectColorSequenceRef.current = runningSequence;
+      }
+
+      const prunedModelColors = resolveFloorModelColors({
+        fixtures: updatedDoc.fixtures,
+        modelColors: nextModelColors,
+      });
+
       return {
         ...updatedDoc,
-        modelColors: nextModelColors,
+        modelColors: prunedModelColors,
+        colorSequence: runningSequence,
       };
     },
-    [],
+    [floorId, project.colorSequence, project.id],
   );
 
   const propagateVariantColorsToProject = React.useCallback(
@@ -1716,12 +1863,19 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               currentFloorDoc.deletedFixtureIds,
               currentFloorDoc.sheetOrientation,
               currentFloorDoc.planRotation,
+              currentFloorDoc.colorSequence,
             );
           }
         }
         if (!res.changed && !currentFloorDoc) return current;
+        const nextProjectSeq = Math.max(
+          current.colorSequence ?? 0,
+          currentFloorDoc?.colorSequence ?? 0,
+          projectColorSequenceRef.current,
+        );
         return {
           ...current,
+          ...(nextProjectSeq > 0 ? { colorSequence: nextProjectSeq } : {}),
           updatedAt: nowIso,
           floors: nextFloors,
         };
@@ -1768,6 +1922,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
   const updateFixtureProps = React.useCallback(
     (id: FixtureId, patch: Partial<Omit<FixtureInstance, "id">>, coalesceKey?: string) => {
       const patchWithMode: Partial<Omit<FixtureInstance, "id">> = { ...patch };
+      if (patch.wattage !== undefined && patch.wattageLabel === undefined) {
+        // Clear any stale wattageLabel when numeric wattage changes so getModelWattageKey and exports stay in sync.
+        patchWithMode.wattageLabel = undefined;
+      }
       const paletteCol = patch.color ? findPaletteColorByHex(patch.color) : undefined;
       if (patch.color) {
         patchWithMode.colorMode = "manual";
@@ -1802,6 +1960,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         coalesceKey,
         selection: { fixtureIds: nextSelection, areaId: null },
       });
+      if (!coalesceKey) {
+        flushSaveRef.current(finalDoc);
+      }
     },
     [
       buildVariantColorUpdatesForTargets,
@@ -1818,6 +1979,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         return;
       }
       const patchWithMode: Partial<Omit<FixtureInstance, "id">> = { ...patch };
+      if (patch.wattage !== undefined && patch.wattageLabel === undefined) {
+        // Clear any stale wattageLabel when numeric wattage changes so getModelWattageKey and exports stay in sync.
+        patchWithMode.wattageLabel = undefined;
+      }
       const paletteCol = patch.color ? findPaletteColorByHex(patch.color) : undefined;
       if (patch.color) {
         patchWithMode.colorMode = "manual";
@@ -1852,6 +2017,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         category: desc.category,
         coalesceKey: opts?.coalesceKey,
       });
+      if (!opts?.coalesceKey) {
+        flushSaveRef.current(finalDoc);
+      }
     },
     [
       buildVariantColorUpdatesForTargets,
@@ -1927,6 +2095,10 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         };
       });
 
+      const effectiveProjectSeq = Math.max(
+        project.colorSequence ?? 0,
+        projectColorSequenceRef.current,
+      );
       const assigned = computeAutomaticFixtureColor({
         targetPoint: { x: target.x, y: target.y },
         existingFixtures: current.fixtures.filter((f) =>
@@ -1937,6 +2109,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         wattage: target.wattageLabel || target.wattage,
         modelColors: clearedModelColors,
         projectFloors: clearedProjectFloors,
+        projectColorSequence: effectiveProjectSeq,
+        lastColorSequence: Math.max(effectiveProjectSeq, current.colorSequence ?? 0),
       });
 
       const nextDoc = updateFixture(current, id, {
@@ -1944,6 +2118,13 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         colorMode: "auto",
         paletteIndex: assigned.paletteIndex,
       });
+      const nextColorSequence = assigned.nextColorSequence ?? current.colorSequence;
+      if (
+        typeof nextColorSequence === "number" &&
+        nextColorSequence > projectColorSequenceRef.current
+      ) {
+        projectColorSequenceRef.current = nextColorSequence;
+      }
       let syncedDoc: EditorDoc;
       if (modelKey) {
         const variantUpdates: Record<string, VariantColorUpdate> = {
@@ -1953,20 +2134,33 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             colorMode: "auto",
           },
         };
-        syncedDoc = syncAreaColorsWithFixtures(applyVariantColorMappingToDoc(nextDoc, variantUpdates));
+        syncedDoc = syncAreaColorsWithFixtures({
+          ...applyVariantColorMappingToDoc(nextDoc, variantUpdates),
+          ...(typeof nextColorSequence === "number" ? { colorSequence: nextColorSequence } : {}),
+        });
         propagateVariantColorsToProject(variantUpdates, syncedDoc);
       } else {
         syncedDoc = syncAreaColorsWithFixtures({
           ...nextDoc,
           modelColors: assigned.modelColors ?? current.modelColors,
+          ...(typeof nextColorSequence === "number" ? { colorSequence: nextColorSequence } : {}),
         });
       }
       commit(syncedDoc, {
         action: "Reset Fixture Color",
         category: "fixture",
       });
+      clearCoalescedColorShift(buildScopeKey(project.id, floorId));
+      flushSaveRef.current(syncedDoc);
     },
-    [commit, currentDoc, propagateVariantColorsToProject],
+    [
+      commit,
+      currentDoc,
+      floorId,
+      project.colorSequence,
+      project.id,
+      propagateVariantColorsToProject,
+    ],
   );
 
   /* ── Area Marking actions ────────────────────────────────────────────── */
@@ -2137,15 +2331,20 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     }
 
     if (clipboard.fixtures && clipboard.fixtures.length > 0) {
+      let maxCreationIndex = nextFixtures.reduce(
+        (max, f) => Math.max(max, f.creationIndex ?? 0),
+        0,
+      );
       for (const item of clipboard.fixtures) {
         const newId = generateId("fx");
+        maxCreationIndex += 1;
         pastedFixtureIds.push(newId);
         const duplicated: FixtureInstance = {
           ...JSON.parse(JSON.stringify(item)),
           id: newId,
           x: item.x + offset,
           y: item.y + offset,
-          creationIndex: nextFixtures.length + 1,
+          creationIndex: maxCreationIndex,
         };
         nextFixtures.push(duplicated);
       }
@@ -2176,6 +2375,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       category: pastedFixtureIds.length > 0 ? "fixture" : "shape",
       selection: nextSelection,
     });
+    flushSaveRef.current(nextDoc);
   }, [clipboard, currentDoc, commit]);
 
   /* ── Drawing Display Mode & Crop ─────────────────────────────────────── */
@@ -2790,6 +2990,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     areas: AreaShape[];
     meta: FloorBackground | null;
     modelColors?: ModelColorMap;
+    colorSequence?: number;
     planRotation?: PlanRotation;
     sheetOrientation?: SheetOrientation;
     deletedFixtureIds?: string[];
@@ -2798,6 +2999,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     areas: initialAreas ?? [],
     meta: initialBackground ?? null,
     modelColors: docState.modelColors,
+    colorSequence: docState.colorSequence,
     planRotation: resolvedInitialPlanRotation,
     sheetOrientation: normalizeSheetOrientation(initialSheetOrientation),
     deletedFixtureIds: docState.deletedFixtureIds,
@@ -2808,6 +3010,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     areas: AreaShape[];
     meta: FloorBackground | null;
     modelColors?: ModelColorMap;
+    colorSequence?: number;
     planRotation?: PlanRotation;
     sheetOrientation?: SheetOrientation;
     deletedFixtureIds?: string[];
@@ -2816,6 +3019,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     areas: initialAreas ?? [],
     meta: initialBackground ?? null,
     modelColors: docState.modelColors,
+    colorSequence: docState.colorSequence,
     planRotation: resolvedInitialPlanRotation,
     sheetOrientation: normalizeSheetOrientation(initialSheetOrientation),
     deletedFixtureIds: docState.deletedFixtureIds,
@@ -2827,11 +3031,12 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       areas: doc.areas ?? [],
       meta: backgroundMeta,
       modelColors: doc.modelColors,
+      colorSequence: doc.colorSequence,
       planRotation,
       sheetOrientation,
       deletedFixtureIds: doc.deletedFixtureIds,
     };
-  }, [doc.fixtures, doc.areas, doc.modelColors, doc.deletedFixtureIds, backgroundMeta, planRotation, sheetOrientation]);
+  }, [doc.fixtures, doc.areas, doc.modelColors, doc.colorSequence, doc.deletedFixtureIds, backgroundMeta, planRotation, sheetOrientation]);
 
   const clearPendingAutosaveTimers = React.useCallback(() => {
     if (autosaveTimersRef.current.markUnsaved !== undefined) {
@@ -2855,6 +3060,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       const areas = docToPersist.areas ?? [];
       const meta = docToPersist.background !== undefined ? docToPersist.background : metaToPersist;
       const modelColors = docToPersist.modelColors;
+      const colorSequence = docToPersist.colorSequence;
       const deletedFixtureIds = docToPersist.deletedFixtureIds;
       const orientation = docToPersist.sheetOrientation;
       const rotationToPersist = normalizePlanRotation(docToPersist.planRotation ?? meta?.rotation);
@@ -2886,6 +3092,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               deletedFixtureIds,
               orientation,
               rotationToPersist,
+              colorSequence,
             )
             : persistFloor(
               { id: scope.floorId, name: scope.floorName, fixtures: [], areas: [] },
@@ -2896,11 +3103,18 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               deletedFixtureIds,
               orientation,
               rotationToPersist,
+              colorSequence,
             );
         const nextFloors = [...floors];
         nextFloors[index >= 0 ? index : nextFloors.length] = nextFloor;
+        const nextProjectSeq = Math.max(
+          current.colorSequence ?? 0,
+          colorSequence ?? 0,
+          activeScopeRef.current.projectId === scope.projectId ? projectColorSequenceRef.current : 0,
+        );
         return {
           ...current,
+          ...(nextProjectSeq > 0 ? { colorSequence: nextProjectSeq } : {}),
           updatedAt: nowIso,
           floors: nextFloors,
         };
@@ -2919,6 +3133,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         areas,
         meta,
         modelColors,
+        colorSequence,
         planRotation: rotationToPersist,
         sheetOrientation: orientation,
         deletedFixtureIds,
@@ -3040,6 +3255,75 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     flushSaveRef.current = flushSave;
   }, [flushSave]);
 
+  const flushAndWaitForSave = React.useCallback(async (): Promise<{
+    saved: boolean;
+    error?: string;
+  }> => {
+    const scopeProjectId = activeScopeRef.current.projectId;
+    flushSave();
+    if (!isCloudConfigured()) {
+      return { saved: true };
+    }
+    try {
+      const isAuth = await isUserAuthenticated();
+      if (!isAuth) {
+        const msg = "Sign in to Supabase Cloud to save changes.";
+        if (mountedRef.current) {
+          setSaveMode("local");
+          setSaveError(msg);
+          setSaveStatus("error");
+        }
+        return { saved: false, error: msg };
+      }
+
+      let syncStatus = getProjectSyncStatus(scopeProjectId);
+      const hasPending = getPendingSyncProjectIds().has(scopeProjectId);
+      if (syncStatus.status === "error" || (hasPending && syncStatus.status !== "synced")) {
+        syncStatus = await retryProjectCloudSync(scopeProjectId);
+      } else {
+        await waitForPendingSync(scopeProjectId);
+        syncStatus = getProjectSyncStatus(scopeProjectId);
+      }
+
+      if (syncStatus.lastSyncedAt) {
+        lastHydratedProjectTimeRef.current = Math.max(
+          lastHydratedProjectTimeRef.current,
+          new Date(syncStatus.lastSyncedAt).getTime(),
+        );
+      }
+
+      const stillPending = getPendingSyncProjectIds().has(scopeProjectId);
+      if (syncStatus.status === "error") {
+        const errMsg = syncStatus.error ?? "Cloud sync failed";
+        if (mountedRef.current) {
+          setSaveStatus("error");
+          setSaveError(errMsg);
+        }
+        return { saved: false, error: errMsg };
+      }
+      if (stillPending) {
+        const errMsg = "Changes are still waiting to finish uploading to Supabase Cloud.";
+        if (mountedRef.current) {
+          setSaveStatus("pending_sync");
+        }
+        return { saved: false, error: errMsg };
+      }
+
+      if (mountedRef.current) {
+        setSaveStatus("saved");
+        setSaveError(null);
+      }
+      return { saved: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save changes to Supabase Cloud.";
+      if (mountedRef.current) {
+        setSaveStatus("error");
+        setSaveError(msg);
+      }
+      return { saved: false, error: msg };
+    }
+  }, [flushSave]);
+
   // Handle direct floorId / project.id prop changes safely even when caller does not remount via key.
   React.useEffect(() => {
     const prevScope = activeScopeRef.current;
@@ -3072,14 +3356,35 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     }
 
     // 4. Switch active scope and hydrate state strictly for the newly selected floor
+    const projectChanged = prevScope.projectId !== project.id;
     activeScopeRef.current = {
       projectId: project.id,
       floorId,
       floorName,
     };
+    if (projectChanged) {
+      projectColorSequenceRef.current = resolveLastColorSequence({
+        projectColorSequence: project.colorSequence,
+        projectFloors: project.floors,
+      });
+    } else {
+      const floorMax = resolveLastColorSequence({
+        projectColorSequence: project.colorSequence,
+        projectFloors: project.floors,
+      });
+      if (floorMax > projectColorSequenceRef.current) {
+        projectColorSequenceRef.current = floorMax;
+      }
+    }
     wasFloorPresentRef.current = Boolean(project.floors?.some((f) => f.id === floorId));
 
-    const nextInitialDoc = buildInitialDocFromOptions();
+    const builtInitialDoc = buildInitialDocFromOptions();
+    const monotonicSeq = Math.max(
+      projectColorSequenceRef.current,
+      builtInitialDoc.colorSequence ?? 0,
+    );
+    const nextInitialDoc: EditorDoc =
+      monotonicSeq > 0 ? { ...builtInitialDoc, colorSequence: monotonicSeq } : builtInitialDoc;
     editorHistoryManager.pruneOtherProjects(project.id);
     const existing = editorHistoryManager.getTimeline(project.id, floorId, nextInitialDoc);
     const nextTimeline = !areEditorDocsEqual(getCurrentHistoryEntry(existing).snapshot, nextInitialDoc)
@@ -3110,6 +3415,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       areas: nextSnapshot.areas ?? [],
       meta: nextMeta,
       modelColors: nextSnapshot.modelColors,
+      colorSequence: nextSnapshot.colorSequence,
       planRotation: nextRotation,
       sheetOrientation: nextOrientation,
       deletedFixtureIds: nextSnapshot.deletedFixtureIds,
@@ -3138,6 +3444,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     initialOpacity,
     initialSheetOrientation,
     persistFloorSnapshotForScope,
+    project.colorSequence,
     project.createdAt,
     project.floors,
     project.id,
@@ -3193,10 +3500,21 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     };
   }, [doc, liveDoc, backgroundMeta, flushSave, project.id, floorId]);
 
-  // Flush any pending unsaved changes immediately on unmount or beforeunload
+  // Flush any pending unsaved changes immediately on unmount or beforeunload, and warn on close if unsaved
   React.useEffect(() => {
-    const handleBeforeUnload = () => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       flushSaveRef.current();
+      const hasUnsavedOrPending =
+        liveDocRef.current !== null ||
+        saveStatusRef.current === "unsaved" ||
+        saveStatusRef.current === "saving" ||
+        saveStatusRef.current === "pending_sync" ||
+        saveStatusRef.current === "error" ||
+        getPendingSyncProjectIds().has(activeScopeRef.current.projectId);
+      if (hasUnsavedOrPending) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
 
@@ -3240,6 +3558,14 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     const incomingFixtures = currentFloor.fixtures ?? [];
     const incomingAreas = currentFloor.areas ?? [];
     const incomingModelColors = currentFloor.modelColors ?? {};
+    const incomingColorSequence = Math.max(
+      project.colorSequence ?? 0,
+      currentFloor.colorSequence ?? 0,
+      projectColorSequenceRef.current,
+    );
+    if (incomingColorSequence > projectColorSequenceRef.current) {
+      projectColorSequenceRef.current = incomingColorSequence;
+    }
     const incomingOrientation = normalizeSheetOrientation(currentFloor.sheetOrientation);
     const incomingBackground = currentFloor.background ?? null;
     const incomingPlanRotation = normalizePlanRotation(
@@ -3253,6 +3579,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       areas: incomingAreas,
       meta: incomingBackground,
       modelColors: incomingModelColors,
+      colorSequence: incomingColorSequence,
       planRotation: incomingPlanRotation,
       sheetOrientation: incomingOrientation,
       deletedFixtureIds: incomingDeletedIds,
@@ -3264,6 +3591,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       fixtures: incomingFixtures,
       areas: incomingAreas,
       modelColors: incomingModelColors,
+      ...(incomingColorSequence > 0 ? { colorSequence: incomingColorSequence } : {}),
       ...(incomingDeletedIds ? { deletedFixtureIds: incomingDeletedIds } : {}),
       sheetOrientation: incomingOrientation,
       planRotation: incomingPlanRotation,
@@ -3546,5 +3874,6 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     saveMode,
     saveError,
     flushAutosave: flushSave,
+    flushAndWaitForSave,
   };
 }

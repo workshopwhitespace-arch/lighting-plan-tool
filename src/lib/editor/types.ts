@@ -79,6 +79,8 @@ export interface EditorDoc {
   areas?: AreaShape[];
   /** Model-based color assignments */
   modelColors?: ModelColorMap;
+  /** Monotonically increasing count/sequence of the last assigned automatic palette color (1..20..N) */
+  colorSequence?: number;
   /** Tombstones for reliably preventing deleted fixtures from reappearing */
   deletedFixtureIds?: string[];
   /** Floor background drawing metadata (including plan layout, crop, opacity, lock, etc.) */

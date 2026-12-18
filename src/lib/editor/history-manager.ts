@@ -96,6 +96,9 @@ export function cloneEditorDocSnapshot(doc: EditorDoc): EditorDoc {
     fixtures,
     ...(areas !== undefined ? { areas } : {}),
     ...(modelColors !== undefined ? { modelColors } : {}),
+    ...(typeof doc.colorSequence === "number" && Number.isFinite(doc.colorSequence)
+      ? { colorSequence: doc.colorSequence }
+      : {}),
     ...(deletedFixtureIds !== undefined ? { deletedFixtureIds } : {}),
     ...(background !== undefined ? { background } : {}),
     ...(doc.backgroundOpacity !== undefined
@@ -130,6 +133,7 @@ export function areEditorDocsEqual(a: EditorDoc, b: EditorDoc): boolean {
   if (a.backgroundOpacity !== b.backgroundOpacity) return false;
   if (a.sheetOrientation !== b.sheetOrientation) return false;
   if ((a.planRotation ?? 0) !== (b.planRotation ?? 0)) return false;
+  if ((a.colorSequence ?? 0) !== (b.colorSequence ?? 0)) return false;
   if (a.fixtures.length !== b.fixtures.length) return false;
 
   const areasA = a.areas ?? [];

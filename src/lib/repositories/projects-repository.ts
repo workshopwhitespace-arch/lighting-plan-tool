@@ -8,7 +8,12 @@ import {
 } from "@/lib/projects";
 import type { FixtureInstance, PlanRotation } from "@/lib/editor/types";
 import { normalizePlanRotation } from "@/lib/editor/plan-rotation";
-import { findPaletteColorByHex, DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
+import {
+  DEFAULT_PALETTE_COLOR,
+  findPaletteColorByHex,
+  getPaletteColorByIndex,
+  resolveLastColorSequence,
+} from "@/lib/editor/palette";
 import { normalizeSymbolType, toLegacyDatabaseSymbol, VALID_SYMBOLS, type SymbolType } from "@/lib/fixtures/library";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
 import { upsertDrawingMetadata } from "@/lib/supabase/drawings-sync";
@@ -29,6 +34,7 @@ export interface CloudSyncResult {
 interface FloorMetaPayload {
   areas?: Floor["areas"];
   modelColors?: Floor["modelColors"];
+  colorSequence?: Floor["colorSequence"];
   sheetOrientation?: Floor["sheetOrientation"];
   planRotation?: PlanRotation;
   backgroundOpacity?: Floor["backgroundOpacity"];
@@ -51,6 +57,7 @@ function parseSingleCloudProject(
 ): Project {
   let userNotes = p.notes || "";
   let revision = 1;
+  let projectColorSequence: number | undefined = undefined;
   let floorsMeta: Record<string, FloorMetaPayload> = {};
   let finalPageContent: Project["finalPageContent"] = undefined;
   let exportSettings: Project["exportSettings"] = undefined;
@@ -60,6 +67,9 @@ function parseSingleCloudProject(
       const env = JSON.parse(p.notes);
       userNotes = env.userNotes ?? "";
       revision = env.revision ?? 1;
+      if (typeof env.colorSequence === "number" && Number.isFinite(env.colorSequence) && env.colorSequence > 0) {
+        projectColorSequence = Math.floor(env.colorSequence);
+      }
       floorsMeta = (env.floorsMeta as Record<string, FloorMetaPayload>) ?? {};
       finalPageContent = env.finalPageContent ?? undefined;
       exportSettings = env.exportSettings ?? undefined;
@@ -88,8 +98,6 @@ function parseSingleCloudProject(
   const fixturesByFloor = new Map<string, FixtureInstance[]>();
   for (const f of dbFixtures) {
     const list = fixturesByFloor.get(f.floor_id) || [];
-    const color = f.color || DEFAULT_PALETTE_COLOR.hex;
-    const match = findPaletteColorByHex(color);
     let canonicalSymbol = normalizeSymbolType(f.symbol);
     let cctValue = f.cct || "";
     let rotation = 0;
@@ -122,6 +130,14 @@ function parseSingleCloudProject(
         // Ignore JSON parse error
       }
     }
+
+    const fallbackHex =
+      typeof parsedPaletteIndex === "number" && parsedPaletteIndex >= 1
+        ? getPaletteColorByIndex(parsedPaletteIndex).hex
+        : DEFAULT_PALETTE_COLOR.hex;
+    const rawColor = typeof f.color === "string" && f.color.trim() ? f.color.trim() : fallbackHex;
+    const match = findPaletteColorByHex(rawColor);
+    const color = match ? match.hex : rawColor;
 
     list.push({
       id: f.id,
@@ -161,6 +177,9 @@ function parseSingleCloudProject(
       fixtures: fixturesByFloor.get(f.id) || [],
       areas,
       modelColors: floorMeta?.modelColors,
+      ...(typeof floorMeta?.colorSequence === "number" && Number.isFinite(floorMeta.colorSequence)
+        ? { colorSequence: floorMeta.colorSequence }
+        : {}),
       sheetOrientation: floorMeta?.sheetOrientation,
       ...(floorRotation !== undefined ? { rotation: floorRotation } : {}),
       backgroundOpacity: floorMeta?.backgroundOpacity,
@@ -182,18 +201,167 @@ function parseSingleCloudProject(
     return floor;
   });
 
+  const resolvedProjectColorSequence = resolveLastColorSequence({
+    projectColorSequence,
+    projectFloors: floors,
+  });
+
   return {
     id: p.id,
     name: p.name,
     client: p.client || "",
     notes: userNotes,
     revision,
+    ...(resolvedProjectColorSequence > 0 ? { colorSequence: resolvedProjectColorSequence } : {}),
     createdAt: p.created_at,
     updatedAt: p.updated_at || p.created_at,
     floors,
     finalPageContent,
     exportSettings,
   };
+}
+
+const FIXTURE_PAGE_SIZE = 1000;
+const FLOOR_IN_CHUNK_SIZE = 200;
+const FIXTURE_UPSERT_BATCH_SIZE = 100;
+
+async function fetchAllDrawingsForFloors(
+  supabase: NonNullable<ReturnType<typeof getBrowserSupabase>>,
+  floorIds: string[],
+): Promise<{ data: DbDrawing[] | null; error: { message: string } | null }> {
+  const rows: DbDrawing[] = [];
+  for (let i = 0; i < floorIds.length; i += FLOOR_IN_CHUNK_SIZE) {
+    const chunk = floorIds.slice(i, i + FLOOR_IN_CHUNK_SIZE);
+    const { data, error } = await supabase
+      .from("drawings")
+      .select("*")
+      .in("floor_id", chunk);
+    if (error) {
+      return { data: null, error };
+    }
+    if (data && data.length > 0) {
+      rows.push(...data);
+    }
+  }
+  return { data: rows, error: null };
+}
+
+async function fetchAllFixtureInstancesForFloors(
+  supabase: NonNullable<ReturnType<typeof getBrowserSupabase>>,
+  floorIds: string[],
+): Promise<{ data: DbFixtureInstance[] | null; error: { message: string } | null }> {
+  const byId = new Map<string, DbFixtureInstance>();
+  const ordered: DbFixtureInstance[] = [];
+
+  const appendRows = (rows: DbFixtureInstance[]) => {
+    for (const row of rows) {
+      if (!row?.id) continue;
+      if (!byId.has(row.id)) {
+        byId.set(row.id, row);
+        ordered.push(row);
+      }
+    }
+  };
+
+  for (let i = 0; i < floorIds.length; i += FLOOR_IN_CHUNK_SIZE) {
+    const chunk = floorIds.slice(i, i + FLOOR_IN_CHUNK_SIZE);
+    let offset = 0;
+    while (true) {
+      const baseQuery = supabase
+        .from("fixture_instances")
+        .select("*")
+        .in("floor_id", chunk)
+        .order("created_at", { ascending: true });
+
+      const maybeRange = (baseQuery as unknown as {
+        range?: (
+          from: number,
+          to: number,
+        ) => Promise<{ data: DbFixtureInstance[] | null; error: { message: string } | null }>;
+      }).range;
+
+      if (typeof maybeRange === "function") {
+        const { data, error } = await maybeRange.call(
+          baseQuery,
+          offset,
+          offset + FIXTURE_PAGE_SIZE - 1,
+        );
+        if (error) {
+          return { data: null, error };
+        }
+        const pageRows = data || [];
+        appendRows(pageRows);
+        if (pageRows.length < FIXTURE_PAGE_SIZE) {
+          break;
+        }
+        offset += FIXTURE_PAGE_SIZE;
+      } else {
+        const { data, error } = await baseQuery;
+        if (error) {
+          return { data: null, error };
+        }
+        appendRows(data || []);
+        break;
+      }
+    }
+  }
+
+  return { data: ordered, error: null };
+}
+
+async function fetchExistingFixtureRowsForFloor(
+  supabase: NonNullable<ReturnType<typeof getBrowserSupabase>>,
+  floorId: string,
+): Promise<{ data: { id: string; floor_id?: string }[] | null; error: { message: string } | null }> {
+  const byId = new Map<string, { id: string; floor_id?: string }>();
+  let offset = 0;
+  while (true) {
+    const baseQuery = supabase
+      .from("fixture_instances")
+      .select("id, floor_id")
+      .eq("floor_id", floorId);
+
+    const maybeRange = (baseQuery as unknown as {
+      range?: (
+        from: number,
+        to: number,
+      ) => Promise<{ data: { id: string; floor_id?: string }[] | null; error: { message: string } | null }>;
+    }).range;
+
+    if (typeof maybeRange === "function") {
+      const { data, error } = await maybeRange.call(
+        baseQuery,
+        offset,
+        offset + FIXTURE_PAGE_SIZE - 1,
+      );
+      if (error) {
+        return { data: null, error };
+      }
+      const pageRows = data || [];
+      for (const row of pageRows) {
+        if (row?.id && !byId.has(row.id)) {
+          byId.set(row.id, row);
+        }
+      }
+      if (pageRows.length < FIXTURE_PAGE_SIZE) {
+        break;
+      }
+      offset += FIXTURE_PAGE_SIZE;
+    } else {
+      const { data, error } = await baseQuery;
+      if (error) {
+        return { data: null, error };
+      }
+      for (const row of data || []) {
+        if (row?.id && !byId.has(row.id)) {
+          byId.set(row.id, row);
+        }
+      }
+      break;
+    }
+  }
+
+  return { data: Array.from(byId.values()), error: null };
 }
 
 /**
@@ -248,18 +416,14 @@ export async function fetchProjectsFromCloud(): Promise<Project[] | null> {
 
   const floorIds = (dbFloors || []).map((f) => f.id);
 
-  // 3. Fetch drawings and fixture instances
+  // 3. Fetch drawings and paginated fixture instances
   let dbDrawings: DbDrawing[] = [];
   let dbFixtures: DbFixtureInstance[] = [];
 
   if (floorIds.length > 0) {
     const [drawingsRes, fixturesRes] = await Promise.all([
-      supabase.from("drawings").select("*").in("floor_id", floorIds),
-      supabase
-        .from("fixture_instances")
-        .select("*")
-        .in("floor_id", floorIds)
-        .order("created_at", { ascending: true }),
+      fetchAllDrawingsForFloors(supabase, floorIds),
+      fetchAllFixtureInstancesForFloors(supabase, floorIds),
     ]);
     if (drawingsRes.error || fixturesRes.error) {
       console.warn("Failed to fetch cloud drawings or fixture instances:", {
@@ -341,12 +505,8 @@ export async function fetchProjectByIdFromCloud(
 
   if (floorIds.length > 0) {
     const [drawingsRes, fixturesRes] = await Promise.all([
-      supabase.from("drawings").select("*").in("floor_id", floorIds),
-      supabase
-        .from("fixture_instances")
-        .select("*")
-        .in("floor_id", floorIds)
-        .order("created_at", { ascending: true }),
+      fetchAllDrawingsForFloors(supabase, floorIds),
+      fetchAllFixtureInstancesForFloors(supabase, floorIds),
     ]);
     if (drawingsRes.error || fixturesRes.error) {
       console.warn("Failed to fetch cloud drawings or fixture instances for project:", projectId, {
@@ -402,6 +562,7 @@ export async function syncProjectToCloudWithResult(
       floorsMeta[fl.id] = {
         areas: fl.areas ?? [],
         modelColors: fl.modelColors,
+        ...(typeof fl.colorSequence === "number" ? { colorSequence: fl.colorSequence } : {}),
         sheetOrientation: fl.sheetOrientation,
         ...(flRotation !== 0 ? { planRotation: flRotation } : {}),
         backgroundOpacity: fl.backgroundOpacity,
@@ -414,11 +575,16 @@ export async function syncProjectToCloudWithResult(
       };
     }
 
+    const projectColorSequence = resolveLastColorSequence({
+      projectColorSequence: project.colorSequence,
+      projectFloors: floors,
+    });
     const nextRevision = (project.revision ?? 0) + 1;
     const notesPayload = JSON.stringify({
       __lumen_v1: true,
       userNotes: project.notes || "",
       revision: nextRevision,
+      ...(projectColorSequence > 0 ? { colorSequence: projectColorSequence } : {}),
       floorsMeta,
       finalPageContent: project.finalPageContent ?? null,
       exportSettings: project.exportSettings ?? null,
@@ -465,6 +631,7 @@ export async function syncProjectToCloudWithResult(
         __lumen_v1: true,
         userNotes: project.notes || "",
         revision: 0,
+        ...(projectColorSequence > 0 ? { colorSequence: projectColorSequence } : {}),
         floorsMeta,
         finalPageContent: project.finalPageContent ?? null,
         exportSettings: project.exportSettings ?? null,
@@ -522,6 +689,7 @@ export async function syncProjectToCloudWithResult(
           __lumen_v1: true,
           userNotes: project.notes || "",
           revision: 0,
+          ...(projectColorSequence > 0 ? { colorSequence: projectColorSequence } : {}),
           floorsMeta,
           finalPageContent: project.finalPageContent ?? null,
           exportSettings: project.exportSettings ?? null,
@@ -574,8 +742,15 @@ export async function syncProjectToCloudWithResult(
 
       // Sync fixture instances strictly scoped to this floor
       const fixtures = floor.fixtures ?? [];
-      const currentFixtureIds = new Set(fixtures.map((f) => f.id));
       const tombstonedIds = new Set(floor.deletedFixtureIds ?? []);
+      const validFixtureById = new Map<string, (typeof fixtures)[number]>();
+      for (const fix of fixtures) {
+        if (fix.id && !tombstonedIds.has(fix.id)) {
+          validFixtureById.set(fix.id, fix);
+        }
+      }
+      const validFixtures = Array.from(validFixtureById.values());
+      const currentFixtureIds = new Set(validFixtures.map((f) => f.id));
       const otherFloorFixtureIds = new Set<string>();
       for (const other of floors) {
         if (other.id === floor.id) continue;
@@ -584,11 +759,66 @@ export async function syncProjectToCloudWithResult(
         }
       }
 
-      // Fetch existing fixtures in Supabase for this floor to detect deletions
-      const { data: dbExistingFixtures, error: fetchFixErr } = await supabase
-        .from("fixture_instances")
-        .select("id")
-        .eq("floor_id", floor.id);
+      // 3a. Upsert current valid fixtures in atomic batches FIRST so partial/network errors
+      // never delete previously committed rows before replacement rows are safely saved.
+      const upsertRows = validFixtures.map((fix) => {
+        const fixtureMeta = {
+          cct: fix.cct || "",
+          symbol: fix.symbol,
+          rotation: fix.rotation ?? 0,
+          scale: fix.scale ?? 1.0,
+          wattageLabel: fix.wattageLabel,
+          ...(fix.colorMode ? { colorMode: fix.colorMode } : {}),
+          ...(typeof fix.paletteIndex === "number" ? { paletteIndex: fix.paletteIndex } : {}),
+          ...(typeof fix.creationIndex === "number" ? { creationIndex: fix.creationIndex } : {}),
+        };
+        return {
+          id: fix.id,
+          floor_id: floor.id,
+          type_id: fix.typeId,
+          model: fix.model,
+          wattage: fix.wattage || 0,
+          finish: fix.finish || "",
+          cct: JSON.stringify(fixtureMeta),
+          color: fix.color || DEFAULT_PALETTE_COLOR.hex,
+          symbol: fix.symbol,
+          x: fix.x || 0,
+          y: fix.y || 0,
+          is_automated: Boolean(fix.isAutomated),
+          updated_at: updatedAt,
+        };
+      });
+
+      for (let batchStart = 0; batchStart < upsertRows.length; batchStart += FIXTURE_UPSERT_BATCH_SIZE) {
+        const batch = upsertRows.slice(batchStart, batchStart + FIXTURE_UPSERT_BATCH_SIZE);
+        let { error: upsertErr } = await supabase
+          .from("fixture_instances")
+          .upsert(batch, { onConflict: "id" });
+
+        if (
+          upsertErr &&
+          (upsertErr.code === "23514" ||
+            upsertErr.message?.includes("symbol_check") ||
+            upsertErr.message?.includes("check constraint"))
+        ) {
+          const legacyBatch = batch.map((row) => ({
+            ...row,
+            symbol: toLegacyDatabaseSymbol(row.symbol) as SymbolType,
+          }));
+          const retryRes = await supabase
+            .from("fixture_instances")
+            .upsert(legacyBatch, { onConflict: "id" });
+          upsertErr = retryRes.error;
+        }
+
+        if (upsertErr) {
+          throw new Error(`Failed to upsert fixture instance in cloud: ${upsertErr.message}`);
+        }
+      }
+
+      // 3b. Only AFTER all upserts on this floor succeed, delete removed/tombstoned rows for this floor
+      const { data: dbExistingFixtures, error: fetchFixErr } =
+        await fetchExistingFixtureRowsForFloor(supabase, floor.id);
 
       if (fetchFixErr) {
         throw new Error(`Failed to query existing cloud fixtures for deletion: ${fetchFixErr.message}`);
@@ -597,95 +827,38 @@ export async function syncProjectToCloudWithResult(
       const toDeleteIds = new Set<string>();
       if (dbExistingFixtures && dbExistingFixtures.length > 0) {
         for (const f of dbExistingFixtures) {
+          if (f.floor_id && f.floor_id !== floor.id) continue;
+          if (otherFloorFixtureIds.has(f.id)) continue;
           if (!currentFixtureIds.has(f.id) || tombstonedIds.has(f.id)) {
             toDeleteIds.add(f.id);
           }
         }
       }
       for (const id of tombstonedIds) {
-        if (!otherFloorFixtureIds.has(id)) {
+        if (!currentFixtureIds.has(id) && !otherFloorFixtureIds.has(id)) {
           toDeleteIds.add(id);
         }
       }
 
       if (toDeleteIds.size > 0) {
-        const { error: delErr } = await supabase
-          .from("fixture_instances")
-          .delete()
-          .in("id", Array.from(toDeleteIds));
-        if (delErr) {
-          throw new Error(`Failed to delete removed fixture instances in cloud: ${delErr.message}`);
+        const allDeleteIds = Array.from(toDeleteIds);
+        for (let delStart = 0; delStart < allDeleteIds.length; delStart += FLOOR_IN_CHUNK_SIZE) {
+          const deleteChunk = allDeleteIds.slice(delStart, delStart + FLOOR_IN_CHUNK_SIZE);
+          const delQuery = supabase
+            .from("fixture_instances")
+            .delete()
+            .in("id", deleteChunk);
+          const { error: delErr } =
+            typeof (delQuery as unknown as { eq?: unknown }).eq === "function"
+              ? await (delQuery as unknown as {
+                  eq: (col: string, val: string) => Promise<{ error: { message: string } | null }>;
+                }).eq("floor_id", floor.id)
+              : await delQuery;
+          if (delErr) {
+            throw new Error(`Failed to delete removed fixture instances in cloud: ${delErr.message}`);
+          }
         }
       }
-
-      // Upsert current fixtures in parallel (strictly filtering out any tombstoned IDs)
-      const validFixtures = fixtures.filter((f) => f.id && !tombstonedIds.has(f.id));
-      await Promise.all(
-        validFixtures.map(async (fix) => {
-          const fixtureMeta = {
-            cct: fix.cct || "",
-            symbol: fix.symbol,
-            rotation: fix.rotation ?? 0,
-            scale: fix.scale ?? 1.0,
-            wattageLabel: fix.wattageLabel,
-            ...(fix.colorMode ? { colorMode: fix.colorMode } : {}),
-            ...(typeof fix.paletteIndex === "number" ? { paletteIndex: fix.paletteIndex } : {}),
-            ...(typeof fix.creationIndex === "number" ? { creationIndex: fix.creationIndex } : {}),
-          };
-          const packedCct = JSON.stringify(fixtureMeta);
-
-          let { error: upsertErr } = await supabase.from("fixture_instances").upsert(
-            {
-              id: fix.id,
-              floor_id: floor.id,
-              type_id: fix.typeId,
-              model: fix.model,
-              wattage: fix.wattage || 0,
-              finish: fix.finish || "",
-              cct: packedCct,
-              color: fix.color || DEFAULT_PALETTE_COLOR.hex,
-              symbol: fix.symbol,
-              x: fix.x || 0,
-              y: fix.y || 0,
-              is_automated: Boolean(fix.isAutomated),
-              updated_at: updatedAt,
-            },
-            { onConflict: "id" },
-          );
-
-          if (
-            upsertErr &&
-            (upsertErr.code === "23514" ||
-              upsertErr.message?.includes("symbol_check") ||
-              upsertErr.message?.includes("check constraint"))
-          ) {
-            const legacySymbol = toLegacyDatabaseSymbol(fix.symbol);
-            const retryRes = await supabase.from("fixture_instances").upsert(
-              {
-                id: fix.id,
-                floor_id: floor.id,
-                type_id: fix.typeId,
-                model: fix.model,
-                wattage: fix.wattage || 0,
-                finish: fix.finish || "",
-                cct: packedCct,
-                color: fix.color || DEFAULT_PALETTE_COLOR.hex,
-                symbol: legacySymbol as SymbolType,
-                x: fix.x || 0,
-                y: fix.y || 0,
-                is_automated: Boolean(fix.isAutomated),
-                updated_at: updatedAt,
-              },
-              { onConflict: "id" },
-            );
-            upsertErr = retryRes.error;
-          }
-
-          if (upsertErr) {
-            throw new Error(`Failed to upsert fixture instance in cloud: ${upsertErr.message}`);
-          }
-        }),
-      );
     }
 
     // 4. Finalize project revision & metadata ONLY after all floors, drawings, and fixtures succeeded

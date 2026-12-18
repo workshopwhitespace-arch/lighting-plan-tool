@@ -7,7 +7,7 @@ import {
   type ResolvedFixtureThumbnail,
 } from "@/lib/export/fixture-image-resolver";
 import type { SymbolType, FixtureInstance } from "@/lib/editor/types";
-import { FIXED_20_PALETTE } from "@/lib/editor/palette";
+import { DEFAULT_PALETTE_COLOR, FIXED_20_PALETTE } from "@/lib/editor/palette";
 import { getProjectExportSettings, type ExportOptions, type ExportQuality } from "@/lib/export/types";
 
 export interface CustomLegendDefinition {
@@ -201,7 +201,7 @@ export function buildLegendItemsFromFinalContent(
       const modelKey = (f.model || "").trim().toLowerCase();
       const typeIdKey = (f.typeId || "").trim().toLowerCase();
       const info: PlacedFixtureInfo = {
-        color: f.color || "#F59E0B",
+        color: f.color || DEFAULT_PALETTE_COLOR.hex,
         symbol: (f.symbol as SymbolType) || "downlight",
         wattage: f.wattage,
         wattageLabel: f.wattageLabel,
@@ -335,14 +335,22 @@ export function buildLegendItemsFromFinalContent(
           const variantKey = `${key}::${normalizedEntryWattage}`;
           const fx = pMap.get(variantKey);
           if (fx) return { fixture: fx };
-          const mc = cMap.get(variantKey);
-          if (mc) return { modelColor: mc };
         }
       }
       for (const key of allIdentifiers) {
         if (!key) continue;
         const fx = pMap.get(key);
         if (fx) return { fixture: fx };
+      }
+      if (normalizedEntryWattage) {
+        for (const key of allIdentifiers) {
+          if (!key) continue;
+          const mc = cMap.get(`${key}::${normalizedEntryWattage}`);
+          if (mc) return { modelColor: mc };
+        }
+      }
+      for (const key of allIdentifiers) {
+        if (!key) continue;
         const mc = cMap.get(key);
         if (mc) return { modelColor: mc };
       }
@@ -366,13 +374,12 @@ export function buildLegendItemsFromFinalContent(
         (f) => f.model.toLowerCase() === firstOptKey,
       );
 
-    const paletteColor = FIXED_20_PALETTE[entryIdx % FIXED_20_PALETTE.length]?.hex ?? "#E06D85";
     const parentColor: string =
       matchedFixture?.color ||
       matchedModelColor ||
       entry.color ||
       firstOpt?.color ||
-      paletteColor;
+      DEFAULT_PALETTE_COLOR.hex;
 
     const parentSymbol: SymbolType =
       matchedFixture?.symbol ||
@@ -453,7 +460,7 @@ export function buildLegendItemsFromFinalContent(
     if (!fModel) continue;
     const fKey = fModel.toLowerCase();
     const fWattage = formatWattage(f.wattageLabel) || formatWattage(f.wattage);
-    const fColor = (f.color || "#F59E0B").toLowerCase().trim();
+    const fColor = (f.color || DEFAULT_PALETTE_COLOR.hex).toLowerCase().trim();
     const alreadyIncluded = legendItems.some((item) => {
       const itemModels = item.model
         .toLowerCase()
@@ -479,7 +486,7 @@ export function buildLegendItemsFromFinalContent(
       return true;
     });
     if (!alreadyIncluded) {
-      const fColorOrig = f.color || "#F59E0B";
+      const fColorOrig = f.color || DEFAULT_PALETTE_COLOR.hex;
       const fSymbol = (f.symbol as SymbolType) || "downlight";
       const fLabel = formatFixtureLegendLabel(fModel, fWattage);
       const dedupKey = `${fLabel.toLowerCase()}__${fColor}__${fSymbol}`;
@@ -1132,8 +1139,18 @@ export async function reconcileFinalPageContentWithProject(
                 }
               }
 
-              // Derive option wattage strictly from option, matching placed fixture, or fresh variant (never unrelated library default)
-              let optWattage = formatWattage(opt.wattage);
+              // Derive option wattage: for auto-generated single-variant plan rows whose wattage isn't custom-locked,
+              // update from the live placed freshEntry wattage only when the placed wattage actually changed (preserving "18W" vs "18 W" formatting).
+              const useFreshVariantWattage =
+                isMatchingPrimary &&
+                matchedExisting.isPlanFixture === true &&
+                matchedExisting.customWattage !== true &&
+                (matchedExisting.options?.length ?? 0) <= 1 &&
+                Boolean(formatWattage(freshEntry.wattage)) &&
+                !matchesFixtureWattage(freshFixtureSpec, opt.wattage);
+              let optWattage = useFreshVariantWattage
+                ? formatWattage(freshEntry.wattage)
+                : formatWattage(opt.wattage);
               if (!optWattage) {
                 for (const fl of effectiveFloors) {
                   const match = fl.fixtures?.find(
@@ -1383,6 +1400,31 @@ export async function reconcileFinalPageContentWithProject(
         !existing.id.startsWith("entry_v_") &&
         !/^entry_\d+$/.test(existing.id));
 
+    // Drop stale auto-generated plan rows whose model+wattage variant no longer exists in the active scope
+    // (e.g. after updating wattage 7W -> 14W or changing a fixture), so Pass 3 emits the live variant & color.
+    if (
+      !hasUserCustomization &&
+      (existing.options?.length ?? 0) <= 1 &&
+      existing.wattage &&
+      existing.wattage !== "—"
+    ) {
+      const targetWatt = firstOpt?.wattage || existing.wattage;
+      const stillExistsWithVariant = effectiveFloors.some((fl) =>
+        (fl.fixtures ?? []).some((fx) => {
+          const fxModel = (fx.model || "").trim().toLowerCase();
+          const fxType = (fx.typeId || "").trim().toLowerCase();
+          const matchesModel =
+            (existingTitle && fxModel === existingTitle) ||
+            (firstOptName && fxModel === firstOptName) ||
+            (firstOptLibId && fxType === firstOptLibId);
+          return matchesModel && matchesFixtureWattage(fx, targetWatt);
+        }),
+      );
+      if (!stillExistsWithVariant) {
+        continue;
+      }
+    }
+
     if (hasUserCustomization || isPlacedInSelectedScope) {
       const reconciledOptions =
         existing.options && existing.options.length > 0
@@ -1527,9 +1569,49 @@ export async function reconcileFinalPageContentWithProject(
         }
       }
 
+      const findLiveColorForOption = (
+        optName?: string,
+        optLibId?: string,
+        optWattage?: string,
+      ): string | undefined => {
+        const nameNorm = (optName || "").trim().toLowerCase();
+        const idNorm = (optLibId || "").trim().toLowerCase();
+        for (const fl of effectiveFloors) {
+          for (const fx of fl.fixtures ?? []) {
+            const matchesModel =
+              (idNorm && (fx.typeId || "").trim().toLowerCase() === idNorm) ||
+              (nameNorm && (fx.model || "").trim().toLowerCase() === nameNorm);
+            if (!matchesModel) continue;
+            if (!optWattage || matchesFixtureWattage(fx, optWattage)) {
+              if (fx.color) return fx.color;
+            }
+          }
+        }
+        return undefined;
+      };
+
+      const liveParentColor = findLiveColorForOption(
+        firstOpt?.name || existing.title,
+        firstOpt?.libraryFixtureId,
+        effectiveWattage !== "—" ? effectiveWattage : undefined,
+      );
+
+      const syncedOptions = reconciledOptions?.map((opt) => {
+        const optLiveColor = findLiveColorForOption(
+          opt.name,
+          opt.libraryFixtureId,
+          opt.wattage,
+        );
+        return {
+          ...opt,
+          color: optLiveColor ?? liveParentColor ?? opt.color ?? existing.color,
+        };
+      });
+
       mergedEntries.push({
         ...existing,
-        options: reconciledOptions,
+        color: liveParentColor ?? existing.color ?? DEFAULT_PALETTE_COLOR.hex,
+        options: syncedOptions,
         wattage: effectiveWattage || "—",
         quantity: effectiveQuantity,
       });
@@ -1593,7 +1675,7 @@ export async function reconcileFinalPageContentWithProject(
       const libEntry = findLibraryEntry(fixture.typeId || fixture.model);
       const fModel = fixture.model || libEntry?.model || "Fixture";
       const fWattage = formatWattage(fixture.wattageLabel) || formatWattage(fixture.wattage) || "—";
-      const fColor = fixture.color || "#F59E0B";
+      const fColor = fixture.color || DEFAULT_PALETTE_COLOR.hex;
       const fSymbol = fixture.symbol || (libEntry?.symbol as SymbolType) || "downlight";
 
       let dataUrl: string | null = null;

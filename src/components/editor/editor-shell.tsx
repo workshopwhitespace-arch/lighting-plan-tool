@@ -15,7 +15,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useEditor } from "@/hooks/use-editor";
-import { updateProject, useProjects } from "@/hooks/use-projects";
+import {
+  retryProjectCloudSync,
+  updateProject,
+  useProjects,
+  waitForPendingSync,
+} from "@/hooks/use-projects";
 import dynamic from "next/dynamic";
 import { buildFloor, type Floor, type Project } from "@/lib/projects";
 import { DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
@@ -86,6 +91,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
     initialPlanRotation: currentFloor.rotation,
     initialAreas: currentFloor.areas ?? [],
     initialModelColors: currentFloor.modelColors,
+    initialColorSequence: currentFloor.colorSequence,
     initialDeletedFixtureIds: currentFloor.deletedFixtureIds,
   });
 
@@ -181,15 +187,77 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
     ? getCatalogEntry(editor.activeTypeId) ?? null
     : null;
   const floors = currentProject.floors ?? [];
+  const [isSwitchingFloor, setIsSwitchingFloor] = React.useState(false);
+  const [switchSyncError, setSwitchSyncError] = React.useState<string | null>(null);
+  const visibleSwitchSyncError = editor.saveStatus === "saved" ? null : switchSyncError;
 
-  const handleAddFloor = () => {
-    editor.flushAutosave();
-    const newFloor = buildFloor(`Floor ${floors.length + 1}`);
-    updateProject(currentProject.id, (current) => ({
-      ...current,
-      floors: [...(current.floors ?? []), newFloor],
-    }));
-    router.push(`/projects/${currentProject.id}/floors/${newFloor.id}`);
+  const handleSwitchFloor = async (targetFloorId: string) => {
+    if (!targetFloorId || targetFloorId === currentFloor.id || isSwitchingFloor) return;
+    setIsSwitchingFloor(true);
+    setSwitchSyncError(null);
+    try {
+      const saveRes = editor.flushAndWaitForSave
+        ? await editor.flushAndWaitForSave()
+        : (editor.flushAutosave(), { saved: true });
+      if (!saveRes.saved) {
+        setSwitchSyncError(
+          saveRes.error ||
+            "Could not confirm cloud save for the current floor. Retry before switching floors so no fixtures are lost.",
+        );
+        return;
+      }
+      router.push(`/projects/${currentProject.id}/floors/${targetFloorId}`);
+    } finally {
+      setIsSwitchingFloor(false);
+    }
+  };
+
+  const handleAddFloor = async () => {
+    if (isSwitchingFloor) return;
+    setIsSwitchingFloor(true);
+    setSwitchSyncError(null);
+    try {
+      const saveRes = editor.flushAndWaitForSave
+        ? await editor.flushAndWaitForSave()
+        : (editor.flushAutosave(), { saved: true });
+      if (!saveRes.saved) {
+        setSwitchSyncError(
+          saveRes.error ||
+            "Could not confirm cloud save for the current floor before adding a new floor. Retry to preserve your fixtures.",
+        );
+        return;
+      }
+      const newFloor = buildFloor(`Floor ${floors.length + 1}`);
+      updateProject(currentProject.id, (current) => ({
+        ...current,
+        floors: [...(current.floors ?? []), newFloor],
+      }));
+      await waitForPendingSync(currentProject.id);
+      router.push(`/projects/${currentProject.id}/floors/${newFloor.id}`);
+    } finally {
+      setIsSwitchingFloor(false);
+    }
+  };
+
+  const handleRetryFloorSave = async () => {
+    if (isSwitchingFloor) return;
+    setIsSwitchingFloor(true);
+    setSwitchSyncError(null);
+    try {
+      if (editor.flushAndWaitForSave) {
+        const res = await editor.flushAndWaitForSave();
+        if (!res.saved) {
+          setSwitchSyncError(res.error || "Cloud save still failing. Check your connection.");
+        }
+      } else {
+        const status = await retryProjectCloudSync(currentProject.id);
+        if (status.status === "error") {
+          setSwitchSyncError(status.error || "Cloud save still failing. Check your connection.");
+        }
+      }
+    } finally {
+      setIsSwitchingFloor(false);
+    }
   };
 
   return (
@@ -214,10 +282,9 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           {floors.length > 1 ? (
             <Select
               value={currentFloor.id}
+              disabled={isSwitchingFloor}
               onValueChange={(value) => {
-                if (!value || value === currentFloor.id) return;
-                editor.flushAutosave();
-                router.push(`/projects/${currentProject.id}/floors/${value}`);
+                void handleSwitchFloor(value);
               }}
             >
               <SelectTrigger
@@ -259,8 +326,13 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
               type="button"
               size="icon-xs"
               variant="ghost"
-              onClick={handleAddFloor}
-              title="Add another floor to this project"
+              disabled={isSwitchingFloor}
+              onClick={() => void handleAddFloor()}
+              title={
+                isSwitchingFloor
+                  ? "Saving current floor to Supabase Cloud..."
+                  : "Add another floor to this project"
+              }
               aria-label="Add floor"
             >
               <PlusIcon className="size-3" aria-hidden />
@@ -340,6 +412,39 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
           />
         </div>
       </header>
+
+      {visibleSwitchSyncError ? (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+        >
+          <span className="truncate font-medium">
+            Cloud save incomplete: {visibleSwitchSyncError}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={isSwitchingFloor}
+              onClick={() => void handleRetryFloorSave()}
+              className="h-6 px-2 text-[11px] border-destructive/40 text-destructive hover:bg-destructive/15"
+            >
+              Retry Cloud Save
+            </Button>
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              onClick={() => setSwitchSyncError(null)}
+              aria-label="Dismiss save warning"
+              className="text-destructive hover:bg-destructive/15"
+            >
+              <XIcon className="size-3" />
+            </Button>
+          </div>
+        </div>
+      ) : null}
 
       {/* ── Responsive Subheader Toolbar for Tablet & Mobile (< lg) ───────── */}
       <div
@@ -453,6 +558,7 @@ export function EditorShell({ project, floor }: { project: Project; floor: Floor
             backgroundOpacity={backgroundOpacity}
             activeAreaColor={activeAreaColor}
             activeAreaOpacity={activeAreaOpacity}
+            projectFloors={currentProject.floors}
           />
         </main>
 

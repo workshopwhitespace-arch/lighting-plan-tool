@@ -113,7 +113,7 @@ describe("Sequential Automatic Fixture Color Assignment", () => {
     expect(result.hex).toBe(FIXED_20_PALETTE[1].hex);
   });
 
-  it("reuses the freed color when an intermediate fixture is deleted", () => {
+  it("advances strictly forward from last assigned sequence when an intermediate fixture is deleted", () => {
     // 3 fixtures with Color 1, Color 2, Color 3
     const f1 = createMockFixture("f1", 100, 100, FIXED_20_PALETTE[0].hex);
     // f2 was Color 2, now deleted
@@ -122,13 +122,13 @@ describe("Sequential Automatic Fixture Color Assignment", () => {
     // Delete f2: remaining are f1 (Color 1) and f3 (Color 3)
     const afterDelete = [f1, f3];
 
-    // Adding next fixture should pick the next available color: Color 2!
+    // Adding next fixture must advance sequentially based on last assigned sequence (3 -> 4), never backward to 2
     const nextResult = computeAutomaticFixtureColor({
       existingFixtures: afterDelete,
     });
 
-    expect(nextResult.paletteIndex).toBe(2);
-    expect(nextResult.hex).toBe(FIXED_20_PALETTE[1].hex);
+    expect(nextResult.paletteIndex).toBe(4);
+    expect(nextResult.hex).toBe(FIXED_20_PALETTE[3].hex);
   });
 
   it("shows fallback warning when all 20 colors are already assigned", () => {
@@ -145,14 +145,30 @@ describe("Sequential Automatic Fixture Color Assignment", () => {
     // Deterministic fallback wraps to Color 1
     expect(result.paletteIndex).toBe(1);
     expect(result.hex).toBe(FIXED_20_PALETTE[0].hex);
+
+    // Subsequent placements advance sequentially 20 -> 1 -> 2 -> 3 even across another floor
+    const f21 = createMockFixture("f21", 1050, 0, result.hex);
+    f21.paletteIndex = result.paletteIndex;
+    f21.creationIndex = 21;
+    const f22Result = computeAutomaticFixtureColor({
+      existingFixtures: [f21],
+      entry: { id: "new-22", model: "NEW-22" },
+      wattage: 10,
+      projectFloors: [{ fixtures: all20 }],
+      lastColorSequence: result.nextColorSequence,
+    });
+    expect(f22Result.paletteIndex).toBe(2);
+    expect(f22Result.hex).toBe(FIXED_20_PALETTE[1].hex);
   });
 
-  it("assigns distinct sequential colors to different wattage variants of the same fixture model and reuses them across floors", () => {
-    const spark1 = createMockFixture("fx-1", 100, 100, FIXED_20_PALETTE[0].hex);
-    spark1.typeId = "spark";
-    spark1.model = "SPARK";
-    spark1.wattage = 1;
-    spark1.paletteIndex = 1;
+  it("assigns distinct sequential colors to different wattage variants of the same fixture model and never jumps backward for removed variants", () => {
+    const spark1: FixtureInstance = {
+      ...createMockFixture("fx-1", 100, 100, FIXED_20_PALETTE[0].hex),
+      typeId: "spark",
+      model: "SPARK",
+      wattage: 1,
+      paletteIndex: 1,
+    };
 
     // SPARK 1W = Color 1 -> SPARK 3W gets Color 2, SPARK 7W gets Color 3, PROFILE LIGHT gets Color 4
     const assigned3 = computeAutomaticFixtureColor({
@@ -160,47 +176,60 @@ describe("Sequential Automatic Fixture Color Assignment", () => {
       entry: { id: "spark", model: "SPARK" },
       wattage: 3,
       modelColors: { "spark::1": { hex: FIXED_20_PALETTE[0].hex, paletteIndex: 1 } },
+      lastColorSequence: 1,
     });
     expect(assigned3.paletteIndex).toBe(2);
     expect(assigned3.hex).toBe(FIXED_20_PALETTE[1].hex);
 
+    const spark3: FixtureInstance = {
+      ...spark1,
+      id: "fx-2",
+      wattage: 3,
+      color: assigned3.hex,
+      paletteIndex: assigned3.paletteIndex,
+    };
+
     const assigned7 = computeAutomaticFixtureColor({
-      existingFixtures: [spark1],
+      existingFixtures: [spark1, spark3],
       entry: { id: "spark", model: "SPARK" },
       wattage: 7,
       modelColors: assigned3.modelColors,
+      lastColorSequence: assigned3.nextColorSequence,
     });
     expect(assigned7.paletteIndex).toBe(3);
     expect(assigned7.hex).toBe(FIXED_20_PALETTE[2].hex);
 
     const assignedProfile = computeAutomaticFixtureColor({
-      existingFixtures: [spark1],
+      existingFixtures: [spark1, spark3],
       entry: { id: "profile", model: "PROFILE LIGHT" },
       wattage: 18,
       modelColors: assigned7.modelColors,
+      lastColorSequence: assigned7.nextColorSequence,
     });
     expect(assignedProfile.paletteIndex).toBe(4);
     expect(assignedProfile.hex).toBe(FIXED_20_PALETTE[3].hex);
 
-    // Changing back to SPARK 1W restores Color 1 even when SPARK 1W instances are gone from floor
-    const restored1 = computeAutomaticFixtureColor({
+    // When all SPARK 1W instances are gone/deleted from project, re-adding SPARK 1W advances forward to Color 5 (never jumps back to Color 1)
+    const readded1 = computeAutomaticFixtureColor({
       existingFixtures: [],
       entry: { id: "spark", model: "SPARK" },
       wattage: 1,
       modelColors: assignedProfile.modelColors,
+      lastColorSequence: assignedProfile.nextColorSequence,
     });
-    expect(restored1.paletteIndex).toBe(1);
-    expect(restored1.hex).toBe(FIXED_20_PALETTE[0].hex);
+    expect(readded1.paletteIndex).toBe(5);
+    expect(readded1.hex).toBe(FIXED_20_PALETTE[4].hex);
 
-    // On Floor 2, placing SPARK 3W reuses Color 2 from projectFloors
+    // On Floor 2, placing SPARK 3W shares active SPARK 3W's Color 2 from Floor 1
     const floor2Spark3 = computeAutomaticFixtureColor({
       existingFixtures: [],
       entry: { id: "spark", model: "SPARK" },
       wattage: 3,
       projectFloors: [
         {
-          fixtures: [spark1],
+          fixtures: [spark1, spark3],
           modelColors: assignedProfile.modelColors,
+          colorSequence: assignedProfile.nextColorSequence,
         },
       ],
     });
@@ -350,7 +379,7 @@ describe("Model + Wattage Color Mapping & Multi-Floor Propagation", () => {
       currentIndex = shifted.paletteIndex;
     }
 
-    // Even when Color 1 is free on the floor, shifting from Color 2 advances to Color 3 (never backward to 1)
+    // Even when Color 1 is unused on the floor, shifting from Color 2 advances to Color 3 (never backward to 1)
     const forwardOnly = shiftSequentialPaletteColor({
       currentColor: FIXED_20_PALETTE[1].hex,
       currentPaletteIndex: 2,
@@ -359,13 +388,13 @@ describe("Model + Wattage Color Mapping & Multi-Floor Propagation", () => {
     });
     expect(forwardOnly.paletteIndex).toBe(3);
 
-    // Skips colors actively occupied by other fixtures on the floor while advancing sequentially
+    // Advances strictly based on the last assigned sequence (3 -> 4) when another fixture is at Color 3
     const occupied = [
       createMockFixture("other-1", 10, 10, FIXED_20_PALETTE[2].hex), // Color 3
     ];
     const skipped = shiftSequentialPaletteColor({
-      currentColor: FIXED_20_PALETTE[1].hex,
-      currentPaletteIndex: 2,
+      currentColor: FIXED_20_PALETTE[0].hex,
+      currentPaletteIndex: 1,
       existingFixtures: occupied,
       modelKey: "spark::100",
     });

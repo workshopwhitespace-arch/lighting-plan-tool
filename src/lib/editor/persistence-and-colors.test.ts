@@ -78,7 +78,7 @@ describe("BUG 2 — Sequential Fixture Color Assignment", () => {
     expect(doc.fixtures).toHaveLength(20);
   });
 
-  it("assigns next available color when an intermediate fixture is deleted without reshuffling others", () => {
+  it("advances sequentially from last assigned sequence when an intermediate fixture is deleted without reshuffling others", () => {
     let doc: EditorDoc = { fixtures: [] };
 
     // Place 3 fixtures (Color 1, Color 2, Color 3)
@@ -107,12 +107,12 @@ describe("BUG 2 — Sequential Fixture Color Assignment", () => {
     expect(doc.fixtures[0].color).toBe(FIXED_20_PALETTE[0].hex);
     expect(doc.fixtures[1].color).toBe(FIXED_20_PALETTE[2].hex);
 
-    // Now place next fixture -> must pick freed Color 2!
+    // Now place next fixture -> must advance strictly forward to Color 4 based on last sequence!
     const nextAssigned = computeAutomaticFixtureColor({
       existingFixtures: doc.fixtures,
     });
-    expect(nextAssigned.paletteIndex).toBe(2);
-    expect(nextAssigned.hex).toBe(FIXED_20_PALETTE[1].hex);
+    expect(nextAssigned.paletteIndex).toBe(4);
+    expect(nextAssigned.hex).toBe(FIXED_20_PALETTE[3].hex);
 
     const f4 = createTestFixture(
       "fx_4",
@@ -123,10 +123,10 @@ describe("BUG 2 — Sequential Fixture Color Assignment", () => {
     );
     doc = addFixture(doc, f4).doc;
 
-    // Remaining fixtures keep their colors, and new fixture has Color 2
+    // Remaining fixtures keep their colors, and new fixture has Color 4
     expect(doc.fixtures.find((f) => f.id === "fx_1")?.color).toBe(FIXED_20_PALETTE[0].hex);
     expect(doc.fixtures.find((f) => f.id === "fx_3")?.color).toBe(FIXED_20_PALETTE[2].hex);
-    expect(doc.fixtures.find((f) => f.id === "fx_4")?.color).toBe(FIXED_20_PALETTE[1].hex);
+    expect(doc.fixtures.find((f) => f.id === "fx_4")?.color).toBe(FIXED_20_PALETTE[3].hex);
   });
 
   it("handles fallback gracefully when all 20 colors are already in use", () => {

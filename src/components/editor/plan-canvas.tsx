@@ -368,6 +368,11 @@ export interface PlanCanvasProps {
   activeAreaColor?: string;
   activeAreaOpacity?: number;
   floorName?: string;
+  projectFloors?: readonly {
+    fixtures?: readonly FixtureInstance[];
+    modelColors?: import("@/lib/editor/types").ModelColorMap;
+    colorSequence?: number;
+  }[];
 }
 
 export function PlanCanvas({
@@ -377,6 +382,7 @@ export function PlanCanvas({
   activeAreaColor = DEFAULT_PALETTE_COLOR.hex,
   activeAreaOpacity = 0.18,
   floorName,
+  projectFloors,
 }: PlanCanvasProps) {
   const {
     doc,
@@ -681,8 +687,10 @@ export function PlanCanvas({
       entry: activeEntry ?? undefined,
       wattage: activeWattage ?? activeEntry?.wattages?.[0] ?? null,
       modelColors: doc.modelColors,
+      projectFloors,
+      lastColorSequence: doc.colorSequence,
     });
-  }, [doc.fixtures, doc.modelColors, activeEntry, activeWattage]);
+  }, [doc.fixtures, doc.modelColors, doc.colorSequence, activeEntry, activeWattage, projectFloors]);
 
   /* ── Container measurement (drives fit/reset/zoom %) ─────────────────── */
 

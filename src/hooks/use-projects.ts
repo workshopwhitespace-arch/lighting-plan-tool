@@ -80,10 +80,57 @@ function persistPendingDeleteProjectIds(_set: Set<string>): void {
 
 const inFlightSync = new Map<string, Promise<void>>();
 const queuedSync = new Map<string, Project>();
+const syncRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const syncRetryCounts = new Map<string, number>();
+const MAX_AUTO_SYNC_RETRIES = 6;
 const projectMutationEpochs = new Map<string, number>();
 const projectSyncGenerations = new Map<string, number>();
 const pendingSyncIds = loadPendingSyncIds();
 const pendingDeleteProjectIds = loadPendingDeleteProjectIds();
+
+function clearSyncRetryTimer(projectId: string): void {
+  const existing = syncRetryTimers.get(projectId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    syncRetryTimers.delete(projectId);
+  }
+}
+
+function scheduleSyncRetry(project: Project): void {
+  if (typeof window === "undefined" || !isCloudConfigured()) return;
+  if (
+    isProjectMarkedAsDeleted(project.id) ||
+    pendingDeleteProjectIds.has(project.id) ||
+    !pendingSyncIds.has(project.id)
+  ) {
+    return;
+  }
+  const isOffline =
+    typeof navigator !== "undefined" && navigator.onLine === false;
+  if (isOffline) return;
+
+  const attempt = syncRetryCounts.get(project.id) ?? 0;
+  if (attempt >= MAX_AUTO_SYNC_RETRIES) return;
+
+  clearSyncRetryTimer(project.id);
+  const delayMs = Math.min(30000, 2000 * Math.pow(2, attempt));
+  syncRetryCounts.set(project.id, attempt + 1);
+
+  const timer = setTimeout(() => {
+    syncRetryTimers.delete(project.id);
+    if (
+      isProjectMarkedAsDeleted(project.id) ||
+      pendingDeleteProjectIds.has(project.id) ||
+      !pendingSyncIds.has(project.id)
+    ) {
+      return;
+    }
+    const latest = (cache ?? EMPTY).find((p) => p.id === project.id) ?? project;
+    queueProjectCloudSync(latest, { preserveRetryCount: true });
+  }, delayMs);
+
+  syncRetryTimers.set(project.id, timer);
+}
 
 function bumpProjectMutationEpoch(projectId: string): number {
   const next = (projectMutationEpochs.get(projectId) ?? 0) + 1;
@@ -172,12 +219,19 @@ export async function waitForPendingSync(projectId?: string): Promise<void> {
   }
 }
 
-export function queueProjectCloudSync(project: Project): void {
+export function queueProjectCloudSync(
+  project: Project,
+  options?: { preserveRetryCount?: boolean },
+): void {
   if (!isCloudConfigured()) return;
   if (isProjectMarkedAsDeleted(project.id) || pendingDeleteProjectIds.has(project.id)) {
     return;
   }
 
+  clearSyncRetryTimer(project.id);
+  if (!options?.preserveRetryCount) {
+    syncRetryCounts.delete(project.id);
+  }
   markPendingSync(project.id);
 
   if (inFlightSync.has(project.id)) {
@@ -191,6 +245,8 @@ export function queueProjectCloudSync(project: Project): void {
 
     // Abort if project was deleted before sync executed
     if (isProjectMarkedAsDeleted(projToSync.id) || pendingDeleteProjectIds.has(projToSync.id)) {
+      clearSyncRetryTimer(projToSync.id);
+      syncRetryCounts.delete(projToSync.id);
       clearPendingSync(projToSync.id);
       projectSyncStatuses.delete(projToSync.id);
       return;
@@ -217,6 +273,8 @@ export function queueProjectCloudSync(project: Project): void {
       const syncRes = await syncProjectToCloudWithResult(projToSync);
       if (syncRes.success) {
         bumpProjectSyncGeneration(projToSync.id);
+        clearSyncRetryTimer(projToSync.id);
+        syncRetryCounts.delete(projToSync.id);
         console.log(`[CloudSync] Supabase write confirmed: project=${projToSync.id}, serverRev=${syncRes.revision}, updatedAt=${syncRes.updatedAt}`);
         const isLatestMutation =
           getProjectMutationEpoch(projToSync.id) === startEpoch && !queuedSync.has(projToSync.id);
@@ -251,14 +309,24 @@ export function queueProjectCloudSync(project: Project): void {
           status: isOffline ? "pending" : "error",
           error: syncRes.error,
         });
+        if (!queuedSync.has(projToSync.id)) {
+          scheduleSyncRetry(projToSync);
+        }
       }
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       console.warn("Cloud sync error for project:", projToSync.id, err);
+      const isOffline =
+        typeof window !== "undefined" &&
+        typeof navigator !== "undefined" &&
+        navigator.onLine === false;
       projectSyncStatuses.set(projToSync.id, {
-        status: "error",
+        status: isOffline ? "pending" : "error",
         error: errorMsg,
       });
+      if (!queuedSync.has(projToSync.id)) {
+        scheduleSyncRetry(projToSync);
+      }
     } finally {
       inFlightSync.delete(projToSync.id);
       const nextQueued = queuedSync.get(projToSync.id);
@@ -272,6 +340,20 @@ export function queueProjectCloudSync(project: Project): void {
 
   const promise = runSync(project);
   inFlightSync.set(project.id, promise);
+}
+
+export async function retryProjectCloudSync(projectId: string): Promise<ProjectSyncStatus> {
+  if (!isCloudConfigured()) {
+    return { status: "error", error: "Cloud not configured." };
+  }
+  const existing = (cache ?? EMPTY).find((p) => p.id === projectId);
+  if (existing && (pendingSyncIds.has(projectId) || getProjectSyncStatus(projectId).status === "error")) {
+    if (!inFlightSync.has(projectId) && !queuedSync.has(projectId)) {
+      queueProjectCloudSync(existing);
+    }
+  }
+  await waitForPendingSync(projectId);
+  return getProjectSyncStatus(projectId);
 }
 
 async function cleanProjectDrawings(project: Project): Promise<void> {
@@ -616,11 +698,9 @@ function reconcileProjects(
     const hasPendingSync = pendingSyncIds.has(localProj.id);
 
     // Determine winner based on authoritative revision and pending sync status.
-    // Whenever local has pending unsynced edits at >= cloudRevision, local must ALWAYS win
-    // regardless of client/server clock skew.
-    const localWins =
-      localRevision > cloudRevision ||
-      (hasPendingSync && localRevision >= cloudRevision);
+    // Whenever local has ANY unsynced edits queued in pendingSyncIds, local MUST win
+    // so a transient failure or partial cloud state never discards placed fixtures.
+    const localWins = localRevision > cloudRevision || hasPendingSync;
 
     if (localWins) {
       // Reconcile tombstones into local version
@@ -637,13 +717,20 @@ function reconcileProjects(
           ...(deletedFixtureIds.size > 0 ? { deletedFixtureIds: Array.from(deletedFixtureIds) } : {}),
         };
       });
+      const reconciledSeq = Math.max(localProj.colorSequence ?? 0, cloudProj.colorSequence ?? 0);
       const reconciledLocal: Project = {
         ...localProj,
+        ...(reconciledSeq > 0 ? { colorSequence: reconciledSeq } : {}),
         floors: reconciledFloors,
       };
       merged.push(reconciledLocal);
-      if (hasPendingSync && !inFlightSync.has(reconciledLocal.id) && !queuedSync.has(reconciledLocal.id)) {
-        queueProjectCloudSync(reconciledLocal);
+      if (
+        hasPendingSync &&
+        !inFlightSync.has(reconciledLocal.id) &&
+        !queuedSync.has(reconciledLocal.id) &&
+        !syncRetryTimers.has(reconciledLocal.id)
+      ) {
+        queueProjectCloudSync(reconciledLocal, { preserveRetryCount: true });
       }
     } else {
       // Cloud version adopted! Clear any stale pending sync for this project:
@@ -667,6 +754,7 @@ function reconcileProjects(
           fixtures: cleanCloudFixtures,
           areas: Array.isArray(cloudFloor.areas) ? cloudFloor.areas : (localFloor.areas ?? []),
           modelColors: cloudFloor.modelColors ?? localFloor.modelColors,
+          colorSequence: cloudFloor.colorSequence ?? localFloor.colorSequence,
           sheetOrientation: cloudFloor.sheetOrientation ?? localFloor.sheetOrientation,
           backgroundOpacity: cloudFloor.backgroundOpacity ?? localFloor.backgroundOpacity,
           ...(deletedFixtureIds.size > 0 ? { deletedFixtureIds: Array.from(deletedFixtureIds) } : {}),
@@ -691,9 +779,11 @@ function reconcileProjects(
         return floorResult;
       });
 
+      const mergedSeq = cloudProj.colorSequence ?? localProj.colorSequence;
       merged.push({
         ...cloudProj,
         revision: Math.max(localRevision, cloudRevision),
+        ...(typeof mergedSeq === "number" && mergedSeq > 0 ? { colorSequence: mergedSeq } : {}),
         floors: mergedFloors,
         finalPageContent: cloudProj.finalPageContent ?? localProj.finalPageContent,
         exportSettings: cloudProj.exportSettings ?? localProj.exportSettings,
@@ -749,6 +839,11 @@ function ensureProjectAuthListener(): void {
       cloudSyncTriggered = false;
       cleanupProjectRealtimeSubscription();
       if (event === "SIGNED_OUT") {
+        for (const timer of syncRetryTimers.values()) {
+          clearTimeout(timer);
+        }
+        syncRetryTimers.clear();
+        syncRetryCounts.clear();
         cache = EMPTY;
         serverCache = EMPTY;
         pendingSyncIds.clear();
@@ -939,10 +1034,30 @@ export async function fetchAndAdoptCloudProject(projectId: string): Promise<Proj
   if (!isCloudConfigured()) return null;
 
   try {
+    ensureLoaded();
+    if (
+      pendingSyncIds.has(projectId) ||
+      inFlightSync.has(projectId) ||
+      queuedSync.has(projectId)
+    ) {
+      return (cache ?? EMPTY).find((p) => p.id === projectId) ?? null;
+    }
+
+    const epochBefore = getProjectMutationEpoch(projectId);
+    const syncGenBefore = getProjectSyncGeneration(projectId);
     const cloudProj = await fetchProjectByIdFromCloud(projectId);
     if (!cloudProj) return null;
 
-    ensureLoaded();
+    if (
+      pendingSyncIds.has(projectId) ||
+      inFlightSync.has(projectId) ||
+      queuedSync.has(projectId) ||
+      getProjectMutationEpoch(projectId) !== epochBefore ||
+      getProjectSyncGeneration(projectId) !== syncGenBefore
+    ) {
+      return (cache ?? EMPTY).find((p) => p.id === projectId) ?? cloudProj;
+    }
+
     const current = cache ?? EMPTY;
     const exists = current.some((p) => p.id === projectId);
     const next = exists
@@ -952,6 +1067,8 @@ export async function fetchAndAdoptCloudProject(projectId: string): Promise<Proj
     cache = next;
     serverCache = next;
     saveProjects(next);
+    clearSyncRetryTimer(projectId);
+    syncRetryCounts.delete(projectId);
     clearPendingSync(projectId);
     emit();
 
@@ -986,6 +1103,8 @@ export async function deleteProject(id: string): Promise<DeleteProjectResult> {
   // 1. Immediately mark project as deleted in persistent tombstone store
   bumpProjectMutationEpoch(id);
   markProjectAsDeleted(id);
+  clearSyncRetryTimer(id);
+  syncRetryCounts.delete(id);
   clearPendingSync(id);
   queuedSync.delete(id);
   inFlightSync.delete(id);
@@ -1069,6 +1188,11 @@ export function resetProjectStoreForTesting(): void {
   serverCache = EMPTY;
   cloudSyncTriggered = false;
   realtimeProjectsSubscribed = false;
+  for (const timer of syncRetryTimers.values()) {
+    clearTimeout(timer);
+  }
+  syncRetryTimers.clear();
+  syncRetryCounts.clear();
   inFlightSync.clear();
   queuedSync.clear();
   projectMutationEpochs.clear();

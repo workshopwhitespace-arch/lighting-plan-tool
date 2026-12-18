@@ -182,12 +182,13 @@ export function duplicateFixtures(
     const id = createFixtureId();
     maxCreationIndex += 1;
 
+    // Duplicating a placed fixture preserves its exact assigned drawing color (unchanged model & wattage)
     let assignedHex = fixture.color;
-    let assignedIndex = fixture.paletteIndex ?? 1;
+    const colorMatch = assignedHex ? findPaletteColorByHex(assignedHex) : undefined;
+    let assignedIndex = colorMatch?.index ?? fixture.paletteIndex ?? 1;
     let colorMode = fixture.colorMode ?? "auto";
 
-    // If manual, preserve manual color! If auto, reuse Model + Wattage color
-    if (colorMode !== "manual") {
+    if (!assignedHex) {
       const assigned = computeAutomaticFixtureColor({
         existingFixtures: workingFixtures,
         modelKey: getModelWattageKey(fixture),

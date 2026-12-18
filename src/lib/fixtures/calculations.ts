@@ -1,6 +1,7 @@
 import type { FixtureInstance, SymbolType } from "@/lib/editor/types";
 import type { Floor, Project } from "@/lib/projects";
 import type { FixtureLibraryEntry } from "@/lib/fixtures/library";
+import { DEFAULT_PALETTE_COLOR } from "@/lib/editor/palette";
 
 /**
  * ── AUTOMATIC FIXTURE CALCULATIONS ──────────────────────────────────────────
@@ -128,7 +129,7 @@ export function calculateVariantGroups(
     const resolvedModel = (f.model || entry?.model || typeIdStr || "Fixture").trim();
     const resolvedTypeId = typeIdStr || entry?.id || resolvedModel;
     const resolvedSymbol = f.symbol || entry?.symbol || "downlight";
-    const resolvedColor = f.color || "#F59E0B";
+    const resolvedColor = f.color || DEFAULT_PALETTE_COLOR.hex;
 
     // A model can offer several wattage variants. They share a model name but
     // must remain separate schedule rows so their connected loads never mix.
