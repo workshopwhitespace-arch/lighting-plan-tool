@@ -9,6 +9,7 @@ import {
   getModelWattageKey,
   hexToRgb,
   computeAutomaticFixtureColor,
+  shiftSequentialPaletteColor,
 } from "./palette";
 import {
   applyVariantColorMappingToDoc,
@@ -329,6 +330,46 @@ describe("Model + Wattage Color Mapping & Multi-Floor Propagation", () => {
     expect(propagated.floors[1].modelColors?.["spark::1"]?.hex).toBe(chosen.hex);
     expect(propagated.floors[1].fixtures[0].color).toBe(chosen.hex);
     expect(propagated.floors[1].fixtures[1].color).toBe(FIXED_20_PALETTE[1].hex);
+  });
+
+  it("shifts through all 20 predefined colors sequentially (1 -> 2 -> ... -> 20 -> 1) without jumping backwards", () => {
+    let currentColor = FIXED_20_PALETTE[0].hex;
+    let currentIndex = 1;
+
+    for (let step = 2; step <= 21; step++) {
+      const expectedIndex = ((step - 1) % FIXED_20_PALETTE.length) + 1;
+      const shifted = shiftSequentialPaletteColor({
+        currentColor,
+        currentPaletteIndex: currentIndex,
+        existingFixtures: [],
+        modelKey: `spark::${step}`,
+      });
+      expect(shifted.paletteIndex).toBe(expectedIndex);
+      expect(shifted.hex).toBe(FIXED_20_PALETTE[expectedIndex - 1].hex);
+      currentColor = shifted.hex;
+      currentIndex = shifted.paletteIndex;
+    }
+
+    // Even when Color 1 is free on the floor, shifting from Color 2 advances to Color 3 (never backward to 1)
+    const forwardOnly = shiftSequentialPaletteColor({
+      currentColor: FIXED_20_PALETTE[1].hex,
+      currentPaletteIndex: 2,
+      existingFixtures: [],
+      modelKey: "spark::99",
+    });
+    expect(forwardOnly.paletteIndex).toBe(3);
+
+    // Skips colors actively occupied by other fixtures on the floor while advancing sequentially
+    const occupied = [
+      createMockFixture("other-1", 10, 10, FIXED_20_PALETTE[2].hex), // Color 3
+    ];
+    const skipped = shiftSequentialPaletteColor({
+      currentColor: FIXED_20_PALETTE[1].hex,
+      currentPaletteIndex: 2,
+      existingFixtures: occupied,
+      modelKey: "spark::100",
+    });
+    expect(skipped.paletteIndex).toBe(4);
   });
 });
 

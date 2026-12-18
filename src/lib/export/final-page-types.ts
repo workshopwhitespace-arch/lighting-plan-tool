@@ -183,11 +183,10 @@ export function buildLegendItemsFromFinalContent(
     }
   }
 
-  // Build lookup map of placed fixtures (prioritize current floor, else scoped/project floors)
-  const placedModelMap = new Map<
-    string,
-    { color: string; symbol: SymbolType; wattage?: number; wattageLabel?: string }
-  >();
+  // Build separate lookup maps for relevant/current floor vs other floors so current-floor fixture colors always win
+  type PlacedFixtureInfo = { color: string; symbol: SymbolType; wattage?: number; wattageLabel?: string };
+  const relevantPlacedMap = new Map<string, PlacedFixtureInfo>();
+  const fallbackPlacedMap = new Map<string, PlacedFixtureInfo>();
 
   const relevantFloors = currentFloor
     ? [currentFloor]
@@ -196,56 +195,51 @@ export function buildLegendItemsFromFinalContent(
       : project.floors ?? [];
   const relevantFloorIds = new Set(relevantFloors.map((fl) => fl.id));
 
-  // Prioritize relevant/current floor fixtures first, then remaining project floors
   for (const fl of project.floors ?? []) {
-    const isRelevant = relevantFloorIds.has(fl.id);
+    const targetMap = relevantFloorIds.has(fl.id) ? relevantPlacedMap : fallbackPlacedMap;
     for (const f of fl.fixtures ?? []) {
       const modelKey = (f.model || "").trim().toLowerCase();
       const typeIdKey = (f.typeId || "").trim().toLowerCase();
-      const info = {
+      const info: PlacedFixtureInfo = {
         color: f.color || "#F59E0B",
         symbol: (f.symbol as SymbolType) || "downlight",
         wattage: f.wattage,
         wattageLabel: f.wattageLabel,
       };
-      const wattageNorm = formatWattage(f.wattageLabel) || formatWattage(f.wattage);
+      const wattageCandidates = [
+        formatWattage(f.wattageLabel),
+        formatWattage(f.wattage),
+      ].filter(Boolean);
       const wattageKeys = new Set<string>();
-      if (wattageNorm) {
-        wattageKeys.add(wattageNorm.toLowerCase());
-        const stripped = wattageNorm.replace(/\s*w$/i, "").trim().toLowerCase();
+      for (const wkNorm of wattageCandidates) {
+        wattageKeys.add(wkNorm.toLowerCase());
+        const stripped = wkNorm.replace(/\s*w$/i, "").trim().toLowerCase();
         if (stripped) wattageKeys.add(stripped);
       }
 
       if (modelKey) {
         for (const wk of wattageKeys) {
-          if (isRelevant || !placedModelMap.has(`${modelKey}::${wk}`)) {
-            placedModelMap.set(`${modelKey}::${wk}`, info);
-          }
+          targetMap.set(`${modelKey}::${wk}`, info);
         }
-        if (isRelevant || !placedModelMap.has(modelKey)) {
-          placedModelMap.set(modelKey, info);
-        }
+        targetMap.set(modelKey, info);
       }
       if (typeIdKey) {
         for (const wk of wattageKeys) {
-          if (isRelevant || !placedModelMap.has(`${typeIdKey}::${wk}`)) {
-            placedModelMap.set(`${typeIdKey}::${wk}`, info);
-          }
+          targetMap.set(`${typeIdKey}::${wk}`, info);
         }
-        if (isRelevant || !placedModelMap.has(typeIdKey)) {
-          placedModelMap.set(typeIdKey, info);
-        }
+        targetMap.set(typeIdKey, info);
       }
     }
   }
 
-  const modelColorMap = new Map<string, string>();
-  for (const fl of relevantFloors) {
-    if (fl.modelColors) {
-      for (const [key, val] of Object.entries(fl.modelColors)) {
-        if (val?.hex) {
-          modelColorMap.set(key.trim().toLowerCase(), val.hex);
-        }
+  const relevantModelColorMap = new Map<string, string>();
+  const fallbackModelColorMap = new Map<string, string>();
+  for (const fl of project.floors ?? []) {
+    if (!fl.modelColors) continue;
+    const targetColorMap = relevantFloorIds.has(fl.id) ? relevantModelColorMap : fallbackModelColorMap;
+    for (const [key, val] of Object.entries(fl.modelColors)) {
+      if (val?.hex) {
+        targetColorMap.set(key.trim().toLowerCase(), val.hex);
       }
     }
   }
@@ -325,41 +319,41 @@ export function buildLegendItemsFromFinalContent(
       }
     }
 
-    // Resolve color and symbol from placed fixture data (prioritize model+wattage variant match)
-    let matchedFixture:
-      | { color: string; symbol: SymbolType; wattage?: number; wattageLabel?: string }
-      | undefined = undefined;
-    let matchedModelColor: string | undefined = undefined;
-    const normalizedEntryWattage = ratedWattage
-      ? ratedWattage.split(" / ")[0].trim().replace(/\s*w$/i, "").toLowerCase()
+    // Resolve color and symbol from placed fixture data (strictly prioritize relevant/current floor first, then fallback floors)
+    const rawWattageCandidate = formatWattage(ratedWattage.split(" / ")[0]) || formatWattage(optionsList[0]?.wattage);
+    const normalizedEntryWattage = rawWattageCandidate
+      ? rawWattageCandidate.replace(/\s*w$/i, "").trim().toLowerCase()
       : "";
 
-    if (normalizedEntryWattage) {
-      for (const key of allIdentifiers) {
-        const variantKey = `${key}::${normalizedEntryWattage}`;
-        if (placedModelMap.has(variantKey)) {
-          matchedFixture = placedModelMap.get(variantKey);
-          break;
-        }
-        if (modelColorMap.has(variantKey)) {
-          matchedModelColor = modelColorMap.get(variantKey);
-          break;
+    const lookupInMaps = (
+      pMap: Map<string, PlacedFixtureInfo>,
+      cMap: Map<string, string>,
+    ): { fixture?: PlacedFixtureInfo; modelColor?: string } | null => {
+      if (normalizedEntryWattage) {
+        for (const key of allIdentifiers) {
+          if (!key) continue;
+          const variantKey = `${key}::${normalizedEntryWattage}`;
+          const fx = pMap.get(variantKey);
+          if (fx) return { fixture: fx };
+          const mc = cMap.get(variantKey);
+          if (mc) return { modelColor: mc };
         }
       }
-    }
+      for (const key of allIdentifiers) {
+        if (!key) continue;
+        const fx = pMap.get(key);
+        if (fx) return { fixture: fx };
+        const mc = cMap.get(key);
+        if (mc) return { modelColor: mc };
+      }
+      return null;
+    };
 
-    if (!matchedFixture && !matchedModelColor) {
-      for (const key of allIdentifiers) {
-        if (placedModelMap.has(key)) {
-          matchedFixture = placedModelMap.get(key);
-          break;
-        }
-        if (modelColorMap.has(key)) {
-          matchedModelColor = modelColorMap.get(key);
-          break;
-        }
-      }
-    }
+    const resolvedMatch =
+      lookupInMaps(relevantPlacedMap, relevantModelColorMap) ??
+      lookupInMaps(fallbackPlacedMap, fallbackModelColorMap);
+    const matchedFixture = resolvedMatch?.fixture;
+    const matchedModelColor = resolvedMatch?.modelColor;
 
     const firstOpt = optionsList[0];
     const firstOptModel = firstOpt?.name?.trim() || entry.title?.trim() || "";
@@ -413,8 +407,9 @@ export function buildLegendItemsFromFinalContent(
 
       if (!optWattage && !entry.customWattage) {
         const optPlaced =
-          (opt.libraryFixtureId && placedModelMap.get(opt.libraryFixtureId.trim().toLowerCase())) ||
-          placedModelMap.get(optModel.toLowerCase()) ||
+          (opt.libraryFixtureId && (relevantPlacedMap.get(opt.libraryFixtureId.trim().toLowerCase()) ?? fallbackPlacedMap.get(opt.libraryFixtureId.trim().toLowerCase()))) ||
+          relevantPlacedMap.get(optModel.toLowerCase()) ||
+          fallbackPlacedMap.get(optModel.toLowerCase()) ||
           matchedFixture;
         if (optPlaced) {
           optWattage = formatWattage(optPlaced.wattageLabel) || formatWattage(optPlaced.wattage);
@@ -588,8 +583,6 @@ export interface FinalPageTemplate {
   updatedAt: string;
   content: FinalPageContent;
 }
-
-const TEMPLATE_STORAGE_KEY = "lighting_tool_final_page_templates";
 
 export function deriveEntryTitle(options: FinalPageOption[]): string {
   const names = options.map((opt) => opt.name.trim()).filter(Boolean);
@@ -1193,7 +1186,9 @@ export async function reconcileFinalPageContentWithProject(
                 wattage: optWattage,
                 quantity: optQuantity,
                 imageDataUrl: optDataUrl || null,
-                color: opt.color || freshEntry.color || matchedExisting?.color,
+                color: isMatchingPrimary
+                  ? freshEntry.color || opt.color || matchedExisting?.color
+                  : opt.color || freshEntry.color || matchedExisting?.color,
                 symbol: opt.symbol || freshEntry.symbol || matchedExisting?.symbol,
               };
             }),
@@ -1325,25 +1320,57 @@ export async function reconcileFinalPageContentWithProject(
     }
   }
 
-  // Collect all fixture models and typeIds placed on any floor in project
-  const allProjectFixtureModels = new Set<string>();
-  const allProjectFixtureTypeIds = new Set<string>();
+  // Collect fixture models and typeIds placed on the SELECTED scope floors vs excluded floors
+  const scopedFloorIdsSet = new Set(effectiveFloors.map((fl) => fl.id));
+  const scopedFixtureModels = new Set<string>();
+  const scopedFixtureTypeIds = new Set<string>();
+  const excludedFixtureModels = new Set<string>();
+  const excludedFixtureTypeIds = new Set<string>();
+
   for (const fl of project.floors ?? []) {
+    const isScoped = scopedFloorIdsSet.has(fl.id);
     for (const fx of fl.fixtures ?? []) {
-      if (fx.model) allProjectFixtureModels.add(fx.model.trim().toLowerCase());
-      if (fx.typeId) allProjectFixtureTypeIds.add(fx.typeId.trim().toLowerCase());
+      const mKey = fx.model?.trim().toLowerCase();
+      const tKey = fx.typeId?.trim().toLowerCase();
+      if (isScoped) {
+        if (mKey) scopedFixtureModels.add(mKey);
+        if (tKey) scopedFixtureTypeIds.add(tKey);
+      } else {
+        if (mKey) excludedFixtureModels.add(mKey);
+        if (tKey) excludedFixtureTypeIds.add(tKey);
+      }
     }
   }
 
-  // Pass 2: Retain manual entries, user-customized entries (multi-option groups, custom titles/wattages),
-  // and entries that match placed fixtures anywhere in the project
+  // Pass 2: Retain manual entries, user-customized entries placed on selected floors (or not tied solely
+  // to deselected floors), and entries matching placed fixtures in the selected export scope
   for (const existing of validExistingEntries) {
     if (usedExistingEntryIds.has(existing.id)) continue;
 
     const existingTitle = (existing.title || "").trim().toLowerCase();
+    const titleParts = existingTitle.split(" / ").map((p) => p.trim()).filter(Boolean);
+    const optNames = (existing.options ?? []).map((o) => (o.name || "").trim().toLowerCase()).filter(Boolean);
+    const optLibIds = (existing.options ?? []).map((o) => (o.libraryFixtureId || "").trim().toLowerCase()).filter(Boolean);
     const firstOpt = existing.options?.[0];
-    const firstOptName = (firstOpt?.name || "").trim().toLowerCase();
-    const firstOptLibId = (firstOpt?.libraryFixtureId || "").trim().toLowerCase();
+    const firstOptName = optNames[0] ?? "";
+    const firstOptLibId = optLibIds[0] ?? "";
+
+    const isPlacedInSelectedScope =
+      scopedFixtureModels.has(existingTitle) ||
+      titleParts.some((p) => scopedFixtureModels.has(p)) ||
+      optNames.some((n) => scopedFixtureModels.has(n)) ||
+      optLibIds.some((id) => scopedFixtureTypeIds.has(id));
+
+    const isPlacedOnExcludedFloor =
+      excludedFixtureModels.has(existingTitle) ||
+      titleParts.some((p) => excludedFixtureModels.has(p)) ||
+      optNames.some((n) => excludedFixtureModels.has(n)) ||
+      optLibIds.some((id) => excludedFixtureTypeIds.has(id));
+
+    // If a plan fixture or multi-option group belongs exclusively to deselected floors, omit it from scoped export
+    if (!isPlacedInSelectedScope && isPlacedOnExcludedFloor && existing.isManualEntry !== true) {
+      continue;
+    }
 
     const hasUserCustomization =
       existing.isManualEntry === true ||
@@ -1356,12 +1383,7 @@ export async function reconcileFinalPageContentWithProject(
         !existing.id.startsWith("entry_v_") &&
         !/^entry_\d+$/.test(existing.id));
 
-    const isPlacedAnywhereInProject =
-      allProjectFixtureModels.has(existingTitle) ||
-      (firstOptLibId && allProjectFixtureTypeIds.has(firstOptLibId)) ||
-      (firstOptName && allProjectFixtureModels.has(firstOptName));
-
-    if (hasUserCustomization || isPlacedAnywhereInProject) {
+    if (hasUserCustomization || isPlacedInSelectedScope) {
       const reconciledOptions =
         existing.options && existing.options.length > 0
           ? await Promise.all(
@@ -1647,31 +1669,12 @@ export async function reconcileFinalPageContentWithProject(
   };
 }
 
-/* ── Template Storage Helpers ─────────────────────────────────────────── */
+/* ── Template Storage Helpers (Session-Only In-Memory; No LocalStorage) ─ */
 
-function getStorage(): Storage | null {
-  if (typeof window !== "undefined" && window.localStorage) {
-    return window.localStorage;
-  }
-  if (typeof localStorage !== "undefined") {
-    return localStorage;
-  }
-  return null;
-}
+let inMemoryTemplates: FinalPageTemplate[] = [];
 
 export function getFinalPageTemplates(): FinalPageTemplate[] {
-  const storage = getStorage();
-  if (!storage) {
-    return [];
-  }
-  try {
-    const raw = storage.getItem(TEMPLATE_STORAGE_KEY);
-    if (!raw) return [];
-    return JSON.parse(raw);
-  } catch (e) {
-    console.warn("Failed to load final page templates:", e);
-    return [];
-  }
+  return [...inMemoryTemplates];
 }
 
 export function saveFinalPageTemplate(
@@ -1679,10 +1682,6 @@ export function saveFinalPageTemplate(
   content: FinalPageContent,
   overwrite = false,
 ): { success: boolean; template?: FinalPageTemplate; error?: string; conflict?: boolean } {
-  const storage = getStorage();
-  if (!storage) {
-    return { success: false, error: "LocalStorage is not available." };
-  }
   const cleanName = name.trim();
   if (!cleanName) {
     return { success: false, error: "Template name cannot be empty." };
@@ -1715,26 +1714,15 @@ export function saveFinalPageTemplate(
     nextList.push(template);
   }
 
-  try {
-    storage.setItem(TEMPLATE_STORAGE_KEY, JSON.stringify(nextList));
-    return { success: true, template };
-  } catch (e) {
-    return {
-      success: false,
-      error: e instanceof Error ? e.message : "Failed to save template to localStorage.",
-    };
-  }
+  inMemoryTemplates = nextList;
+  return { success: true, template };
 }
 
 export function deleteFinalPageTemplate(id: string): boolean {
-  const storage = getStorage();
-  if (!storage) return false;
-  try {
-    const existing = getFinalPageTemplates();
-    const filtered = existing.filter((t) => t.id !== id);
-    storage.setItem(TEMPLATE_STORAGE_KEY, JSON.stringify(filtered));
-    return true;
-  } catch {
-    return false;
-  }
+  inMemoryTemplates = inMemoryTemplates.filter((t) => t.id !== id);
+  return true;
+}
+
+export function resetFinalPageTemplatesForTesting(): void {
+  inMemoryTemplates = [];
 }

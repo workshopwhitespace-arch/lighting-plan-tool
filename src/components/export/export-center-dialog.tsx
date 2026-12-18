@@ -20,13 +20,6 @@ import { uploadExportToCloud } from "@/lib/supabase/storage";
 import type { Project } from "@/lib/projects";
 import { Badge } from "@/components/ui/badge";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
   FinalPageEditorDialog,
 } from "./final-page-editor-dialog";
 import {
@@ -52,6 +45,26 @@ import {
   SlidersHorizontalIcon,
 } from "lucide-react";
 
+export function togglePlanSelection(
+  currentIds: readonly string[],
+  allIds: readonly string[],
+  floorId: string,
+  checked: boolean,
+): string[] {
+  const validSet = new Set(allIds);
+  const nextSet = new Set(currentIds.filter((id) => validSet.has(id)));
+  if (checked) {
+    nextSet.add(floorId);
+  } else {
+    nextSet.delete(floorId);
+  }
+  return allIds.filter((id) => nextSet.has(id));
+}
+
+export function formatPlanSelectionCount(selectedCount: number, totalCount: number): string {
+  return `${selectedCount} of ${totalCount} ${totalCount === 1 ? "plan" : "plans"} selected`;
+}
+
 export interface ExportCenterDialogProps {
   project: Project;
   trigger?: React.ReactNode;
@@ -61,9 +74,8 @@ export interface ExportCenterDialogProps {
   onOpenChange?: (open: boolean) => void;
 }
 
-// Final Page Draft localStorage persistence helpers
-const FINAL_PAGE_DRAFT_KEY = (projectId: string) =>
-  `lumen.final_page_draft.${projectId}`;
+// Final Page Draft session-only in-memory helper (authoritative copy lives in project.finalPageContent in Supabase Cloud)
+const inMemoryFinalPageDrafts = new Map<string, FinalPageContent>();
 
 export function loadFinalPageDraft(
   projectId: string,
@@ -72,31 +84,17 @@ export function loadFinalPageDraft(
   if (project?.finalPageContent) {
     return project.finalPageContent;
   }
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.localStorage.getItem(FINAL_PAGE_DRAFT_KEY(projectId));
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
+  return inMemoryFinalPageDrafts.get(projectId) ?? null;
 }
 
 export function saveFinalPageDraft(
   projectId: string,
   content: FinalPageContent | null,
 ): void {
-  if (typeof window === "undefined") return;
-  try {
-    if (content) {
-      window.localStorage.setItem(
-        FINAL_PAGE_DRAFT_KEY(projectId),
-        JSON.stringify(content),
-      );
-    } else {
-      window.localStorage.removeItem(FINAL_PAGE_DRAFT_KEY(projectId));
-    }
-  } catch {
-    // Ignore storage quota
+  if (content) {
+    inMemoryFinalPageDrafts.set(projectId, content);
+  } else {
+    inMemoryFinalPageDrafts.delete(projectId);
   }
 }
 
@@ -123,18 +121,27 @@ export function ExportCenterDialog({
   }, [libraryFixtures]);
 
   const floors = React.useMemo(() => project.floors ?? [], [project.floors]);
+  const allFloorIds = React.useMemo(() => floors.map((f) => f.id), [floors]);
 
-  // Scope selection (Combined vs individual floor, respecting defaultFloorId if provided)
-  const [selectedFloorScope, setSelectedFloorScope] = React.useState<string>(
-    defaultFloorId || "combined",
+  // Default selection: All Plans (users can also toggle individual plans/floors)
+  void defaultFloorId;
+  const [selectedFloorIds, setSelectedFloorIds] = React.useState<string[]>(() =>
+    allFloorIds,
   );
 
-  const currentScopeFloorIds = React.useMemo(() => {
-    if (selectedFloorScope === "combined") {
-      return floors.map((f) => f.id);
-    }
-    return [selectedFloorScope];
-  }, [selectedFloorScope, floors]);
+  // Keep selectedFloorIds pruned cleanly if floors are deleted/renamed while open
+  const validFloorIdSet = React.useMemo(() => new Set(allFloorIds), [allFloorIds]);
+  const currentScopeFloorIds = React.useMemo(
+    () => selectedFloorIds.filter((id) => validFloorIdSet.has(id)),
+    [selectedFloorIds, validFloorIdSet],
+  );
+  const currentScopeKey = React.useMemo(
+    () => currentScopeFloorIds.join("|"),
+    [currentScopeFloorIds],
+  );
+  const isAllPlansSelected =
+    floors.length > 0 && currentScopeFloorIds.length === floors.length;
+  const isNoPlansSelected = floors.length > 0 && currentScopeFloorIds.length === 0;
 
   // Export settings state
   const [format, setFormat] = React.useState<ExportFormat>("pdf");
@@ -152,6 +159,10 @@ export function ExportCenterDialog({
   // Final Page Custom Content State with draft persistence
   const [prevProjectId, setPrevProjectId] = React.useState(project.id);
   const [finalPageContent, setFinalPageContent] =
+    React.useState<FinalPageContent | null>(() =>
+      loadFinalPageDraft(project.id, project),
+    );
+  const [baseFinalPageContent, setBaseFinalPageContent] =
     React.useState<FinalPageContent | null>(() =>
       loadFinalPageDraft(project.id, project),
     );
@@ -173,7 +184,7 @@ export function ExportCenterDialog({
     setFormat("pdf");
     setQuality("small");
     setExportError(null);
-    setSelectedFloorScope(defaultFloorId || "combined");
+    setSelectedFloorIds(floors.map((f) => f.id));
     setTitleBlock((prev) => ({
       ...prev,
       projectName: project.name,
@@ -185,7 +196,9 @@ export function ExportCenterDialog({
   // Sync draft when switching projects or when project updates from cloud
   if (project.id !== prevProjectId) {
     setPrevProjectId(project.id);
-    setFinalPageContent(loadFinalPageDraft(project.id, project));
+    const loadedDraft = loadFinalPageDraft(project.id, project);
+    setFinalPageContent(loadedDraft);
+    setBaseFinalPageContent(loadedDraft);
     setLastExportedBlob(null);
     resetForOpen();
   }
@@ -194,18 +207,22 @@ export function ExportCenterDialog({
   if (open !== prevOpen) {
     setPrevOpen(open);
     if (open) {
+      const loadedDraft = loadFinalPageDraft(project.id, project);
+      if (loadedDraft) {
+        setBaseFinalPageContent(loadedDraft);
+      }
       resetForOpen();
     }
   }
 
-  // Automatically keep finalPageContent synchronized with actual placed fixtures
+  // Automatically keep finalPageContent synchronized with the selected plans and placed fixtures
   React.useEffect(() => {
-    if (!open) return;
+    if (!open || currentScopeFloorIds.length === 0) return;
     let isCancelled = false;
     reconcileFinalPageContentWithProject(
       project,
       libraryMap,
-      finalPageContentRef.current,
+      baseFinalPageContent ?? finalPageContentRef.current,
       {
         quality,
         includeFinish: false,
@@ -221,19 +238,31 @@ export function ExportCenterDialog({
     return () => {
       isCancelled = true;
     };
-  }, [open, project, libraryMap, selectedFloorScope, currentScopeFloorIds, quality]);
+  }, [open, project, libraryMap, currentScopeKey, currentScopeFloorIds, quality, baseFinalPageContent]);
+
+  const handleToggleFloorSelection = (floorId: string, checked: boolean) => {
+    setExportError(null);
+    setSelectedFloorIds((prev) => togglePlanSelection(prev, allFloorIds, floorId, checked));
+  };
+
+  const handleSelectAllFloors = () => {
+    setExportError(null);
+    setSelectedFloorIds(allFloorIds);
+  };
+
+  const handleDeselectAllFloors = () => {
+    setSelectedFloorIds([]);
+  };
 
   const openFinalPageEditor = async () => {
+    if (isNoPlansSelected) return;
     setIsOpeningEditor(true);
     try {
-      const scopeIds =
-        currentScopeFloorIds.length > 0
-          ? currentScopeFloorIds
-          : floors.map((f) => f.id);
+      const scopeIds = currentScopeFloorIds;
       const reconciled = await reconcileFinalPageContentWithProject(
         project,
         libraryMap,
-        finalPageContent,
+        baseFinalPageContent ?? finalPageContent,
         {
           quality,
           includeFinish: false,
@@ -250,6 +279,7 @@ export function ExportCenterDialog({
 
   const handleApplyFinalPageChanges = (nextContent: FinalPageContent, andExportNow?: boolean) => {
     setFinalPageContent(nextContent);
+    setBaseFinalPageContent(nextContent);
     saveFinalPageDraft(project.id, nextContent);
     updateProject(project.id, (p) => ({
       ...p,
@@ -271,6 +301,10 @@ export function ExportCenterDialog({
 
   const handleStartExport = async (explicitFinalPageContent?: FinalPageContent) => {
     if (isExporting) return;
+    if (floors.length > 0 && currentScopeFloorIds.length === 0) {
+      setExportError("Select at least one plan to export.");
+      return;
+    }
     setIsExporting(true);
     setExportError(null);
     setLastExportedBlob(null);
@@ -287,16 +321,13 @@ export function ExportCenterDialog({
       }));
     }
 
-    const scopeIds =
-      currentScopeFloorIds.length > 0
-        ? currentScopeFloorIds
-        : floors.map((f) => f.id);
+    const scopeIds = currentScopeFloorIds;
 
-    // Always reconcile against latest project fixtures right before export
+    // Always reconcile against latest project fixtures & selected plans right before export
     const reconciledFinalContent = await reconcileFinalPageContentWithProject(
       project,
       libraryMap,
-      explicitFinalPageContent ?? finalPageContent ?? undefined,
+      explicitFinalPageContent ?? baseFinalPageContent ?? finalPageContent ?? undefined,
       {
         quality,
         includeFinish: false,
@@ -399,35 +430,114 @@ export function ExportCenterDialog({
 
         {/* ── Dialog Body ──────────────────────────────────────────────── */}
         <div className="flex flex-col gap-4.5 py-4">
-          {/* ── 0. Schedule Scope Selection (Multi-Floor or Single Floor) ── */}
-          {floors.length > 1 && (
-            <div className="flex flex-col gap-1.5 rounded-xl border border-border/80 bg-card p-3 shadow-2xs">
-              <div className="flex items-center justify-between">
+          {/* ── 0. Schedule & Drawing Scope (All Plans or Individual Plans) ── */}
+          {floors.length > 0 && (
+            <div
+              data-testid="schedule-drawing-scope"
+              className="flex flex-col gap-2.5 rounded-xl border border-border/80 bg-card p-3.5 shadow-2xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <Label className="text-xs font-semibold text-foreground flex items-center gap-1.5">
                   <LayersIcon className="size-3.5 text-amber-500" />
                   Schedule & Drawing Scope
                 </Label>
-                <span className="text-[10px] text-muted-foreground font-mono">
-                  {selectedFloorScope === "combined"
-                    ? `All ${floors.length} Floors Combined`
-                    : floors.find((f) => f.id === selectedFloorScope)?.name ?? "Selected Floor"}
-                </span>
+                <div className="flex items-center gap-2">
+                  {isAllPlansSelected && (
+                    <Badge
+                      variant="outline"
+                      className="text-[10px] px-1.5 py-0 border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-semibold"
+                    >
+                      All Plans
+                    </Badge>
+                  )}
+                  <span
+                    data-testid="selected-plan-count"
+                    className="text-[11px] text-muted-foreground font-mono"
+                  >
+                    {formatPlanSelectionCount(currentScopeFloorIds.length, floors.length)}
+                  </span>
+                </div>
               </div>
-              <Select value={selectedFloorScope} onValueChange={setSelectedFloorScope}>
-                <SelectTrigger size="sm" className="h-8.5 w-full text-xs bg-background">
-                  <SelectValue placeholder="Combined Project (All Floors)" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="combined" className="text-xs font-semibold">
-                    Combined Project (All Floors)
-                  </SelectItem>
-                  {floors.map((floor) => (
-                    <SelectItem key={floor.id} value={floor.id} className="text-xs">
-                      {floor.name} ({floor.fixtures?.length ?? 0} placed)
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-border/50">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSelectAllFloors}
+                    aria-pressed={isAllPlansSelected}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${isAllPlansSelected
+                      ? "border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-semibold"
+                      : "border-border/80 bg-background text-muted-foreground hover:text-foreground"
+                      }`}
+                  >
+                    All Plans
+                  </button>
+                  <span className="text-[11px] text-muted-foreground">
+                    or select individual plans below
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleSelectAllFloors}
+                    disabled={isAllPlansSelected}
+                    className="h-6.5 px-2 text-[11px]"
+                  >
+                    Select All
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleDeselectAllFloors}
+                    disabled={isNoPlansSelected}
+                    className="h-6.5 px-2 text-[11px]"
+                  >
+                    Deselect All
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
+                {floors.map((floor, idx) => {
+                  const isChecked = currentScopeFloorIds.includes(floor.id);
+                  const placedCount = floor.fixtures?.length ?? 0;
+                  return (
+                    <label
+                      key={floor.id}
+                      className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer select-none transition-colors ${isChecked
+                        ? "border-amber-500/40 bg-amber-500/[0.04] text-foreground"
+                        : "border-border/70 bg-background/60 text-muted-foreground hover:border-border"
+                        }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={(e) => handleToggleFloorSelection(floor.id, e.target.checked)}
+                          aria-label={floor.name || `Plan ${idx + 1}`}
+                          className="size-3.5 rounded border-slate-300 accent-amber-500 cursor-pointer shrink-0"
+                        />
+                        <span className="truncate font-medium">
+                          {floor.name || `Floor ${idx + 1}`}
+                        </span>
+                      </span>
+                      <span className="text-[10px] font-mono text-muted-foreground shrink-0">
+                        {placedCount} placed
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              {isNoPlansSelected && (
+                <p className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                  Select at least one plan to export drawings and schedules.
+                </p>
+              )}
             </div>
           )}
 
@@ -634,6 +744,7 @@ export function ExportCenterDialog({
                       size="sm"
                       onClick={() => {
                         setFinalPageContent(null);
+                        setBaseFinalPageContent(null);
                         saveFinalPageDraft(project.id, null);
                         updateProject(project.id, (p) => {
                           const next = { ...p };
@@ -651,7 +762,7 @@ export function ExportCenterDialog({
                     variant="outline"
                     size="sm"
                     onClick={openFinalPageEditor}
-                    disabled={isOpeningEditor || isExporting}
+                    disabled={isOpeningEditor || isExporting || isNoPlansSelected}
                     className="h-7.5 px-3 text-xs font-medium gap-1.5 border-amber-500/40 hover:border-amber-500 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
                   >
                     {isOpeningEditor ? (
@@ -745,7 +856,7 @@ export function ExportCenterDialog({
                 variant="outline"
                 size="sm"
                 onClick={openFinalPageEditor}
-                disabled={isOpeningEditor || isExporting}
+                disabled={isOpeningEditor || isExporting || isNoPlansSelected}
                 className="h-8.5 px-3 text-xs font-medium gap-1.5 border-amber-500/40 hover:border-amber-500 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
               >
                 {isOpeningEditor ? (
@@ -771,7 +882,7 @@ export function ExportCenterDialog({
             <Button
               type="button"
               onClick={() => handleStartExport()}
-              disabled={isExporting}
+              disabled={isExporting || isNoPlansSelected}
               className="h-8.5 px-4 text-xs font-medium gap-1.5 bg-amber-500 hover:bg-amber-600 text-white shadow-xs"
             >
               {isExporting ? (

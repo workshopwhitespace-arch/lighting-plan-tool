@@ -10,6 +10,7 @@ import {
   loadFixtureLibrary,
   normalizeSeries,
   normalizeWattages,
+  resetInMemoryFixtureLibraryForTesting,
   saveFixtureLibrary,
   STARTER_FIXTURE_IDS,
   type FixtureLibraryEntry,
@@ -18,7 +19,7 @@ import {
 } from "@/lib/fixtures/library";
 import {
   deleteFixtureModelFromCloud,
-  fetchCustomFixturesFromCloud,
+  fetchCustomFixturesFromCloudWithStatus,
   convertCloudFixtureRow,
 } from "@/lib/repositories/fixtures-repository";
 import { getBrowserSupabase, isCloudConfigured } from "@/lib/supabase/client";
@@ -26,6 +27,7 @@ import {
   enqueueFixtureSync,
   isFixturePending,
   processFixtureSyncQueue,
+  resetFixtureSyncQueueForTesting,
 } from "@/lib/fixtures/fixture-image-sync-queue";
 import {
   getFixtureImage,
@@ -65,31 +67,47 @@ function getServerSnapshot(): FixtureLibraryEntry[] {
   return serverCache;
 }
 
-const DELETED_FIXTURES_KEY = "lumen.plan.deleted_fixtures.v1";
+const deletedFixtureIdsMemory = new Set<string>();
 
 export function loadDeletedFixtureIds(): Set<string> {
-  if (typeof window === "undefined") return new Set();
-  try {
-    const raw = window.localStorage.getItem(DELETED_FIXTURES_KEY);
-    if (!raw) return new Set();
-    const arr = JSON.parse(raw);
-    return new Set(Array.isArray(arr) ? arr : []);
-  } catch {
-    return new Set();
-  }
+  return new Set(deletedFixtureIdsMemory);
 }
 
 export function saveDeletedFixtureIds(ids: Set<string>): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(DELETED_FIXTURES_KEY, JSON.stringify(Array.from(ids)));
-  } catch {
-    // Ignore storage quota
+  deletedFixtureIdsMemory.clear();
+  for (const id of ids) {
+    deletedFixtureIdsMemory.add(id);
   }
 }
 
-let cloudFixturesSyncTriggered = false;
+let isCloudSyncing = false;
+let lastSyncedUserId: string | null = null;
+let lastCloudSyncFailed = false;
+let initialCloudSyncAttempted = false;
+let inFlightCloudSync: Promise<void> | null = null;
 let realtimeSubscribed = false;
+let realtimeChannel: unknown = null;
+let authListenerSubscribed = false;
+let authSubscription: { unsubscribe?: () => void } | null = null;
+let windowListenersRegistered = false;
+let cleanupModelsTriggered = false;
+
+export function cleanupFixtureRealtimeSubscription(): void {
+  realtimeSubscribed = false;
+  if (typeof window === "undefined" || !isCloudConfigured()) {
+    realtimeChannel = null;
+    return;
+  }
+  const supabase = getBrowserSupabase();
+  if (supabase && realtimeChannel && typeof supabase.removeChannel === "function") {
+    try {
+      void supabase.removeChannel(realtimeChannel as Parameters<typeof supabase.removeChannel>[0]);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  realtimeChannel = null;
+}
 
 export function ensureFixtureRealtimeSubscription(): void {
   if (realtimeSubscribed || typeof window === "undefined" || !isCloudConfigured()) {
@@ -97,11 +115,11 @@ export function ensureFixtureRealtimeSubscription(): void {
   }
 
   const supabase = getBrowserSupabase();
-  if (!supabase) return;
+  if (!supabase || typeof supabase.channel !== "function") return;
 
   realtimeSubscribed = true;
 
-  supabase
+  realtimeChannel = supabase
     .channel("lumen-fixtures-realtime-channel")
     .on(
       "postgres_changes",
@@ -200,6 +218,187 @@ export function ensureFixtureRealtimeSubscription(): void {
     .subscribe();
 }
 
+export function mergeFixtureEntries(
+  localEntries: readonly FixtureLibraryEntry[],
+  cloudEntries: readonly FixtureLibraryEntry[],
+  deletedIds: ReadonlySet<string>,
+): FixtureLibraryEntry[] {
+  const isAllowed = (f: FixtureLibraryEntry) =>
+    !STARTER_FIXTURE_IDS.has(f.id) &&
+    !deletedIds.has(f.id) &&
+    !CLEANUP_DELETED_MODELS.has(f.model.trim().toLowerCase());
+
+  const localCustom = localEntries.filter(isAllowed);
+  const cloudCustom = cloudEntries.filter(isAllowed);
+
+  // Merge avoiding ID duplication; ensure local newer or pending edits are NEVER overwritten by stale cloud data
+  const map = new Map<string, FixtureLibraryEntry>();
+  for (const l of localCustom) {
+    map.set(l.id, l);
+  }
+  for (const c of cloudCustom) {
+    const local = map.get(c.id);
+    if (!local) {
+      map.set(c.id, c);
+      continue;
+    }
+    const localTime = new Date(local.updatedAt || local.createdAt).getTime();
+    const cloudTime = new Date(c.updatedAt || c.createdAt).getTime();
+    if (isFixturePending(local.id) || localTime >= cloudTime) {
+      // Local is pending or newer or equal: preserve local wattages and modifications!
+      const mergedWattages =
+        Array.isArray(local.wattages) ? local.wattages : c.wattages;
+      const mergedImageUrl = c.imageUrl || local.imageUrl;
+      map.set(c.id, {
+        ...c,
+        ...local,
+        wattages: mergedWattages,
+        wattageLabels: local.wattageLabels ?? c.wattageLabels,
+        imageUrl: mergedImageUrl,
+      });
+    } else {
+      // Cloud is strictly newer
+      map.set(c.id, c);
+    }
+  }
+
+  return Array.from(map.values());
+}
+
+async function runCloudFixturesSync(): Promise<void> {
+  if (typeof window === "undefined" || !isCloudConfigured()) {
+    return;
+  }
+
+  isCloudSyncing = true;
+  emit();
+
+  try {
+    void processFixtureSyncQueue();
+
+    // Delete any targeted cleanup models from Supabase once per session
+    if (!cleanupModelsTriggered) {
+      cleanupModelsTriggered = true;
+      for (const model of CLEANUP_DELETED_MODELS) {
+        deleteFixtureModelFromCloud(model).catch(() => {});
+      }
+    }
+
+    const result = await fetchCustomFixturesFromCloudWithStatus();
+    if (result.status === "ok" && result.entries !== null) {
+      lastSyncedUserId = result.userId;
+      lastCloudSyncFailed = false;
+      if (result.entries.length > 0) {
+        const deletedIds = loadDeletedFixtureIds();
+        const merged = mergeFixtureEntries(cache ?? [], result.entries, deletedIds);
+        cache = merged;
+        serverCache = merged;
+        saveFixtureLibrary(merged);
+      }
+    } else if (result.status === "unauthenticated") {
+      // Do not permanently latch failure: auth listener or later sign-in will sync cleanly
+      lastSyncedUserId = null;
+      lastCloudSyncFailed = false;
+    } else if (result.status === "error") {
+      lastCloudSyncFailed = true;
+    }
+  } catch (err) {
+    lastCloudSyncFailed = true;
+    console.warn("Background cloud fixtures sync warning:", err);
+  } finally {
+    isCloudSyncing = false;
+    inFlightCloudSync = null;
+    emit();
+  }
+}
+
+export async function refreshFixtureLibraryFromCloud(expectedUserId?: string): Promise<void> {
+  if (typeof window === "undefined" || !isCloudConfigured()) {
+    return;
+  }
+  if (inFlightCloudSync) {
+    await inFlightCloudSync;
+    if (
+      expectedUserId !== undefined &&
+      lastSyncedUserId === expectedUserId &&
+      !lastCloudSyncFailed
+    ) {
+      return;
+    }
+  }
+  const syncPromise = runCloudFixturesSync();
+  inFlightCloudSync = syncPromise;
+  await syncPromise;
+}
+
+let onlineListenerRef: (() => void) | null = null;
+let cacheClearedListenerRef: (() => void) | null = null;
+
+function ensureAuthListener(): void {
+  if (authListenerSubscribed || typeof window === "undefined" || !isCloudConfigured()) {
+    return;
+  }
+  const supabase = getBrowserSupabase();
+  if (!supabase?.auth || typeof supabase.auth.onAuthStateChange !== "function") {
+    return;
+  }
+
+  authListenerSubscribed = true;
+  const subResult = supabase.auth.onAuthStateChange((event, session) => {
+    const sessionUserId = session?.user?.id ?? null;
+    if (event === "SIGNED_OUT" || !sessionUserId) {
+      lastSyncedUserId = null;
+      lastCloudSyncFailed = false;
+      cleanupFixtureRealtimeSubscription();
+      if (event === "SIGNED_OUT") {
+        cache = EMPTY;
+        serverCache = EMPTY;
+        resetInMemoryFixtureLibraryForTesting();
+        emit();
+      }
+      return;
+    }
+
+    ensureFixtureRealtimeSubscription();
+    void processFixtureSyncQueue();
+
+    if (lastSyncedUserId !== sessionUserId || lastCloudSyncFailed) {
+      void refreshFixtureLibraryFromCloud(sessionUserId);
+    }
+  });
+  authSubscription = subResult?.data?.subscription ?? null;
+}
+
+function ensureWindowListeners(): void {
+  if (
+    windowListenersRegistered ||
+    typeof window === "undefined" ||
+    typeof window.addEventListener !== "function"
+  ) {
+    return;
+  }
+  windowListenersRegistered = true;
+
+  onlineListenerRef = () => {
+    if (isCloudConfigured() && (lastCloudSyncFailed || lastSyncedUserId === null)) {
+      void refreshFixtureLibraryFromCloud();
+    }
+  };
+  cacheClearedListenerRef = () => {
+    cache = loadFixtureLibrary();
+    serverCache = cache;
+    lastSyncedUserId = null;
+    initialCloudSyncAttempted = false;
+    emit();
+    if (isCloudConfigured()) {
+      void refreshFixtureLibraryFromCloud();
+    }
+  };
+
+  window.addEventListener("online", onlineListenerRef);
+  window.addEventListener("lumen:local-cache-cleared", cacheClearedListenerRef);
+}
+
 function ensureLoaded(): void {
   if (cache === null) {
     cache = loadFixtureLibrary();
@@ -207,69 +406,51 @@ function ensureLoaded(): void {
     emit();
   }
 
-  ensureFixtureRealtimeSubscription();
+  if (typeof window !== "undefined" && isCloudConfigured()) {
+    ensureWindowListeners();
+    ensureAuthListener();
+    ensureFixtureRealtimeSubscription();
 
-  if (!cloudFixturesSyncTriggered && typeof window !== "undefined" && isCloudConfigured()) {
-    cloudFixturesSyncTriggered = true;
-    void processFixtureSyncQueue();
-
-    // Delete any targeted cleanup models from Supabase in the background
-    for (const model of CLEANUP_DELETED_MODELS) {
-      deleteFixtureModelFromCloud(model).catch(() => {});
+    if (!inFlightCloudSync && (!initialCloudSyncAttempted || (lastSyncedUserId === null && lastCloudSyncFailed))) {
+      initialCloudSyncAttempted = true;
+      void refreshFixtureLibraryFromCloud();
     }
-
-    fetchCustomFixturesFromCloud()
-      .then((customCloud) => {
-        if (customCloud && customCloud.length > 0) {
-          const deletedIds = loadDeletedFixtureIds();
-          const isAllowed = (f: FixtureLibraryEntry) =>
-            !STARTER_FIXTURE_IDS.has(f.id) &&
-            !deletedIds.has(f.id) &&
-            !CLEANUP_DELETED_MODELS.has(f.model.trim().toLowerCase());
-
-          const localCustom = (cache ?? []).filter(isAllowed);
-          const cloudCustom = customCloud.filter(isAllowed);
-          // Merge avoiding ID duplication; ensure local newer edits are NEVER overwritten by stale cloud data
-          const map = new Map<string, FixtureLibraryEntry>();
-          for (const l of localCustom) {
-            map.set(l.id, l);
-          }
-          for (const c of cloudCustom) {
-            const local = map.get(c.id);
-            if (!local) {
-              map.set(c.id, c);
-              continue;
-            }
-            const localTime = new Date(local.updatedAt || local.createdAt).getTime();
-            const cloudTime = new Date(c.updatedAt || c.createdAt).getTime();
-            if (localTime >= cloudTime) {
-              // Local is newer or equal: preserve local wattages and modifications!
-              const mergedWattages =
-                Array.isArray(local.wattages) ? local.wattages : c.wattages;
-              const mergedImageUrl = c.imageUrl || local.imageUrl;
-              map.set(c.id, {
-                ...c,
-                ...local,
-                wattages: mergedWattages,
-                imageUrl: mergedImageUrl,
-              });
-            } else {
-              // Cloud is strictly newer
-              map.set(c.id, c);
-            }
-          }
-
-          const merged = Array.from(map.values());
-          cache = merged;
-          serverCache = merged;
-          saveFixtureLibrary(merged);
-          emit();
-        }
-      })
-      .catch((err) => {
-        console.warn("Background cloud fixtures sync warning:", err);
-      });
   }
+}
+
+export function resetFixtureLibraryStoreForTesting(): void {
+  cleanupFixtureRealtimeSubscription();
+  if (authSubscription && typeof authSubscription.unsubscribe === "function") {
+    try {
+      authSubscription.unsubscribe();
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+    if (onlineListenerRef) {
+      window.removeEventListener("online", onlineListenerRef);
+    }
+    if (cacheClearedListenerRef) {
+      window.removeEventListener("lumen:local-cache-cleared", cacheClearedListenerRef);
+    }
+  }
+  onlineListenerRef = null;
+  cacheClearedListenerRef = null;
+  windowListenersRegistered = false;
+  authSubscription = null;
+  authListenerSubscribed = false;
+  cache = null;
+  serverCache = [];
+  isCloudSyncing = false;
+  lastSyncedUserId = null;
+  lastCloudSyncFailed = false;
+  initialCloudSyncAttempted = false;
+  inFlightCloudSync = null;
+  cleanupModelsTriggered = false;
+  deletedFixtureIdsMemory.clear();
+  resetInMemoryFixtureLibraryForTesting();
+  resetFixtureSyncQueueForTesting();
 }
 
 export async function addFixtureToLibrary(
@@ -385,9 +566,11 @@ export interface UseFixtureLibraryResult {
   activeFixtures: FixtureLibraryEntry[];
   /** Legacy category values present in the library. */
   families: string[];
-  /** All six canonical series, even when a series has no fixtures yet. */
+  /** All canonical series, even when a series has no fixtures yet. */
   series: readonly FixtureSeries[];
   isLoaded: boolean;
+  isSyncing: boolean;
+  refreshFromCloud: () => Promise<void>;
   addFixture: (input: FixtureLibraryInput) => Promise<FixtureLibraryEntry>;
   updateFixture: (
     id: string,
@@ -408,6 +591,11 @@ export function useFixtureLibrary(): UseFixtureLibraryResult {
   const isLoaded = React.useSyncExternalStore(
     subscribe,
     () => cache !== null,
+    () => false,
+  );
+  const isSyncing = React.useSyncExternalStore(
+    subscribe,
+    () => isCloudSyncing,
     () => false,
   );
 
@@ -461,12 +649,19 @@ export function useFixtureLibrary(): UseFixtureLibraryResult {
     [fixtures],
   );
 
+  const refreshFromCloud = React.useCallback(
+    () => refreshFixtureLibraryFromCloud(),
+    [],
+  );
+
   return {
     fixtures,
     activeFixtures,
     families,
     series: FIXTURE_SERIES,
     isLoaded,
+    isSyncing,
+    refreshFromCloud,
     addFixture,
     updateFixture,
     duplicateFixture,

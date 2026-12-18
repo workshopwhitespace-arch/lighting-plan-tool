@@ -112,8 +112,6 @@ export interface Floor {
   deletedFixtureIds?: string[];
 }
 
-const STORAGE_KEY = "lumen.plan.projects.v1";
-
 const EMPTY_PROJECTS: Project[] = [];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -558,84 +556,44 @@ export function parseProjects(raw: string | null): Project[] {
 
 export const DELETED_PROJECTS_KEY = "lumen.plan.deleted_projects.v1";
 
+/** Strict Cloud-Only mode: session-only in-memory tombstones (never saved to localStorage). */
+const deletedProjectIdsMemory = new Set<string>();
+
 export function loadDeletedProjectIds(): Set<string> {
-  if (typeof window === "undefined") {
-    return new Set();
-  }
-  try {
-    const raw = window.localStorage.getItem(DELETED_PROJECTS_KEY);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    return new Set(Array.isArray(parsed) ? parsed : []);
-  } catch {
-    return new Set();
-  }
+  return new Set(deletedProjectIdsMemory);
 }
 
 export function saveDeletedProjectIds(ids: Set<string>): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(
-      DELETED_PROJECTS_KEY,
-      JSON.stringify(Array.from(ids)),
-    );
-  } catch {
-    // Ignore quota issues
+  deletedProjectIdsMemory.clear();
+  for (const id of ids) {
+    deletedProjectIdsMemory.add(id);
   }
 }
 
 export function markProjectAsDeleted(id: string): void {
-  const set = loadDeletedProjectIds();
-  set.add(id);
-  saveDeletedProjectIds(set);
+  deletedProjectIdsMemory.add(id);
 }
 
 export function clearDeletedProject(id: string): void {
-  const set = loadDeletedProjectIds();
-  if (set.has(id)) {
-    set.delete(id);
-    saveDeletedProjectIds(set);
-  }
+  deletedProjectIdsMemory.delete(id);
 }
 
 export function isProjectMarkedAsDeleted(id: string): boolean {
-  return loadDeletedProjectIds().has(id);
+  return deletedProjectIdsMemory.has(id);
 }
 
-/** Reads projects from local storage. Safe to call on the server (returns []). Automatically filters out deleted projects. */
+export function clearInMemoryDeletedProjects(): void {
+  deletedProjectIdsMemory.clear();
+}
+
+/** Cloud-Only mode: returns empty list (projects are loaded directly from Supabase Cloud, never localStorage). */
 export function loadProjects(): Project[] {
-  if (typeof window === "undefined") {
-    return EMPTY_PROJECTS;
-  }
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    const parsed = parseProjects(raw);
-    const deletedIds = loadDeletedProjectIds();
-    if (deletedIds.size === 0) {
-      return parsed;
-    }
-    const filtered = parsed.filter((p) => !deletedIds.has(p.id));
-    if (filtered.length !== parsed.length) {
-      // Evict deleted projects from local storage
-      saveProjects(filtered);
-    }
-    return filtered;
-  } catch {
-    // Storage unavailable (private mode, disabled, etc.)
-    return EMPTY_PROJECTS;
-  }
+  return EMPTY_PROJECTS;
 }
 
-/** Persists projects to local storage. Fails silently when unavailable. */
-export function saveProjects(projects: Project[]): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
-  } catch {
-    // Ignore quota / availability errors
-  }
+/** Cloud-Only mode: no-op (projects are never saved to browser localStorage). */
+export function saveProjects(_projects: Project[]): void {
+  void _projects;
 }
 
 export function generateId(prefix: string): string {

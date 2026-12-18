@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   loadProjects,
-  saveProjects,
   markProjectAsDeleted,
   loadDeletedProjectIds,
   type Project,
@@ -13,6 +12,7 @@ import {
   resetInMemoryProjectCacheForTesting,
   triggerBackgroundCloudSync,
   getPendingDeleteProjectIds,
+  getProjectsSnapshotForTesting,
 } from "@/hooks/use-projects";
 import * as projectsRepo from "@/lib/repositories/projects-repository";
 import { inspectLocalData } from "@/lib/supabase/migration";
@@ -61,9 +61,9 @@ describe("Project Deletion & Persistence Bug Fixes", () => {
     vi.restoreAllMocks();
   });
 
-  describe("1. Local Mode Deletion", () => {
-    it("deletes project locally and permanently persists after page reload", async () => {
-      // Unauthenticated user (Local Mode)
+  describe("1. In-Memory Session Deletion (Cloud-Only)", () => {
+    it("deletes project from session cache and never persists to localStorage", async () => {
+      // Unauthenticated user (session memory only, zero local persistence)
       vi.spyOn(projectsRepo, "isUserAuthenticated").mockResolvedValue(false);
 
       // Create a test project
@@ -73,27 +73,26 @@ describe("Project Deletion & Persistence Bug Fixes", () => {
         notes: "Initial project note",
       });
 
-      // Verify project exists in store and localStorage
-      expect(loadProjects().some((p) => p.id === proj.id)).toBe(true);
+      // Verify project exists in active session cache and nothing is written to localStorage
+      expect(getProjectsSnapshotForTesting().some((p) => p.id === proj.id)).toBe(true);
+      expect(store.size).toBe(0);
 
       // Delete the project
       const res = await deleteProject(proj.id);
       expect(res.success).toBe(true);
 
-      // Verify project is removed from memory store
-      expect(loadProjects().some((p) => p.id === proj.id)).toBe(false);
+      // Verify project is removed from memory store and never written to localStorage
+      expect(getProjectsSnapshotForTesting().some((p) => p.id === proj.id)).toBe(false);
+      expect(loadProjects()).toEqual([]);
+      expect(store.size).toBe(0);
 
-      // Simulate page refresh / new application session
-      // Reset in-memory cache without clearing localStorage
-      resetInMemoryProjectCacheForTesting();
-
-      // Read from local storage after refresh
-      const reloadedProjects = loadProjects();
-      expect(reloadedProjects.some((p) => p.id === proj.id)).toBe(false);
-
-      // Verify it is recorded in deletedProjectIds tombstone
+      // Verify it is recorded in in-memory deletedProjectIds tombstone
       const deletedIds = loadDeletedProjectIds();
       expect(deletedIds.has(proj.id)).toBe(true);
+
+      // Simulate page refresh / new application session (clears in-memory cache)
+      resetInMemoryProjectCacheForTesting();
+      expect(getProjectsSnapshotForTesting()).toEqual([]);
     });
 
     it("does not delete unrelated projects when deleting a target project", async () => {
@@ -107,7 +106,7 @@ describe("Project Deletion & Persistence Bug Fixes", () => {
       const res = await deleteProject(p2.id);
       expect(res.success).toBe(true);
 
-      const current = loadProjects();
+      const current = getProjectsSnapshotForTesting();
       expect(current.map((p) => p.id)).toEqual([p3.id, p1.id]);
       expect(current.some((p) => p.id === p2.id)).toBe(false);
     });
@@ -147,8 +146,8 @@ describe("Project Deletion & Persistence Bug Fixes", () => {
       const res = await deleteProject(proj.id);
       expect(res.success).toBe(true);
 
-      // Local state is immediately clean
-      expect(loadProjects().some((p) => p.id === proj.id)).toBe(false);
+      // In-memory state is immediately clean
+      expect(getProjectsSnapshotForTesting().some((p) => p.id === proj.id)).toBe(false);
 
       // Cloud deletion is queued
       expect(getPendingDeleteProjectIds().has(proj.id)).toBe(true);
@@ -168,10 +167,9 @@ describe("Project Deletion & Persistence Bug Fixes", () => {
   });
 
   describe("3. Multi-PC Deletion & Anti-Resurrection", () => {
-    it("does not resurrect a cloud-deleted project on a second PC with stale local cache", async () => {
+    it("does not resurrect a cloud-deleted project on a second PC with stale session cache", async () => {
       vi.spyOn(projectsRepo, "isUserAuthenticated").mockResolvedValue(true);
 
-      // PC B has an old project in its localStorage from before
       const staleProject: Project = {
         id: "proj-deleted-on-pc-a",
         name: "Old Project Deleted on PC A",
@@ -180,9 +178,6 @@ describe("Project Deletion & Persistence Bug Fixes", () => {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
-      saveProjects([staleProject]);
-
-      // Cloud returns only active projects (staleProject is absent because PC A deleted it)
       const cloudActiveProject: Project = {
         id: "proj-active-in-cloud",
         name: "Active Cloud Project",
@@ -191,13 +186,22 @@ describe("Project Deletion & Persistence Bug Fixes", () => {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
-      vi.spyOn(projectsRepo, "fetchProjectsFromCloud").mockResolvedValue([cloudActiveProject]);
+
+      // Step 1: PC B initially fetches both projects into its session cache
+      const fetchSpy = vi
+        .spyOn(projectsRepo, "fetchProjectsFromCloud")
+        .mockResolvedValue([staleProject, cloudActiveProject]);
+      await triggerBackgroundCloudSync();
+      expect(getProjectsSnapshotForTesting().some((p) => p.id === "proj-deleted-on-pc-a")).toBe(true);
+
+      // Step 2: PC A deletes staleProject in cloud, so subsequent cloud fetch excludes it
+      fetchSpy.mockResolvedValue([cloudActiveProject]);
       const syncSpy = vi.spyOn(projectsRepo, "syncProjectToCloud");
 
-      // PC B syncs with cloud
+      // PC B syncs with cloud again
       await triggerBackgroundCloudSync();
 
-      const projects = loadProjects();
+      const projects = getProjectsSnapshotForTesting();
       // Only active project should be present
       expect(projects.some((p) => p.id === "proj-active-in-cloud")).toBe(true);
       // Stale deleted project must NOT be resurrected
@@ -227,9 +231,9 @@ describe("Project Deletion & Persistence Bug Fixes", () => {
       const proj = addProject({ name: "Harbor View", client: "Harbor LLC", notes: "" });
       const res = await deleteProject(proj.id);
 
-      // Local deletion still succeeds immediately
+      // Session state still clears immediately
       expect(res.success).toBe(true);
-      expect(loadProjects().some((p) => p.id === proj.id)).toBe(false);
+      expect(getProjectsSnapshotForTesting().some((p) => p.id === proj.id)).toBe(false);
 
       // Queued for automatic retry when connection stabilizes
       expect(getPendingDeleteProjectIds().has(proj.id)).toBe(true);

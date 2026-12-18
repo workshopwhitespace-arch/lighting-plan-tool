@@ -134,6 +134,7 @@ export function FixturesView() {
   const {
     fixtures,
     series,
+    isSyncing,
     addFixture,
     updateFixture,
     duplicateFixture,
@@ -676,26 +677,41 @@ export function FixturesView() {
               <TableRow>
                 <TableCell colSpan={7} className="h-44 text-center">
                   <div className="mx-auto flex max-w-sm flex-col items-center justify-center gap-2 text-muted-foreground">
-                    <LightbulbIcon className="size-8 text-muted-foreground/60" />
-                    <p className="text-sm font-medium text-foreground">
-                      No fixtures found
-                    </p>
-                    <p className="text-xs">
-                      {search ||
-                      seriesFilter !== "all" ||
-                      symbolFilter !== "all"
-                        ? "Try adjusting your search query or filters to locate luminaires."
-                        : "Your fixture library is currently empty. Add your first luminaire to get started."}
-                    </p>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={openAdd}
-                      className="mt-2 text-xs"
-                    >
-                      <PlusIcon className="size-3.5" /> Add New Fixture
-                    </Button>
+                    {isSyncing && fixtures.length === 0 ? (
+                      <>
+                        <Loader2Icon className="size-8 animate-spin text-amber-500" />
+                        <p className="text-sm font-medium text-foreground">
+                          Syncing fixture library...
+                        </p>
+                        <p className="text-xs">
+                          Loading your saved luminaires from Supabase Cloud.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <LightbulbIcon className="size-8 text-muted-foreground/60" />
+                        <p className="text-sm font-medium text-foreground">
+                          No fixtures found
+                        </p>
+                        <p className="text-xs">
+                          {search ||
+                          seriesFilter !== "all" ||
+                          symbolFilter !== "all" ||
+                          fixtures.length > 0
+                            ? "Try adjusting your search query or filters to locate luminaires."
+                            : "Your fixture library is currently empty. Add your first luminaire to get started."}
+                        </p>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={openAdd}
+                          className="mt-2 text-xs"
+                        >
+                          <PlusIcon className="size-3.5" /> Add New Fixture
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </TableCell>
               </TableRow>

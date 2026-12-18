@@ -1,18 +1,7 @@
 /**
- * Local persistence for fixture product images.
- *
- * Product images are binary files, so they are stored as blobs in IndexedDB
- * rather than Base64 strings in localStorage. The library record itself only
- * keeps an optional remote/legacy `imageUrl`; locally uploaded images are
- * resolved by the fixture id.
- *
- * A small in-memory fallback keeps the module usable in tests and in
- * environments without IndexedDB (for example SSR during unit tests).
+ * Session-only in-memory cache for fixture product images (Cloud-Only mode:
+ * product images are persisted in Supabase Cloud Storage, never IndexedDB or localStorage).
  */
-
-const DB_NAME = "lumen-fixture-images-db";
-const STORE_NAME = "images";
-const DB_VERSION = 1;
 
 /** A fixture product image must be small enough to keep the library snappy. */
 export const MAX_FIXTURE_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -80,29 +69,11 @@ export function validateFixtureImageFile(
   return { ok: true, mime };
 }
 
-/* ── IndexedDB plumbing ─────────────────────────────────────────────────── */
+/* ── Session-only in-memory store (Strict Cloud-Only: never persisted to IndexedDB) ── */
 
 const memoryStore = new Map<string, FixtureImageRecord>();
 
-function hasIndexedDB(): boolean {
-  return typeof indexedDB !== "undefined";
-}
-
-function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: "fixtureId" });
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-/** Saves (or replaces) the product image for a fixture. */
+/** Saves (or replaces) the product image in active session RAM (cloud persistence via Storage). */
 export async function saveFixtureImage(
   fixtureId: string,
   blob: Blob,
@@ -116,92 +87,32 @@ export async function saveFixtureImage(
     updatedAt: new Date().toISOString(),
     ...(modelName ? { model: modelName.trim() } : {}),
   };
-
-  if (!hasIndexedDB()) {
-    memoryStore.set(fixtureId, record);
-    return;
-  }
-
-  const db = await openDB();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).put(record);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  memoryStore.set(fixtureId, record);
 }
 
-/** Reads a fixture product image by id or model name, or null when none is stored. */
+/** Reads a fixture product image from session RAM by id or model name, or null when missing. */
 export async function getFixtureImage(idOrModel: string): Promise<Blob | null> {
   const query = idOrModel.trim();
   if (!query) return null;
 
-  if (!hasIndexedDB()) {
-    const direct = memoryStore.get(query);
-    if (direct?.blob) return direct.blob;
-    for (const record of memoryStore.values()) {
-      if (record.model && record.model.toLowerCase() === query.toLowerCase()) {
-        return record.blob;
-      }
+  const direct = memoryStore.get(query);
+  if (direct?.blob) return direct.blob;
+  for (const record of memoryStore.values()) {
+    if (record.model && record.model.toLowerCase() === query.toLowerCase()) {
+      return record.blob;
     }
-    return null;
   }
-
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const store = tx.objectStore(STORE_NAME);
-    const request = store.get(query);
-    request.onsuccess = () => {
-      const result = request.result as FixtureImageRecord | undefined;
-      if (result?.blob) {
-        resolve(result.blob);
-        return;
-      }
-      const allReq = store.getAll();
-      allReq.onsuccess = () => {
-        const records = (allReq.result as FixtureImageRecord[]) || [];
-        const match = records.find(
-          (r) => r.model && r.model.toLowerCase() === query.toLowerCase(),
-        );
-        resolve(match?.blob ?? null);
-      };
-      allReq.onerror = () => resolve(null);
-    };
-    request.onerror = () => reject(request.error);
-  });
+  return null;
 }
 
-/** Removes the stored product image for a fixture. */
+/** Removes a fixture product image from session RAM. */
 export async function deleteFixtureImage(fixtureId: string): Promise<void> {
-  if (!hasIndexedDB()) {
-    memoryStore.delete(fixtureId);
-    return;
-  }
-
-  const db = await openDB();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).delete(fixtureId);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  memoryStore.delete(fixtureId);
 }
 
-/** Lists every stored fixture image (used by the library/editor UI caches). */
+/** Lists fixture images currently cached in active session RAM. */
 export async function listFixtureImages(): Promise<FixtureImageRecord[]> {
-  if (!hasIndexedDB()) {
-    return Array.from(memoryStore.values());
-  }
-
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const request = tx.objectStore(STORE_NAME).getAll();
-    request.onsuccess = () =>
-      resolve((request.result as FixtureImageRecord[]) || []);
-    request.onerror = () => reject(request.error);
-  });
+  return Array.from(memoryStore.values());
 }
 
 export interface FixtureImagePackageItem {

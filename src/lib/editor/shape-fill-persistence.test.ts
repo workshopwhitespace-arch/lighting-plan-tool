@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { parseArea, saveProjects, loadProjects, type Project } from "@/lib/projects";
+import { parseArea, parseProjects, saveProjects, loadProjects, type Project } from "@/lib/projects";
 import {
   syncProjectToCloudWithResult,
   fetchProjectsFromCloud,
@@ -268,8 +268,8 @@ describe("Shape fillStyle Persistence & Normalization (Regression Tests)", () =>
     });
   });
 
-  describe("2. Browser refresh round-trip across localStorage", () => {
-    it("preserves Outline, Both, and Fill styles across saveProjects -> loadProjects (browser refresh)", () => {
+  describe("2. Project Serialization Round-Trip (Cloud-Only, Zero localStorage)", () => {
+    it("preserves Outline, Both, and Fill styles via parseProjects without writing localStorage", () => {
       const testProject: Project = {
         id: "proj_shape_test",
         name: "Shape Styles Project",
@@ -327,11 +327,13 @@ describe("Shape fillStyle Persistence & Normalization (Regression Tests)", () =>
         ],
       };
 
-      // 1. Save to local storage
+      // 1. saveProjects is a Cloud-Only no-op and writes nothing locally
       saveProjects([testProject]);
+      expect(Object.keys(store)).toHaveLength(0);
+      expect(loadProjects()).toEqual([]);
 
-      // 2. Load from local storage (browser refresh reproduction step)
-      const loaded = loadProjects();
+      // 2. Cloud JSON round-trip preserves all area fill styles
+      const loaded = parseProjects(JSON.stringify([testProject]));
       expect(loaded.length).toBe(1);
 
       const floor = loaded[0].floors![0];

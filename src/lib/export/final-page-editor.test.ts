@@ -549,7 +549,7 @@ describe("Final Page Editor (Luminaire Schedule & Specifications)", () => {
     expect(parentEntry.title).toBe("DION / COLT / YOHAN");
   });
 
-  it("11. persists and reloads Final Page draft across sessions via localStorage", () => {
+  it("11. stores Final Page draft strictly in session memory (never localStorage)", () => {
     const store: Record<string, string> = {};
     const mockStorage = {
       getItem: (key: string) => store[key] ?? null,
@@ -589,10 +589,10 @@ describe("Final Page Editor (Luminaire Schedule & Specifications)", () => {
     // Save draft
     saveFinalPageDraft("proj_test_123", draftContent);
 
-    // Verify it is saved in storage
-    expect(store["lumen.final_page_draft.proj_test_123"]).toBeTruthy();
+    // Must NOT write anything to localStorage in Cloud-Only mode
+    expect(store["lumen.final_page_draft.proj_test_123"]).toBeUndefined();
 
-    // Load draft
+    // Load draft from session memory
     const loaded = loadFinalPageDraft("proj_test_123");
     expect(loaded).not.toBeNull();
     expect(loaded?.title).toBe("CUSTOM LUXURY SPECIFICATIONS");

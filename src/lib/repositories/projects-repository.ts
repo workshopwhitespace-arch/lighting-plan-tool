@@ -415,17 +415,6 @@ export async function syncProjectToCloudWithResult(
     }
 
     const nextRevision = (project.revision ?? 0) + 1;
-    // Ensure parent project row exists before upserting child floors/fixtures,
-    // without bumping revision or overwriting floorsMeta until all child rows succeed.
-    const preCommitRevision = Math.max(0, (project.revision ?? 1) - 1);
-    const preCommitNotesPayload = JSON.stringify({
-      __lumen_v1: true,
-      userNotes: project.notes || "",
-      revision: preCommitRevision,
-      floorsMeta,
-      finalPageContent: project.finalPageContent ?? null,
-      exportSettings: project.exportSettings ?? null,
-    });
     const notesPayload = JSON.stringify({
       __lumen_v1: true,
       userNotes: project.notes || "",
@@ -468,9 +457,22 @@ export async function syncProjectToCloudWithResult(
       return { data: null as { updated_at?: string } | null, error: res.error };
     };
 
-    // 1. Ensure parent project exists for floor FK constraints
-    const { error: preProjErr } = await upsertProjectRow(preCommitNotesPayload);
-    if (preProjErr) throw preProjErr;
+    // 1. Ensure parent project exists for brand-new projects (revision <= 1) without regressing
+    //    existing cloud revision numbers or triggering spurious intermediate Realtime bounces.
+    let preCommittedParent = false;
+    if ((project.revision ?? 0) <= 1) {
+      const preCommitNotesPayload = JSON.stringify({
+        __lumen_v1: true,
+        userNotes: project.notes || "",
+        revision: 0,
+        floorsMeta,
+        finalPageContent: project.finalPageContent ?? null,
+        exportSettings: project.exportSettings ?? null,
+      });
+      const { error: preProjErr } = await upsertProjectRow(preCommitNotesPayload);
+      if (preProjErr) throw preProjErr;
+      preCommittedParent = true;
+    }
 
     // 2. Sync floors
     const currentFloorIds = new Set(floors.map((f) => f.id));
@@ -498,7 +500,7 @@ export async function syncProjectToCloudWithResult(
       const floor = floors[i];
       if (!floor.id) continue;
 
-      const { error: floorErr } = await supabase.from("floors").upsert(
+      let { error: floorErr } = await supabase.from("floors").upsert(
         {
           id: floor.id,
           project_id: project.id,
@@ -508,6 +510,37 @@ export async function syncProjectToCloudWithResult(
         },
         { onConflict: "id" },
       );
+
+      // If parent project didn't exist yet on server (FK 23503), create shell row then retry once
+      if (
+        floorErr &&
+        !preCommittedParent &&
+        ((floorErr as { code?: string }).code === "23503" ||
+          floorErr.message?.includes("foreign key"))
+      ) {
+        const shellPayload = JSON.stringify({
+          __lumen_v1: true,
+          userNotes: project.notes || "",
+          revision: 0,
+          floorsMeta,
+          finalPageContent: project.finalPageContent ?? null,
+          exportSettings: project.exportSettings ?? null,
+        });
+        const { error: preProjErr } = await upsertProjectRow(shellPayload);
+        if (preProjErr) throw preProjErr;
+        preCommittedParent = true;
+        const retryFloorRes = await supabase.from("floors").upsert(
+          {
+            id: floor.id,
+            project_id: project.id,
+            name: floor.name,
+            sort_order: i,
+            updated_at: updatedAt,
+          },
+          { onConflict: "id" },
+        );
+        floorErr = retryFloorRes.error;
+      }
 
       if (floorErr) throw floorErr;
 
@@ -585,48 +618,23 @@ export async function syncProjectToCloudWithResult(
         }
       }
 
-      // Upsert current fixtures (strictly filtering out any tombstoned IDs)
+      // Upsert current fixtures in parallel (strictly filtering out any tombstoned IDs)
       const validFixtures = fixtures.filter((f) => f.id && !tombstonedIds.has(f.id));
-      for (const fix of validFixtures) {
-        const fixtureMeta = {
-          cct: fix.cct || "",
-          symbol: fix.symbol,
-          rotation: fix.rotation ?? 0,
-          scale: fix.scale ?? 1.0,
-          wattageLabel: fix.wattageLabel,
-          ...(fix.colorMode ? { colorMode: fix.colorMode } : {}),
-          ...(typeof fix.paletteIndex === "number" ? { paletteIndex: fix.paletteIndex } : {}),
-          ...(typeof fix.creationIndex === "number" ? { creationIndex: fix.creationIndex } : {}),
-        };
-        const packedCct = JSON.stringify(fixtureMeta);
-
-        let { error: upsertErr } = await supabase.from("fixture_instances").upsert(
-          {
-            id: fix.id,
-            floor_id: floor.id,
-            type_id: fix.typeId,
-            model: fix.model,
-            wattage: fix.wattage || 0,
-            finish: fix.finish || "",
-            cct: packedCct,
-            color: fix.color || DEFAULT_PALETTE_COLOR.hex,
+      await Promise.all(
+        validFixtures.map(async (fix) => {
+          const fixtureMeta = {
+            cct: fix.cct || "",
             symbol: fix.symbol,
-            x: fix.x || 0,
-            y: fix.y || 0,
-            is_automated: Boolean(fix.isAutomated),
-            updated_at: updatedAt,
-          },
-          { onConflict: "id" },
-        );
+            rotation: fix.rotation ?? 0,
+            scale: fix.scale ?? 1.0,
+            wattageLabel: fix.wattageLabel,
+            ...(fix.colorMode ? { colorMode: fix.colorMode } : {}),
+            ...(typeof fix.paletteIndex === "number" ? { paletteIndex: fix.paletteIndex } : {}),
+            ...(typeof fix.creationIndex === "number" ? { creationIndex: fix.creationIndex } : {}),
+          };
+          const packedCct = JSON.stringify(fixtureMeta);
 
-        if (
-          upsertErr &&
-          (upsertErr.code === "23514" ||
-            upsertErr.message?.includes("symbol_check") ||
-            upsertErr.message?.includes("check constraint"))
-        ) {
-          const legacySymbol = toLegacyDatabaseSymbol(fix.symbol);
-          const retryRes = await supabase.from("fixture_instances").upsert(
+          let { error: upsertErr } = await supabase.from("fixture_instances").upsert(
             {
               id: fix.id,
               floor_id: floor.id,
@@ -636,7 +644,7 @@ export async function syncProjectToCloudWithResult(
               finish: fix.finish || "",
               cct: packedCct,
               color: fix.color || DEFAULT_PALETTE_COLOR.hex,
-              symbol: legacySymbol as SymbolType,
+              symbol: fix.symbol,
               x: fix.x || 0,
               y: fix.y || 0,
               is_automated: Boolean(fix.isAutomated),
@@ -644,13 +652,40 @@ export async function syncProjectToCloudWithResult(
             },
             { onConflict: "id" },
           );
-          upsertErr = retryRes.error;
-        }
 
-        if (upsertErr) {
-          throw new Error(`Failed to upsert fixture instance in cloud: ${upsertErr.message}`);
-        }
-      }
+          if (
+            upsertErr &&
+            (upsertErr.code === "23514" ||
+              upsertErr.message?.includes("symbol_check") ||
+              upsertErr.message?.includes("check constraint"))
+          ) {
+            const legacySymbol = toLegacyDatabaseSymbol(fix.symbol);
+            const retryRes = await supabase.from("fixture_instances").upsert(
+              {
+                id: fix.id,
+                floor_id: floor.id,
+                type_id: fix.typeId,
+                model: fix.model,
+                wattage: fix.wattage || 0,
+                finish: fix.finish || "",
+                cct: packedCct,
+                color: fix.color || DEFAULT_PALETTE_COLOR.hex,
+                symbol: legacySymbol as SymbolType,
+                x: fix.x || 0,
+                y: fix.y || 0,
+                is_automated: Boolean(fix.isAutomated),
+                updated_at: updatedAt,
+              },
+              { onConflict: "id" },
+            );
+            upsertErr = retryRes.error;
+          }
+
+          if (upsertErr) {
+            throw new Error(`Failed to upsert fixture instance in cloud: ${upsertErr.message}`);
+          }
+        }),
+      );
     }
 
     // 4. Finalize project revision & metadata ONLY after all floors, drawings, and fixtures succeeded
@@ -740,10 +775,23 @@ export async function isUserAuthenticated(): Promise<boolean> {
     const {
       data: { user },
     } = await supabase.auth.getUser();
-    return Boolean(user);
+    if (user) {
+      return true;
+    }
   } catch {
-    return false;
+    // Fall back to cached session if getUser fails transiently
   }
+  try {
+    if (typeof supabase.auth.getSession === "function") {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      return Boolean(session?.user);
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 /**

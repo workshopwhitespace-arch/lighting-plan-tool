@@ -8,11 +8,12 @@ import {
   updateProject,
   useProjects,
   resetProjectStoreForTesting,
+  getProjectsSnapshotForTesting,
   waitForPendingSync,
   triggerBackgroundCloudSync,
   queueProjectCloudSync,
 } from "@/hooks/use-projects";
-import { buildFloor, deleteFloor, parseProjects, type Project } from "@/lib/projects";
+import { buildFloor, deleteFloor, type Project } from "@/lib/projects";
 import { editorHistoryManager } from "@/lib/editor/history-manager";
 import { alignFixtures, distributeFixtures } from "@/lib/editor/fixture-ops";
 import { FIXTURE_CATALOG, type FixtureCatalogEntry } from "@/lib/fixtures/catalog";
@@ -587,8 +588,9 @@ describe("Multi-Floor Fixture Data Isolation & Persistence Regression Suite", ()
     const floor2Id = await harness.createAndSwitchFloor("Floor 2");
     expect(harness.getEditor().doc.fixtures).toHaveLength(0);
 
-    // Confirm Floor 1 still has 20 fixtures + its text annotation
-    const afterFloor2 = parseProjects(dom.storage.get("lumen.plan.projects.v1") ?? null);
+    // Confirm Floor 1 still has 20 fixtures + its text annotation in active store, and zero localStorage write
+    expect(dom.storage.get("lumen.plan.projects.v1")).toBeUndefined();
+    const afterFloor2 = getProjectsSnapshotForTesting();
     const savedF1AfterF2 = afterFloor2[0].floors?.find((f) => f.id === floor1.id);
     expect(savedF1AfterF2?.fixtures).toHaveLength(20);
     expect(savedF1AfterF2?.areas).toHaveLength(1);
@@ -604,7 +606,7 @@ describe("Multi-Floor Fixture Data Isolation & Persistence Regression Suite", ()
     const floor3Id = await harness.createAndSwitchFloor("Floor 3");
     expect(harness.getEditor().doc.fixtures).toHaveLength(0);
 
-    const afterFloor3 = parseProjects(dom.storage.get("lumen.plan.projects.v1") ?? null);
+    const afterFloor3 = getProjectsSnapshotForTesting();
     expect(afterFloor3[0].floors?.find((f) => f.id === floor1.id)?.fixtures).toHaveLength(20);
     expect(afterFloor3[0].floors?.find((f) => f.id === floor2Id)?.fixtures).toHaveLength(15);
 
@@ -906,10 +908,10 @@ describe("Multi-Floor Fixture Data Isolation & Persistence Regression Suite", ()
     const storedNotes = JSON.parse(String(mockDb.projects[0].notes));
     expect(storedNotes.revision).toBeLessThanOrEqual(updated1.revision ?? 0);
 
-    // Background cloud sync must NOT overwrite local fixtures when cloud failed partway
+    // Background cloud sync must NOT overwrite active fixtures when cloud failed partway
     queueProjectCloudSync(updated1);
     await triggerBackgroundCloudSync();
-    const afterBg = parseProjects(dom.storage.get("lumen.plan.projects.v1") ?? null);
+    const afterBg = getProjectsSnapshotForTesting();
     expect(afterBg[0].floors?.[0].fixtures).toHaveLength(1);
     expect(afterBg[0].floors?.[0].areas).toHaveLength(1);
 
@@ -922,7 +924,7 @@ describe("Multi-Floor Fixture Data Isolation & Persistence Regression Suite", ()
     expect(failedFetch).toBeNull();
 
     await triggerBackgroundCloudSync();
-    const afterFailedFetch = parseProjects(dom.storage.get("lumen.plan.projects.v1") ?? null);
+    const afterFailedFetch = getProjectsSnapshotForTesting();
     expect(afterFailedFetch[0].floors?.[0].fixtures).toHaveLength(1);
   });
 
@@ -1104,8 +1106,176 @@ describe("Multi-Floor Fixture Data Isolation & Persistence Regression Suite", ()
 
     await harness.unmount();
 
-    const stored = parseProjects(dom.storage.get("lumen.plan.projects.v1") ?? null);
+    const stored = getProjectsSnapshotForTesting();
     expect(stored[0].floors).toHaveLength(1);
     expect(stored[0].floors?.[0].id).toBe(floor1.id);
+    expect(dom.storage.get("lumen.plan.projects.v1")).toBeUndefined();
+  });
+
+  it("Test M: preserves exact fixture coordinates & counts when returning to Floor 1 after Floor 2 edits and background cloud sync", async () => {
+    const floor1 = buildFloor("Floor 1");
+    const floor2 = buildFloor("Floor 2");
+    const project = addProject({ name: "Return Floor Coords", client: "Client", notes: "" });
+    updateProject(project.id, (p) => ({ ...p, floors: [floor1, floor2] }));
+    await waitForPendingSync(project.id);
+
+    // 1. Place fixtures at exact coordinates on Floor 1
+    let harness = await mountEditorHarness(dom.createContainer, project.id, floor1.id);
+    const id1 = await act(async () =>
+      harness.getEditor()!.placeFixture(FIXTURE_CATALOG[0], { x: 123.45, y: 456.78 }),
+    );
+    const id2 = await act(async () =>
+      harness.getEditor()!.placeFixture(FIXTURE_CATALOG[1], { x: 789.12, y: 234.56 }),
+    );
+    await act(async () => {
+      harness.getEditor()!.flushAutosave();
+    });
+    await harness.unmount();
+
+    // 2. Switch to Floor 2, place fixtures, and run background cloud sync (simulating focus/realtime)
+    harness = await mountEditorHarness(dom.createContainer, project.id, floor2.id);
+    await placeFixturesOnActiveFloor(harness, 4, 200, 300);
+    await act(async () => {
+      harness.getEditor()!.flushAutosave();
+    });
+    await waitForPendingSync(project.id);
+    await triggerBackgroundCloudSync();
+    await harness.unmount();
+
+    // 3. Return to Floor 1 and confirm exact fixtures & coordinates remain unchanged
+    harness = await mountEditorHarness(dom.createContainer, project.id, floor1.id);
+    const restored = harness.getEditor()!.doc.fixtures;
+    expect(restored).toHaveLength(2);
+    const f1 = restored.find((f) => f.id === id1);
+    const f2 = restored.find((f) => f.id === id2);
+    expect(f1).toBeDefined();
+    expect(f2).toBeDefined();
+    expect(f1!.x).toBe(123.45);
+    expect(f1!.y).toBe(456.78);
+    expect(f2!.x).toBe(789.12);
+    expect(f2!.y).toBe(234.56);
+    await harness.unmount();
+  });
+
+  it("Test N: stale cloud sync with server clock ahead never overwrites pending local fixtures", async () => {
+    const floor1 = buildFloor("Floor 1");
+    const project = addProject({ name: "Delayed Cloud Sync", client: "Client", notes: "" });
+    updateProject(project.id, (p) => ({ ...p, floors: [floor1] }));
+    await waitForPendingSync(project.id);
+
+    // 1. Place 3 fixtures and sync to cloud
+    const harness = await mountEditorHarness(dom.createContainer, project.id, floor1.id);
+    await placeFixturesOnActiveFloor(harness, 3, 100, 100);
+    await act(async () => {
+      harness.getEditor()!.flushAutosave();
+    });
+    await waitForPendingSync(project.id);
+
+    // 2. Simulate subsequent local edit whose cloud write fails (offline / transient error)
+    //    while cloud still holds older 3 fixtures at the SAME revision and a FUTURE server timestamp.
+    const currentRev = harness.getProject()!.revision ?? 1;
+    if (mockDb.projects[0]) {
+      const notesObj = JSON.parse(String(mockDb.projects[0].notes));
+      notesObj.revision = currentRev + 1;
+      mockDb.projects[0].notes = JSON.stringify(notesObj);
+      mockDb.projects[0].updated_at = "2099-01-01T00:00:00.000Z";
+    }
+    mockDb.failFixtureUpsert = true;
+
+    await act(async () => {
+      harness.getEditor()!.placeFixture(FIXTURE_CATALOG[0], { x: 555, y: 666 });
+    });
+    await act(async () => {
+      harness.getEditor()!.flushAutosave();
+    });
+    await waitForPendingSync(project.id);
+    expect(harness.getEditor()!.doc.fixtures).toHaveLength(4);
+
+    // 3. Background cloud sync fires ("after some time") while cloud has future updated_at & same revision
+    await act(async () => {
+      await triggerBackgroundCloudSync();
+    });
+
+    // All 4 fixtures MUST remain intact on Floor 1!
+    expect(harness.getEditor()!.doc.fixtures).toHaveLength(4);
+    expect(harness.getProject()!.floors![0].fixtures).toHaveLength(4);
+
+    mockDb.failFixtureUpsert = false;
+    await harness.unmount();
+  });
+
+  it("Test O: changing a fixture or updating its wattage shifts through the 20 predefined colors sequentially", async () => {
+    const { FIXED_20_PALETTE } = await import("@/lib/editor/palette");
+    const floor1 = buildFloor("Floor 1");
+    const project = addProject({ name: "Sequential Color Shift", client: "Client", notes: "" });
+    updateProject(project.id, (p) => ({ ...p, floors: [floor1] }));
+
+    const harness = await mountEditorHarness(dom.createContainer, project.id, floor1.id);
+    const entryA = FIXTURE_CATALOG[0];
+    const entryB = FIXTURE_CATALOG[1];
+
+    let fxId = "";
+    await act(async () => {
+      fxId = harness.getEditor()!.placeFixture(entryA, { x: 100, y: 100 }, { wattage: 7 });
+    });
+
+    // Starts at Color 1
+    expect(harness.getEditor()!.doc.fixtures[0].paletteIndex).toBe(1);
+    expect(harness.getEditor()!.doc.fixtures[0].color).toBe(FIXED_20_PALETTE[0].hex);
+
+    // 1. Update wattage 7W -> 10W -> shifts to Color 2
+    await act(async () => {
+      harness.getEditor()!.updateFixtureProps(fxId, { wattage: 10 });
+    });
+    expect(harness.getEditor()!.doc.fixtures[0].paletteIndex).toBe(2);
+    expect(harness.getEditor()!.doc.fixtures[0].color).toBe(FIXED_20_PALETTE[1].hex);
+
+    // 2. Update wattage 10W -> 14W -> shifts to Color 3
+    await act(async () => {
+      harness.getEditor()!.updateFixtureProps(fxId, { wattage: 14 });
+    });
+    expect(harness.getEditor()!.doc.fixtures[0].paletteIndex).toBe(3);
+    expect(harness.getEditor()!.doc.fixtures[0].color).toBe(FIXED_20_PALETTE[2].hex);
+
+    // 3. Update wattage back 14W -> 7W -> continues shifting sequentially to Color 4 (never backward to 1)
+    await act(async () => {
+      harness.getEditor()!.updateFixtureProps(fxId, { wattage: 7 });
+    });
+    expect(harness.getEditor()!.doc.fixtures[0].paletteIndex).toBe(4);
+    expect(harness.getEditor()!.doc.fixtures[0].color).toBe(FIXED_20_PALETTE[3].hex);
+
+    // 4. Change fixture model/typeId without changing wattage -> shifts to Color 5
+    await act(async () => {
+      harness.getEditor()!.updateFixtureProps(fxId, {
+        typeId: entryB.id,
+        model: entryB.model,
+        symbol: entryB.symbol,
+      });
+    });
+    expect(harness.getEditor()!.doc.fixtures[0].paletteIndex).toBe(5);
+    expect(harness.getEditor()!.doc.fixtures[0].color).toBe(FIXED_20_PALETTE[4].hex);
+
+    // 5. Unrelated property updates (finish, cct, rotation) must NOT shift the color
+    await act(async () => {
+      harness.getEditor()!.updateFixtureProps(fxId, { finish: "Black", cct: "4000K", rotation: 45 });
+    });
+    expect(harness.getEditor()!.doc.fixtures[0].paletteIndex).toBe(5);
+    expect(harness.getEditor()!.doc.fixtures[0].color).toBe(FIXED_20_PALETTE[4].hex);
+
+    // 6. Place a second fixture and verify batch selection update skips active colors and advances sequentially
+    let fxId2 = "";
+    await act(async () => {
+      fxId2 = harness.getEditor()!.placeFixture(entryA, { x: 200, y: 200 }, { wattage: 7 });
+      harness.getEditor()!.setSelection([fxId, fxId2]);
+    });
+    const colorBeforeBatch = harness.getEditor()!.doc.fixtures[0].paletteIndex!;
+    const color2BeforeBatch = harness.getEditor()!.doc.fixtures[1].paletteIndex!;
+    await act(async () => {
+      harness.getEditor()!.updateSelectionProps({ wattage: 18 });
+    });
+    expect(harness.getEditor()!.doc.fixtures[0].paletteIndex).not.toBe(colorBeforeBatch);
+    expect(harness.getEditor()!.doc.fixtures[1].paletteIndex).not.toBe(color2BeforeBatch);
+
+    await harness.unmount();
   });
 });

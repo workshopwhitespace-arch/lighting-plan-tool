@@ -62,16 +62,17 @@ describe("use-projects Cloud Sync Queue & Status Management", () => {
     expect(getPendingSyncProjectIds().has(mockProject.id)).toBe(false);
   });
 
-  it("handles unauthenticated state cleanly by clearing pendingSync and setting synced for local mode", async () => {
+  it("keeps changes pending in memory and requires sign-in when unauthenticated in Cloud-Only mode", async () => {
     vi.mocked(repo.isUserAuthenticated).mockResolvedValue(false);
 
     queueProjectCloudSync(mockProject);
     await waitForPendingSync(mockProject.id);
 
-    // Unauthenticated user edits are local: must NOT get stuck in pendingSync
-    expect(getPendingSyncProjectIds().has(mockProject.id)).toBe(false);
+    // Cloud-Only mode: pendingSync stays queued in memory so sign-in can flush it, and reports sign-in required
+    expect(getPendingSyncProjectIds().has(mockProject.id)).toBe(true);
     const status = getProjectSyncStatus(mockProject.id);
-    expect(status.status).toBe("synced");
+    expect(status.status).toBe("error");
+    expect(status.error).toContain("Sign in to Supabase Cloud");
     expect(repo.syncProjectToCloudWithResult).not.toHaveBeenCalled();
   });
 

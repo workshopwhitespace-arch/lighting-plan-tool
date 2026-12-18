@@ -893,11 +893,10 @@ describe("BUG 1 — Document Persistence, Deletions & Cloud Reconciliation", () 
       const project = addProject({ name: "Offline Test", client: "Client", notes: "" });
       expect(getPendingSyncProjectIds().has(project.id)).toBe(true);
 
-      // Verify pending sync was saved to localStorage
+      // Strict Cloud-Only: pending sync tracking lives only in memory (zero localStorage writes)
       const pendingRaw = fakeWindow.localStorage.getItem("lumen.plan.pending_sync.v1");
-      expect(pendingRaw).not.toBeNull();
-      const parsedPending = JSON.parse(pendingRaw!);
-      expect(parsedPending).toContain(project.id);
+      expect(pendingRaw).toBeNull();
+      expect(mockStorage.size).toBe(0);
     } finally {
       process.env.NEXT_PUBLIC_SUPABASE_URL = originalUrl;
       process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = originalKey;

@@ -5,6 +5,7 @@ import {
   loadFloorDrawingRaster,
   aspectFit,
   getLegendRectOpacity,
+  colorToHex6,
   createExportRenderContext,
 } from "@/lib/export/drawing-render";
 import { getRectangleRadii, getPolygonRadii, getPolygonSegments } from "@/lib/editor/corner-radius";
@@ -75,9 +76,7 @@ const MM_TO_INCH = 1 / 25.4;
 export const mmToIn = (mm: number) => mm * MM_TO_INCH;
 
 function cleanHex(color?: string, fallback = "F59E0B"): string {
-  if (!color) return fallback;
-  const cleaned = color.replace(/^#/, "").trim();
-  return /^[0-9A-Fa-f]{6}$/.test(cleaned) ? cleaned.toUpperCase() : fallback;
+  return colorToHex6(color, fallback);
 }
 
 function safeText(val: unknown, fallback = "-"): string {
@@ -859,7 +858,7 @@ export async function exportToPowerPoint(
           if (legY + rectH > maxLegBottom) break;
 
           const hex = cleanHex(item.color, "F59E0B");
-          const rectOpacity = floor ? getLegendRectOpacity(floor, item.color, item.model) : 0.20;
+          const rectOpacity = floor ? getLegendRectOpacity(floor, item.color, item.model) : 0.25;
           const rectTransparency = Math.round((1 - rectOpacity) * 100);
           const rectX = legendX + 4;
           const rectY = legY;

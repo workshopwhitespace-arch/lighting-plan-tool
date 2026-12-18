@@ -5,6 +5,7 @@ import {
   loadFloorDrawingRaster,
   aspectFit,
   getLegendRectOpacity,
+  parseColorToRgb,
   createExportRenderContext,
 } from "@/lib/export/drawing-render";
 import { getRectangleRadii, getPolygonRadii, getPolygonSegments, type CornerRadii } from "@/lib/editor/corner-radius";
@@ -102,15 +103,7 @@ function drawNonUniformRoundedRect(
 }
 
 function hexToRgb(hex: string): [number, number, number] {
-  const clean = (hex || "").replace(/^#/, "");
-  if (!/^[0-9A-Fa-f]{6}$/.test(clean)) {
-    return [245, 158, 11]; // Amber fallback
-  }
-  return [
-    parseInt(clean.slice(0, 2), 16),
-    parseInt(clean.slice(2, 4), 16),
-    parseInt(clean.slice(4, 6), 16),
-  ];
+  return parseColorToRgb(hex, [245, 158, 11]);
 }
 
 // Sanitize text for jsPDF
@@ -353,6 +346,8 @@ export async function exportToPdf(
       const legendY = 28;
       const legendH = pageHeight - 38;
 
+      doc.setGState(getGState(1.0));
+      doc.setLineWidth(0.3);
       doc.setFillColor(255, 255, 255);
       doc.setDrawColor(229, 231, 235);
       doc.rect(legendX, legendY, legendWidth, legendH, "FD");
@@ -382,7 +377,7 @@ export async function exportToPdf(
         if (legY + rectH > maxLegBottom) break;
 
         const [r, g, b] = hexToRgb(item.color);
-        const rectOpacity = currentFloor ? getLegendRectOpacity(currentFloor, item.color, item.model) : 0.20;
+        const rectOpacity = currentFloor ? getLegendRectOpacity(currentFloor, item.color, item.model) : 0.25;
         const rectX = legendX + 4;
         const rectY = legY;
         const centerX = rectX + rectW / 2;

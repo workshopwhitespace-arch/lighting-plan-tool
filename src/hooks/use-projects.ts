@@ -9,6 +9,7 @@ import {
   markProjectAsDeleted,
   clearDeletedProject,
   isProjectMarkedAsDeleted,
+  clearInMemoryDeletedProjects,
   type Project,
   type Floor,
   type ProjectInput,
@@ -59,56 +60,28 @@ function getServerSnapshot(): Project[] {
   return serverCache;
 }
 
-/* ── Cloud Sync Queue & Deletion Tombstones ──────────────────────────── */
-
-const PENDING_SYNC_KEY = "lumen.plan.pending_sync.v1";
-const PENDING_DELETE_PROJECTS_KEY = "lumen.plan.pending_delete_projects.v1";
+/* ── Cloud Sync Queue & Deletion Tombstones (In-Memory Only; No Local Storage) ── */
 
 function loadPendingSyncIds(): Set<string> {
-  if (typeof window === "undefined") return new Set();
-  try {
-    const raw = window.localStorage.getItem(PENDING_SYNC_KEY);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    return new Set(Array.isArray(parsed) ? parsed : []);
-  } catch {
-    return new Set();
-  }
+  return new Set();
 }
 
-function persistPendingSyncIds(set: Set<string>): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(Array.from(set)));
-  } catch {
-    // Ignore storage quota/availability issues
-  }
+function persistPendingSyncIds(_set: Set<string>): void {
+  void _set;
 }
 
 function loadPendingDeleteProjectIds(): Set<string> {
-  if (typeof window === "undefined") return new Set();
-  try {
-    const raw = window.localStorage.getItem(PENDING_DELETE_PROJECTS_KEY);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    return new Set(Array.isArray(parsed) ? parsed : []);
-  } catch {
-    return new Set();
-  }
+  return new Set();
 }
 
-function persistPendingDeleteProjectIds(set: Set<string>): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(PENDING_DELETE_PROJECTS_KEY, JSON.stringify(Array.from(set)));
-  } catch {
-    // Ignore storage quota issues
-  }
+function persistPendingDeleteProjectIds(_set: Set<string>): void {
+  void _set;
 }
 
 const inFlightSync = new Map<string, Promise<void>>();
 const queuedSync = new Map<string, Project>();
 const projectMutationEpochs = new Map<string, number>();
+const projectSyncGenerations = new Map<string, number>();
 const pendingSyncIds = loadPendingSyncIds();
 const pendingDeleteProjectIds = loadPendingDeleteProjectIds();
 
@@ -120,6 +93,16 @@ function bumpProjectMutationEpoch(projectId: string): number {
 
 function getProjectMutationEpoch(projectId: string): number {
   return projectMutationEpochs.get(projectId) ?? 0;
+}
+
+function bumpProjectSyncGeneration(projectId: string): number {
+  const next = (projectSyncGenerations.get(projectId) ?? 0) + 1;
+  projectSyncGenerations.set(projectId, next);
+  return next;
+}
+
+function getProjectSyncGeneration(projectId: string): number {
+  return projectSyncGenerations.get(projectId) ?? 0;
 }
 
 function markPendingSync(projectId: string): void {
@@ -204,6 +187,7 @@ export function queueProjectCloudSync(project: Project): void {
 
   const runSync = async (projToSync: Project): Promise<void> => {
     const startEpoch = getProjectMutationEpoch(projToSync.id);
+    bumpProjectSyncGeneration(projToSync.id);
 
     // Abort if project was deleted before sync executed
     if (isProjectMarkedAsDeleted(projToSync.id) || pendingDeleteProjectIds.has(projToSync.id)) {
@@ -215,17 +199,24 @@ export function queueProjectCloudSync(project: Project): void {
     try {
       const isAuth = await isUserAuthenticated();
       if (!isAuth) {
-        // Explicit local mode: unauthenticated user edits are saved locally, not stuck as pending cloud sync
-        if (getProjectMutationEpoch(projToSync.id) === startEpoch && !queuedSync.has(projToSync.id)) {
-          clearPendingSync(projToSync.id);
-          projectSyncStatuses.set(projToSync.id, { status: "synced" });
-        }
+        // Cloud-Only mode: edits remain in active session RAM only until signed into Supabase Cloud
+        const isOffline =
+          typeof window !== "undefined" &&
+          typeof navigator !== "undefined" &&
+          navigator.onLine === false;
+        projectSyncStatuses.set(projToSync.id, {
+          status: isOffline ? "pending" : "error",
+          error: isOffline
+            ? "Offline — reconnect to save changes to Supabase Cloud."
+            : "Sign in to Supabase Cloud to save changes.",
+        });
         return;
       }
 
       console.log(`[CloudSync] Starting sync: project=${projToSync.id}, localRev=${projToSync.revision ?? 0}`);
       const syncRes = await syncProjectToCloudWithResult(projToSync);
       if (syncRes.success) {
+        bumpProjectSyncGeneration(projToSync.id);
         console.log(`[CloudSync] Supabase write confirmed: project=${projToSync.id}, serverRev=${syncRes.revision}, updatedAt=${syncRes.updatedAt}`);
         const isLatestMutation =
           getProjectMutationEpoch(projToSync.id) === startEpoch && !queuedSync.has(projToSync.id);
@@ -363,18 +354,25 @@ async function handleRealtimeDrawingChange(payload: {
         return;
       }
       const epochBefore = getProjectMutationEpoch(affectedProject.id);
+      const syncGenBefore = getProjectSyncGeneration(affectedProject.id);
       // Reconcile specifically this project to avoid fetching all projects
       const cloudProj = await fetchProjectByIdFromCloud(affectedProject.id);
       if (
         cloudProj &&
         getProjectMutationEpoch(affectedProject.id) === epochBefore &&
+        getProjectSyncGeneration(affectedProject.id) === syncGenBefore &&
         !inFlightSync.has(affectedProject.id) &&
         !queuedSync.has(affectedProject.id)
       ) {
         const latestProjects = cache ?? loadProjects();
         const local = latestProjects.find((p) => p.id === cloudProj.id);
         if (local) {
-          const reconciled = reconcileProjects([local], [cloudProj]);
+          const reconciled = reconcileProjects(
+            [local],
+            [cloudProj],
+            new Map([[affectedProject.id, epochBefore]]),
+            new Map([[affectedProject.id, syncGenBefore]]),
+          );
           if (reconciled.length > 0) {
             const updated = latestProjects.map((p) =>
               p.id === cloudProj.id ? reconciled[0] : p,
@@ -469,41 +467,72 @@ export function scheduleBackgroundCloudSync(delayMs = 250): void {
   }, delayMs);
 }
 
+let inFlightBackgroundSync: Promise<void> | null = null;
+let queuedBackgroundSync = false;
+
 export async function triggerBackgroundCloudSync(): Promise<void> {
   if (!isCloudConfigured() || typeof window === "undefined") return;
 
-  try {
-    const isAuth = await isUserAuthenticated();
-    if (!isAuth) return;
+  if (inFlightBackgroundSync) {
+    queuedBackgroundSync = true;
+    while (inFlightBackgroundSync) {
+      await inFlightBackgroundSync;
+    }
+    return;
+  }
 
-    // 1. Process any pending offline deletions first
-    if (pendingDeleteProjectIds.size > 0) {
-      const idsToDelete = Array.from(pendingDeleteProjectIds);
-      for (const id of idsToDelete) {
-        try {
-          const res = await deleteProjectFromCloud(id);
-          if (res.success) {
-            clearPendingDelete(id);
+  const run = async (): Promise<void> => {
+    try {
+      const isAuth = await isUserAuthenticated();
+      if (!isAuth) return;
+
+      // 1. Process any pending offline deletions first
+      if (pendingDeleteProjectIds.size > 0) {
+        const idsToDelete = Array.from(pendingDeleteProjectIds);
+        for (const id of idsToDelete) {
+          try {
+            const res = await deleteProjectFromCloud(id);
+            if (res.success) {
+              clearPendingDelete(id);
+            }
+          } catch {
+            // Will retry next online/sync event
           }
-        } catch {
-          // Will retry next online/sync event
         }
       }
-    }
 
-    // 2. Fetch authoritative cloud projects (capture mutation epochs to reject stale fetches)
-    const epochSnapshot = new Map(projectMutationEpochs);
-    const cloudProjects = await fetchProjectsFromCloud();
-    if (cloudProjects !== null) {
-      const currentLocal = cache ?? loadProjects();
-      const reconciled = reconcileProjects(currentLocal, cloudProjects, epochSnapshot);
-      cache = reconciled;
-      serverCache = reconciled;
-      saveProjects(reconciled);
-      emit();
+      // 2. Fetch authoritative cloud projects (capture mutation epochs & sync generations to reject stale fetches)
+      const epochSnapshot = new Map(projectMutationEpochs);
+      const syncGenSnapshot = new Map(projectSyncGenerations);
+      const cloudProjects = await fetchProjectsFromCloud();
+      if (cloudProjects !== null) {
+        const currentLocal = cache ?? loadProjects();
+        const reconciled = reconcileProjects(
+          currentLocal,
+          cloudProjects,
+          epochSnapshot,
+          syncGenSnapshot,
+        );
+        cache = reconciled;
+        serverCache = reconciled;
+        saveProjects(reconciled);
+        emit();
+      }
+    } catch (err) {
+      console.warn("Background cloud projects sync warning:", err);
+    } finally {
+      if (queuedBackgroundSync) {
+        queuedBackgroundSync = false;
+        inFlightBackgroundSync = run();
+      } else {
+        inFlightBackgroundSync = null;
+      }
     }
-  } catch (err) {
-    console.warn("Background cloud projects sync warning:", err);
+  };
+
+  inFlightBackgroundSync = run();
+  while (inFlightBackgroundSync) {
+    await inFlightBackgroundSync;
   }
 }
 
@@ -538,6 +567,7 @@ function reconcileProjects(
   localProjects: Project[],
   cloudProjects: Project[],
   epochSnapshot?: ReadonlyMap<string, number>,
+  syncGenSnapshot?: ReadonlyMap<string, number>,
 ): Project[] {
   const deletedIds = loadDeletedProjectIds();
   const pendingDeletes = loadPendingDeleteProjectIds();
@@ -566,25 +596,31 @@ function reconcileProjects(
     const mutatedDuringFetch =
       epochSnapshot !== undefined &&
       getProjectMutationEpoch(localProj.id) !== (epochSnapshot.get(localProj.id) ?? 0);
+    const syncedDuringFetch =
+      syncGenSnapshot !== undefined &&
+      getProjectSyncGeneration(localProj.id) !== (syncGenSnapshot.get(localProj.id) ?? 0);
 
-    if (inFlightSync.has(localProj.id) || queuedSync.has(localProj.id) || mutatedDuringFetch) {
-      // Actively syncing or mutated on this device while fetch was in flight: preserve local edits
+    if (
+      inFlightSync.has(localProj.id) ||
+      queuedSync.has(localProj.id) ||
+      mutatedDuringFetch ||
+      syncedDuringFetch
+    ) {
+      // Actively syncing, completed sync, or mutated on this device while fetch was in flight: preserve local edits
       merged.push(localProj);
       continue;
     }
 
-    const localTime = new Date(localProj.updatedAt || localProj.createdAt).getTime();
-    const cloudTime = new Date(cloudProj.updatedAt || cloudProj.createdAt).getTime();
     const localRevision = localProj.revision ?? 0;
     const cloudRevision = cloudProj.revision ?? 0;
     const hasPendingSync = pendingSyncIds.has(localProj.id);
 
-    // Determine winner based on authoritative revision and timestamp.
-    // A strictly higher local revision must never be overwritten by a stale cloud read
-    // even if pendingSync was just cleared while the read was in flight.
+    // Determine winner based on authoritative revision and pending sync status.
+    // Whenever local has pending unsynced edits at >= cloudRevision, local must ALWAYS win
+    // regardless of client/server clock skew.
     const localWins =
       localRevision > cloudRevision ||
-      (hasPendingSync && localRevision === cloudRevision && localTime > cloudTime);
+      (hasPendingSync && localRevision >= cloudRevision);
 
     if (localWins) {
       // Reconcile tombstones into local version
@@ -695,6 +731,49 @@ function reconcileProjects(
 }
 
 let cloudSyncTriggered = false;
+let projectAuthListenerSubscribed = false;
+let projectAuthSubscription: { unsubscribe?: () => void } | null = null;
+
+function ensureProjectAuthListener(): void {
+  if (projectAuthListenerSubscribed || typeof window === "undefined" || !isCloudConfigured()) {
+    return;
+  }
+  const supabase = getBrowserSupabase();
+  if (!supabase?.auth || typeof supabase.auth.onAuthStateChange !== "function") {
+    return;
+  }
+  projectAuthListenerSubscribed = true;
+  const res = supabase.auth.onAuthStateChange((event, session) => {
+    const userId = session?.user?.id ?? null;
+    if (event === "SIGNED_OUT" || !userId) {
+      cloudSyncTriggered = false;
+      cleanupProjectRealtimeSubscription();
+      if (event === "SIGNED_OUT") {
+        cache = EMPTY;
+        serverCache = EMPTY;
+        pendingSyncIds.clear();
+        pendingDeleteProjectIds.clear();
+        projectSyncStatuses.clear();
+        emit();
+      }
+      return;
+    }
+
+    ensureProjectRealtimeSubscription();
+    if (cache) {
+      for (const id of Array.from(pendingSyncIds)) {
+        if (!isProjectMarkedAsDeleted(id) && !pendingDeleteProjectIds.has(id)) {
+          const proj = cache.find((p) => p.id === id);
+          if (proj && !inFlightSync.has(id) && !queuedSync.has(id)) {
+            queueProjectCloudSync(proj);
+          }
+        }
+      }
+    }
+    void triggerBackgroundCloudSync();
+  });
+  projectAuthSubscription = res?.data?.subscription ?? null;
+}
 
 function ensureLoaded(): void {
   if (cache === null) {
@@ -704,6 +783,7 @@ function ensureLoaded(): void {
   }
 
   if (typeof window !== "undefined" && isCloudConfigured()) {
+    ensureProjectAuthListener();
     ensureProjectRealtimeSubscription();
 
     if (!cloudSyncTriggered) {
@@ -800,9 +880,11 @@ export async function saveProjectToServer(
   }
 
   bumpProjectMutationEpoch(project.id);
+  bumpProjectSyncGeneration(project.id);
   // 1. Direct cloud sync
   const syncRes = await syncProjectToCloudWithResult(project);
   if (syncRes.success) {
+    bumpProjectSyncGeneration(project.id);
     clearPendingSync(project.id);
     const confirmedProject: Project = {
       ...project,
@@ -962,6 +1044,10 @@ export interface UseProjectsResult {
   deleteProject: (id: string) => Promise<DeleteProjectResult>;
 }
 
+export function getProjectsSnapshotForTesting(): Project[] {
+  return cache ?? EMPTY;
+}
+
 export function resetInMemoryProjectCacheForTesting(): void {
   cache = null;
   serverCache = EMPTY;
@@ -970,6 +1056,15 @@ export function resetInMemoryProjectCacheForTesting(): void {
 
 export function resetProjectStoreForTesting(): void {
   cleanupProjectRealtimeSubscription();
+  if (projectAuthSubscription && typeof projectAuthSubscription.unsubscribe === "function") {
+    try {
+      projectAuthSubscription.unsubscribe();
+    } catch {
+      // ignore
+    }
+  }
+  projectAuthSubscription = null;
+  projectAuthListenerSubscribed = false;
   cache = null;
   serverCache = EMPTY;
   cloudSyncTriggered = false;
@@ -977,19 +1072,13 @@ export function resetProjectStoreForTesting(): void {
   inFlightSync.clear();
   queuedSync.clear();
   projectMutationEpochs.clear();
+  projectSyncGenerations.clear();
+  inFlightBackgroundSync = null;
+  queuedBackgroundSync = false;
   pendingSyncIds.clear();
   pendingDeleteProjectIds.clear();
   projectSyncStatuses.clear();
-  if (typeof window !== "undefined") {
-    try {
-      window.localStorage.removeItem(PENDING_SYNC_KEY);
-      window.localStorage.removeItem(PENDING_DELETE_PROJECTS_KEY);
-      window.localStorage.removeItem("lumen.plan.deleted_projects.v1");
-      window.localStorage.removeItem("lumen.plan.projects.v1");
-    } catch {
-      // ignore
-    }
-  }
+  clearInMemoryDeletedProjects();
 }
 
 export function useProjects(): UseProjectsResult {

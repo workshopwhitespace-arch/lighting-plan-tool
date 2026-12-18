@@ -21,6 +21,7 @@ import {
 } from "@/lib/editor/geometry";
 import {
   computeAutomaticFixtureColor,
+  shiftSequentialPaletteColor,
   findPaletteColorByHex,
   getModelWattageKey,
   resolveFloorModelColors,
@@ -1565,34 +1566,114 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     [commit, currentDoc, selection],
   );
 
-  const resolveWattageVariantColors = React.useCallback(
-    (doc: EditorDoc, targetIds: readonly FixtureId[]): EditorDoc => {
-      let nextDoc = doc;
-      let nextModelColors = { ...(doc.modelColors ?? {}) };
-      const idSet = new Set(targetIds);
+  const coalescedColorShiftRef = React.useRef<{
+    key: string;
+    baseById: Record<string, { color: string; paletteIndex?: number }>;
+  } | null>(null);
 
-      for (const f of doc.fixtures) {
-        if (!idSet.has(f.id)) continue;
+  const applySequentialColorShiftForChanges = React.useCallback(
+    (
+      prevDoc: EditorDoc,
+      nextDoc: EditorDoc,
+      targetIds: readonly FixtureId[],
+      patch: Partial<Omit<FixtureInstance, "id">>,
+      coalesceKey?: string,
+    ): EditorDoc => {
+      if (patch.color) {
+        coalescedColorShiftRef.current = null;
+        return nextDoc;
+      }
+
+      const touchesFixtureOrWattage =
+        patch.typeId !== undefined ||
+        patch.model !== undefined ||
+        patch.wattage !== undefined ||
+        patch.wattageLabel !== undefined;
+      if (!touchesFixtureOrWattage) {
+        return nextDoc;
+      }
+
+      const prevById = new Map(prevDoc.fixtures.map((f) => [f.id, f]));
+      const afterById = new Map(nextDoc.fixtures.map((f) => [f.id, f]));
+      const changedIds = targetIds.filter((fid) => {
+        const before = prevById.get(fid);
+        const after = afterById.get(fid);
+        if (!before || !after) return false;
+        return (
+          before.typeId !== after.typeId ||
+          before.model !== after.model ||
+          before.wattage !== after.wattage ||
+          before.wattageLabel !== after.wattageLabel
+        );
+      });
+      if (changedIds.length === 0) {
+        return nextDoc;
+      }
+
+      // Preserve the starting color across coalesced keystrokes (e.g. typing into Model name)
+      // so a single rename shifts one step instead of skipping colors per keystroke.
+      let baseById: Record<string, { color: string; paletteIndex?: number }>;
+      if (coalesceKey && coalescedColorShiftRef.current?.key === coalesceKey) {
+        baseById = coalescedColorShiftRef.current.baseById;
+      } else {
+        baseById = {};
+        for (const fid of changedIds) {
+          const before = prevById.get(fid);
+          if (before) {
+            baseById[fid] = { color: before.color, paletteIndex: before.paletteIndex };
+          }
+        }
+        coalescedColorShiftRef.current = coalesceKey ? { key: coalesceKey, baseById } : null;
+      }
+
+      const changedSet = new Set(changedIds);
+      const staticFixtures = nextDoc.fixtures.filter((other) => !changedSet.has(other.id));
+      const occupiedFixtures: FixtureInstance[] = [...staticFixtures];
+      let updatedDoc = nextDoc;
+      let nextModelColors = { ...(nextDoc.modelColors ?? {}) };
+      const batchGroupColors = new Map<string, { hex: string; paletteIndex: number }>();
+
+      for (const fid of changedIds) {
+        const f = afterById.get(fid);
+        if (!f) continue;
+        const base = baseById[fid] ?? { color: f.color, paletteIndex: f.paletteIndex };
         const variantKey = getModelWattageKey(f);
-        const assigned = computeAutomaticFixtureColor({
-          targetPoint: { x: f.x, y: f.y },
-          existingFixtures: nextDoc.fixtures.filter((other) => other.id !== f.id),
-          modelKey: variantKey,
-          entry: f,
-          wattage: f.wattageLabel || f.wattage,
-          modelColors: nextModelColors,
-          projectFloors: projectFloorsRef.current,
-        });
-        nextModelColors = assigned.modelColors ?? nextModelColors;
-        nextDoc = updateFixture(nextDoc, f.id, {
-          color: assigned.hex,
-          paletteIndex: assigned.paletteIndex,
+        const baseIndex =
+          findPaletteColorByHex(base.color)?.index ?? base.paletteIndex ?? 0;
+        const batchKey = `${variantKey}::from_${baseIndex}`;
+
+        let shifted = batchGroupColors.get(batchKey);
+        if (!shifted) {
+          const assigned = shiftSequentialPaletteColor({
+            currentColor: base.color,
+            currentPaletteIndex: base.paletteIndex,
+            existingFixtures: occupiedFixtures,
+            modelKey: variantKey || undefined,
+            modelColors: nextModelColors,
+          });
+          nextModelColors = assigned.modelColors ?? nextModelColors;
+          shifted = { hex: assigned.hex, paletteIndex: assigned.paletteIndex };
+          if (variantKey) {
+            batchGroupColors.set(batchKey, shifted);
+          }
+        }
+
+        const updatedFixture: FixtureInstance = {
+          ...f,
+          color: shifted.hex,
+          paletteIndex: shifted.paletteIndex,
+          colorMode: "auto",
+        };
+        occupiedFixtures.push(updatedFixture);
+        updatedDoc = updateFixture(updatedDoc, fid, {
+          color: shifted.hex,
+          paletteIndex: shifted.paletteIndex,
           colorMode: "auto",
         });
       }
 
       return {
-        ...nextDoc,
+        ...updatedDoc,
         modelColors: nextModelColors,
       };
     },
@@ -1694,10 +1775,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           patchWithMode.paletteIndex = paletteCol.index;
         }
       }
-      let updated = updateFixture(currentDoc(), id, patchWithMode);
-      if ((patch.wattage !== undefined || patch.wattageLabel !== undefined) && !patch.color) {
-        updated = resolveWattageVariantColors(updated, [id]);
-      }
+      const prevDoc = currentDoc();
+      let updated = updateFixture(prevDoc, id, patchWithMode);
+      updated = applySequentialColorShiftForChanges(prevDoc, updated, [id], patch, coalesceKey);
       let finalDoc = syncAreaColorsWithFixtures(updated);
       if (patch.color) {
         const variantUpdates = buildVariantColorUpdatesForTargets(
@@ -1728,7 +1808,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       commit,
       currentDoc,
       propagateVariantColorsToProject,
-      resolveWattageVariantColors,
+      applySequentialColorShiftForChanges,
     ],
   );
 
@@ -1745,10 +1825,15 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
           patchWithMode.paletteIndex = paletteCol.index;
         }
       }
-      let updated = updateFixtures(currentDoc(), selection, patchWithMode);
-      if ((patch.wattage !== undefined || patch.wattageLabel !== undefined) && !patch.color) {
-        updated = resolveWattageVariantColors(updated, selection);
-      }
+      const prevDoc = currentDoc();
+      let updated = updateFixtures(prevDoc, selection, patchWithMode);
+      updated = applySequentialColorShiftForChanges(
+        prevDoc,
+        updated,
+        selection,
+        patch,
+        opts?.coalesceKey,
+      );
       let finalDoc = syncAreaColorsWithFixtures(updated);
       if (patch.color) {
         const variantUpdates = buildVariantColorUpdatesForTargets(
@@ -1773,7 +1858,7 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       commit,
       currentDoc,
       propagateVariantColorsToProject,
-      resolveWattageVariantColors,
+      applySequentialColorShiftForChanges,
       selection,
     ],
   );
@@ -2640,15 +2725,17 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
               URL.revokeObjectURL(url);
               return;
             }
+            const hasStoredSize =
+              initialBackground.width > 0 && initialBackground.height > 0;
             const corrected: FloorBackground = {
               ...initialBackground,
               kind: "image",
               mime: blob.type || initialBackground.mime,
               sizeBytes: blob.size,
-              width: size.width,
-              height: size.height,
+              width: hasStoredSize ? initialBackground.width : size.width,
+              height: hasStoredSize ? initialBackground.height : size.height,
             };
-            if (sameBackgroundMeta(initialBackground, corrected)) {
+            if (sameBackgroundMeta(initialBackground, corrected) || hasStoredSize) {
               if (backgroundUrlRef.current) {
                 URL.revokeObjectURL(backgroundUrlRef.current);
               }
@@ -2857,9 +2944,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
             }
             if (!isAuth) {
               setSaveMode("local");
-              setSaveError(null);
+              setSaveError("Sign in to Supabase Cloud to save changes (in-memory only).");
               if (saveStatusRef.current === "pending_sync") {
-                setSaveStatus("saved");
+                setSaveStatus("error");
               }
               return;
             }
@@ -2916,8 +3003,8 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
         })();
       } else {
         setSaveMode("local");
-        setSaveError(null);
-        setSaveStatus("saved");
+        setSaveError("Cloud not configured — changes kept in memory for this session only.");
+        setSaveStatus("error");
       }
     },
     [],
@@ -2931,11 +3018,9 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       ) {
         return;
       }
-      if (liveDocRef.current !== null && !explicitDoc) {
-        return;
-      }
       clearPendingAutosaveTimers();
-      const docToPersist = explicitDoc ?? latestDocRef.current;
+      const docToPersist =
+        explicitDoc ?? (liveDocRef.current !== null ? committedDocRef.current : latestDocRef.current);
       persistFloorSnapshotForScope(
         {
           projectId: project.id,
@@ -2967,18 +3052,18 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
     syncWaitSeqRef.current += 1;
     drawingHydrationSeqRef.current += 1;
 
-    // 2. Persist any pending edits for the previous floor under its own floorId
-    if (liveDocRef.current === null) {
-      persistFloorSnapshotForScope(
-        {
-          ...prevScope,
-          wasFloorPresent: wasFloorPresentRef.current,
-        },
-        latestDocRef.current,
-        backgroundMetaRef.current,
-        false,
-      );
-    }
+    // 2. Persist any pending committed edits for the previous floor under its own floorId
+    const prevDocToPersist =
+      liveDocRef.current !== null ? committedDocRef.current : latestDocRef.current;
+    persistFloorSnapshotForScope(
+      {
+        ...prevScope,
+        wasFloorPresent: wasFloorPresentRef.current,
+      },
+      prevDocToPersist,
+      backgroundMetaRef.current,
+      false,
+    );
 
     // 3. Clean up previous floor drawing object URL
     if (backgroundUrlRef.current) {
@@ -3137,10 +3222,12 @@ export function useEditor(options: UseEditorOptions): UseEditorResult {
       return;
     }
 
-    // Only hydrate from cloud when user does NOT have active unsaved edits in progress
+    // Only hydrate from cloud when user does NOT have active unsaved or pending-sync edits in progress
     const hasUnsavedChanges =
       saveStatusRef.current === "unsaved" ||
       saveStatusRef.current === "saving" ||
+      saveStatusRef.current === "pending_sync" ||
+      getPendingSyncProjectIds().has(project.id) ||
       liveDocRef.current !== null ||
       !isDocStateUnchanged(latestDocRef.current, backgroundMetaRef.current, lastSavedRef.current);
 

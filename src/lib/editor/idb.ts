@@ -1,105 +1,39 @@
-// IndexedDB helper for persisting floor background files (image or PDF) locally.
-// This module provides simple async APIs to save, retrieve, and delete a Blob
-// associated with a specific floor ID. The stored blob can later be turned into
-// an object URL via URL.createObjectURL().
+// Strict Cloud-Only mode: floor background drawing blobs are kept strictly
+// in session RAM for active rendering and persisted directly to Supabase Storage
+// (never persisted locally to browser IndexedDB).
 
-const DB_NAME = "lumen-drawings-db";
-const STORE_NAME = "drawings";
-const DB_VERSION = 1;
+const memoryDrawingStore = new Map<string, Blob>();
 
-type DrawingRecord = {
-  floorId: string;
-  blob: Blob;
-};
-
-function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === "undefined") {
-      return reject(new Error("IndexedDB is not available in this environment"));
-    }
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: "floorId" });
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-/** Save a drawing blob for a specific floor. Overwrites any existing entry. */
+/** Cache a drawing blob in session RAM for active rendering (never written to IndexedDB). */
 export async function saveDrawing(floorId: string, blob: Blob): Promise<void> {
-  if (typeof indexedDB === "undefined") return;
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
-    const record: DrawingRecord = { floorId, blob };
-    store.put(record);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  memoryDrawingStore.set(floorId, blob);
 }
 
 export function setMemoryDrawingBlobForTest(blob: Blob | null): void {
   (globalThis as { __memoryDrawingBlob?: Blob | null }).__memoryDrawingBlob = blob;
 }
 
-/** Retrieve a previously saved drawing blob for a floor. Returns null if missing. */
+/** Retrieve a drawing blob from active session RAM, or null if missing. */
 export async function getDrawing(floorId: string): Promise<Blob | null> {
   const memBlob = (globalThis as { __memoryDrawingBlob?: Blob | null }).__memoryDrawingBlob;
   if (memBlob) return memBlob;
-  if (typeof indexedDB === "undefined") return null;
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const store = tx.objectStore(STORE_NAME);
-    const request = store.get(floorId);
-    request.onsuccess = () => {
-      const result = request.result as DrawingRecord | undefined;
-      resolve(result?.blob ?? null);
-    };
-    request.onerror = () => reject(request.error);
-  });
+  return memoryDrawingStore.get(floorId) ?? null;
 }
 
-/** Delete a stored drawing for a floor. */
+/** Delete a drawing blob from active session RAM. */
 export async function deleteDrawing(floorId: string): Promise<void> {
-  if (typeof indexedDB === "undefined") return;
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
-    store.delete(floorId);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  memoryDrawingStore.delete(floorId);
 }
 
-/** List all stored drawing records across all floors (used during migration). */
+/** List drawing records currently cached in active session RAM. */
 export async function listAllDrawings(): Promise<{ floorId: string; blob: Blob }[]> {
-  if (typeof indexedDB === "undefined") return [];
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const store = tx.objectStore(STORE_NAME);
-    const request = store.getAll();
-    request.onsuccess = () => resolve((request.result as DrawingRecord[]) || []);
-    request.onerror = () => reject(request.error);
-  });
+  return Array.from(memoryDrawingStore.entries()).map(([floorId, blob]) => ({
+    floorId,
+    blob,
+  }));
 }
 
-/** Clear all stored drawings in IndexedDB (only after verified migration). */
+/** Clear all drawing blobs from active session RAM. */
 export async function clearAllDrawings(): Promise<void> {
-  if (typeof indexedDB === "undefined") return;
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
-    const request = store.clear();
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
-  });
+  memoryDrawingStore.clear();
 }

@@ -15,7 +15,7 @@ import {
   computeMovedAreaRectangle,
   updateArea,
 } from "@/lib/editor/area-ops";
-import { saveProjects, loadProjects, type Project } from "@/lib/projects";
+import { parseProjects, saveProjects, loadProjects, type Project } from "@/lib/projects";
 import type { AreaShape, EditorDoc, FixtureInstance } from "@/lib/editor/types";
 
 function makeFixture(id: string, x: number, y: number): FixtureInstance {
@@ -213,7 +213,12 @@ describe("Ctrl + Drag Duplicate Copy Behavior", () => {
         floors: [{ id: "fl_1", name: "F1", fixtures: [], areas: editedDoc.areas ?? [] }],
       };
       saveProjects([proj]);
-      const loaded = loadProjects();
+      // Strict Cloud-Only: saveProjects does not write to localStorage
+      expect(Object.keys(store)).toHaveLength(0);
+      expect(loadProjects()).toEqual([]);
+
+      // Cloud JSON parsing preserves all duplicated areas cleanly
+      const loaded = parseProjects(JSON.stringify([proj]));
       expect(loaded[0].floors?.[0].areas).toHaveLength(10);
     } finally {
       (globalThis as unknown as { window: unknown }).window = origWin;

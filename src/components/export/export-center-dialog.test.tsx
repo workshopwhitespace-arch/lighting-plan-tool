@@ -1,7 +1,11 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import * as React from "react";
 import { renderToString } from "react-dom/server";
-import { ExportCenterDialog } from "./export-center-dialog";
+import {
+  ExportCenterDialog,
+  togglePlanSelection,
+  formatPlanSelectionCount,
+} from "./export-center-dialog";
 import type { Project, Floor } from "@/lib/projects";
 
 // Mock Supabase Auth
@@ -75,7 +79,7 @@ describe("ExportCenterDialog", () => {
     floors: [floor1, floor2],
   };
 
-  it("renders with Floor Selection and Sheet Inclusion removed, and Schedule Column Options present", () => {
+  it("renders Schedule & Drawing Scope with All Plans default, checkboxes, Select All, Deselect All, and plan count", () => {
     const html = renderToString(
       <ExportCenterDialog project={testProject} defaultOpen={true} />,
     );
@@ -92,18 +96,22 @@ describe("ExportCenterDialog", () => {
     // Verify PDF is default selected format
     expect(html).toMatch(/Export.*PDF/);
 
-    // Verify Floor Selection section is completely removed
-    expect(html).not.toContain("Select Floors to Include");
-    expect(html).not.toContain("Select All Floors");
-    expect(html).not.toContain("Deselect All");
+    // Verify Schedule & Drawing Scope defaults to All Plans with checkboxes, Select All, Deselect All, and count
+    expect(html).toContain("Schedule &amp; Drawing Scope");
+    expect(html).toContain("All Plans");
+    expect(html).toContain("2 of 2 plans selected");
+    expect(html).toContain("Select All");
+    expect(html).toContain("Deselect All");
+    expect(html).toContain('aria-label="First Floor"');
+    expect(html).toContain('aria-label="Second Floor"');
 
-    // Verify Sheet & Slide Inclusion section is completely removed
-    expect(html).not.toContain("Sheet & Slide Inclusion");
+    // Verify Sheet & Slide Inclusion section is removed
+    expect(html).not.toContain("Sheet &amp; Slide Inclusion");
     expect(html).not.toContain("Project Cover Sheet");
     expect(html).not.toContain("Lighting Plan Drawings");
     expect(html).not.toContain("Luminaire Schedules of Record");
 
-    // Verify Schedule Column Options are completely removed
+    // Verify Schedule Column Options are removed
     expect(html).not.toContain("Schedule Column Options");
     expect(html).not.toContain("Include Body Finish");
     expect(html).not.toContain("Include CCT");
@@ -124,6 +132,46 @@ describe("ExportCenterDialog", () => {
     // Verify Final Page customization section and action button are rendered
     expect(html).toContain("Final Page: Luminaire Schedule &amp; Specs");
     expect(html).toContain("Customize Final Page");
+  });
+
+  it("defaults to All Plans even when defaultFloorId is provided and shows all checkboxes checked for 10 plans", () => {
+    const tenFloors: Floor[] = Array.from({ length: 10 }, (_, idx) => ({
+      id: `fl-${idx + 1}`,
+      name: `Plan ${idx + 1}`,
+      fixtures: [],
+    }));
+    const tenPlanProject: Project = {
+      ...testProject,
+      floors: tenFloors,
+    };
+
+    const html = renderToString(
+      <ExportCenterDialog
+        project={tenPlanProject}
+        defaultFloorId="fl-4"
+        defaultOpen={true}
+      />,
+    );
+
+    expect(html).toContain("All Plans");
+    expect(html).toContain("10 of 10 plans selected");
+    for (let i = 1; i <= 10; i++) {
+      expect(html).toContain(`aria-label="Plan ${i}"`);
+    }
+
+    // Verify pure selection helpers support picking 8 of 10 plans, Select All, and Deselect All
+    const allIds = tenFloors.map((f) => f.id);
+    let selected = togglePlanSelection(allIds, allIds, "fl-3", false);
+    selected = togglePlanSelection(selected, allIds, "fl-7", false);
+    expect(selected).toHaveLength(8);
+    expect(selected).not.toContain("fl-3");
+    expect(selected).not.toContain("fl-7");
+    expect(formatPlanSelectionCount(selected.length, tenFloors.length)).toBe("8 of 10 plans selected");
+
+    // Re-check one plan -> 9 of 10
+    selected = togglePlanSelection(selected, allIds, "fl-3", true);
+    expect(selected).toHaveLength(9);
+    expect(formatPlanSelectionCount(selected.length, tenFloors.length)).toBe("9 of 10 plans selected");
   });
 
   it("renders with balanced layout and equal height grid card classes", () => {
@@ -172,6 +220,7 @@ describe("ExportCenterDialog", () => {
 
     expect(html).not.toContain("Export Plan &amp; Schedule");
     expect(html).toContain("Export Lighting Plans &amp; Schedules");
-    expect(html).toContain("All 2 Floors Combined");
+    expect(html).toContain("All Plans");
+    expect(html).toContain("2 of 2 plans selected");
   });
 });

@@ -39,6 +39,8 @@ interface RecordedRect {
   w: number;
   h: number;
   style?: string;
+  fillRgb?: [number, number, number];
+  opacity?: number;
 }
 
 const recordedPdfTexts: RecordedText[] = [];
@@ -61,6 +63,25 @@ vi.mock("jspdf", async () => {
       };
 
       let lastFillRgb: [number, number, number] | undefined;
+      const opacityStack: number[] = [1.0];
+      const origSaveGS = (this as Record<string, unknown>).saveGraphicsState as () => unknown;
+      (this as Record<string, unknown>).saveGraphicsState = () => {
+        opacityStack.push(opacityStack[opacityStack.length - 1] ?? 1.0);
+        return origSaveGS.call(this);
+      };
+      const origRestoreGS = (this as Record<string, unknown>).restoreGraphicsState as () => unknown;
+      (this as Record<string, unknown>).restoreGraphicsState = () => {
+        if (opacityStack.length > 1) opacityStack.pop();
+        return origRestoreGS.call(this);
+      };
+      const origSetGState = (this as Record<string, unknown>).setGState as (gs: Record<string, unknown>) => unknown;
+      (this as Record<string, unknown>).setGState = (gs: Record<string, unknown>) => {
+        if (typeof gs?.opacity === "number") {
+          opacityStack[opacityStack.length - 1] = gs.opacity;
+        }
+        return origSetGState.call(this, gs);
+      };
+
       const origSetFillColor = (this as Record<string, unknown>).setFillColor as (...a: unknown[]) => unknown;
       (this as Record<string, unknown>).setFillColor = (r: number, g: number, b: number, ...rest: unknown[]) => {
         if (typeof r === "number" && typeof g === "number" && typeof b === "number") {
@@ -83,7 +104,15 @@ vi.mock("jspdf", async () => {
 
       const origRect = (this as Record<string, unknown>).rect as (...a: unknown[]) => unknown;
       (this as Record<string, unknown>).rect = (x: number, y: number, w: number, h: number, style?: string, ...rest: unknown[]) => {
-        recordedPdfRects.push({ x, y, w, h, style });
+        recordedPdfRects.push({
+          x,
+          y,
+          w,
+          h,
+          style,
+          fillRgb: lastFillRgb,
+          opacity: opacityStack[opacityStack.length - 1],
+        });
         return origRect.call(this, x, y, w, h, style, ...rest);
       };
     }
@@ -343,5 +372,171 @@ describe("PDF Fixture Legend Wattage & Fixture Vector Symbols", () => {
     );
     // At least side legend + schedule table legend dots
     expect(legendDotCircles.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("7. Keeps legend color boxes translucent and color-accurate even when text/line/arrow annotations or shorthand colors exist", async () => {
+    const annotatedFloor: Floor = {
+      id: "fl-annotated",
+      name: "Annotated Plan",
+      areas: [
+        // Text annotation at 1.0 opacity must NOT make legend swatches solid 100% opaque
+        {
+          id: "txt-1",
+          type: "text",
+          x: 100,
+          y: 100,
+          width: 120,
+          height: 30,
+          color: "#82A066",
+          opacity: 1.0,
+          text: "Living Room",
+        },
+        // Outline-only shape must NOT dictate filled swatch opacity
+        {
+          id: "outline-1",
+          type: "rectangle",
+          x: 150,
+          y: 150,
+          width: 100,
+          height: 80,
+          color: "#E06D85",
+          opacity: 0.95,
+          fillStyle: "outline",
+        },
+      ],
+      fixtures: [
+        {
+          id: "fx-sage",
+          typeId: sp12.id,
+          model: "Spark",
+          wattage: 12,
+          finish: "White",
+          cct: "3000K",
+          color: " #82A066 ",
+          symbol: "spot",
+          x: 200,
+          y: 200,
+        },
+        {
+          id: "fx-rose",
+          typeId: customBeltEntry.id,
+          model: "Belt Light",
+          wattage: 14,
+          wattageLabel: "7 × 2W",
+          finish: "Black",
+          cct: "3000K",
+          color: "#36F",
+          symbol: "belt_light",
+          x: 300,
+          y: 250,
+        },
+      ],
+    };
+
+    const annotatedProject: Project = {
+      ...testProject,
+      floors: [annotatedFloor],
+    };
+
+    const result = await exportToPdf(annotatedProject, libraryMap, {
+      ...drawingExportOptions,
+      selectedFloorIds: ["fl-annotated"],
+    });
+    expect(result.success).toBe(true);
+
+    const sideSwatchRects = recordedPdfRects.filter(
+      (r) => Math.abs(r.w - 10.2) < 0.05 && Math.abs(r.h - 4.8) < 0.05 && r.style === "F",
+    );
+    expect(sideSwatchRects.length).toBe(2);
+
+    // Must use default translucent 0.25 opacity rather than 1.0 from text/outline annotations
+    for (const swatch of sideSwatchRects) {
+      expect(swatch.opacity).toBeCloseTo(0.25, 2);
+    }
+
+    // Must accurately match normalized RGB colors (NOT fallback Amber [245, 158, 11])
+    expect(sideSwatchRects[0].fillRgb).toEqual([130, 160, 102]); // #82A066
+    expect(sideSwatchRects[1].fillRgb).toEqual([51, 102, 255]); // #36F -> #3366FF
+
+    const legendDots = recordedPdfCircles.filter(
+      (c) => c.style === "F" && Math.abs(c.r - 1.35) < 0.01 && c.x >= 350,
+    );
+    expect(legendDots.length).toBe(2);
+    expect(legendDots[0].fillRgb).toEqual([130, 160, 102]);
+    expect(legendDots[1].fillRgb).toEqual([51, 102, 255]);
+  });
+
+  it("8. Resolves current floor fixture color accurately when multi-floor combined options differ per floor", async () => {
+    const floor1: Floor = {
+      id: "fl-1",
+      name: "Ground Floor",
+      fixtures: [
+        {
+          id: "fx-f1-evan",
+          typeId: "lib-evan",
+          model: "EVAN",
+          wattage: 7,
+          finish: "White",
+          cct: "3000K",
+          color: "#EF4444",
+          symbol: "downlight",
+          x: 150,
+          y: 150,
+        },
+      ],
+    };
+    const floor2: Floor = {
+      id: "fl-2",
+      name: "First Floor",
+      fixtures: [
+        {
+          id: "fx-f2-yohan",
+          typeId: "lib-yohan",
+          model: "YOHAN",
+          wattage: 7,
+          finish: "White",
+          cct: "3000K",
+          color: "#10B981",
+          symbol: "downlight",
+          x: 200,
+          y: 200,
+        },
+      ],
+    };
+
+    const multiFloorProj: Project = {
+      ...testProject,
+      floors: [floor1, floor2],
+    };
+
+    const result = await exportToPdf(multiFloorProj, libraryMap, {
+      ...drawingExportOptions,
+      selectedFloorIds: ["fl-2"],
+      finalPageContent: {
+        title: "LIGHTING FIXTURE DETAIL",
+        entries: [
+          {
+            id: "entry-combined",
+            srNumber: 1,
+            title: "EVAN / YOHAN",
+            color: "#EF4444",
+            wattage: "7W",
+            quantity: 2,
+            options: [
+              { id: "opt-e", name: "EVAN", libraryFixtureId: "lib-evan", wattage: "7W", color: "#EF4444" },
+              { id: "opt-y", name: "YOHAN", libraryFixtureId: "lib-yohan", wattage: "7W", color: "#EF4444" },
+            ],
+          },
+        ],
+      },
+    });
+    expect(result.success).toBe(true);
+
+    const sideSwatchRects = recordedPdfRects.filter(
+      (r) => Math.abs(r.w - 10.2) < 0.05 && Math.abs(r.h - 4.8) < 0.05 && r.style === "F",
+    );
+    expect(sideSwatchRects.length).toBe(1);
+    // Floor 2 legend swatch must use Floor 2's #10B981 [16, 185, 129], NOT Floor 1's #EF4444
+    expect(sideSwatchRects[0].fillRgb).toEqual([16, 185, 129]);
   });
 });

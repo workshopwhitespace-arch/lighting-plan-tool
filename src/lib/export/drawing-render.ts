@@ -457,43 +457,106 @@ export function aspectFit(
 }
 
 /**
+ * Parses hex (#RGB, #RRGGBB, #RRGGBBAA) or rgb()/rgba() strings into an RGB tuple.
+ */
+export function parseColorToRgb(
+  color?: string,
+  fallback: [number, number, number] = [245, 158, 11],
+): [number, number, number] {
+  if (!color || typeof color !== "string") return fallback;
+  const trimmed = color.trim();
+  if (!trimmed) return fallback;
+
+  const hex = trimmed.replace(/^#/, "");
+  if (/^[0-9A-Fa-f]{6}$/.test(hex) || /^[0-9A-Fa-f]{8}$/.test(hex)) {
+    return [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+    ];
+  }
+  if (/^[0-9A-Fa-f]{3}$/.test(hex)) {
+    return [
+      parseInt(hex[0] + hex[0], 16),
+      parseInt(hex[1] + hex[1], 16),
+      parseInt(hex[2] + hex[2], 16),
+    ];
+  }
+
+  const rgbMatch = /^rgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})/i.exec(trimmed);
+  if (rgbMatch) {
+    const clamp = (n: number) => Math.max(0, Math.min(255, n));
+    return [clamp(Number(rgbMatch[1])), clamp(Number(rgbMatch[2])), clamp(Number(rgbMatch[3]))];
+  }
+
+  return fallback;
+}
+
+/**
+ * Normalizes any supported CSS hex/rgb color string into an uppercase 6-char hex string (without #).
+ */
+export function colorToHex6(color?: string, fallback = "F59E0B"): string {
+  const fbRgb = parseColorToRgb(`#${fallback.replace(/^#/, "")}`, [245, 158, 11]);
+  const [r, g, b] = parseColorToRgb(color, fbRgb);
+  const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  return `${toHex(r)}${toHex(g)}${toHex(b)}`.toUpperCase();
+}
+
+/**
  * Resolves the translucent rectangle opacity for a fixture legend entry based on editor configuration.
+ * Only considers filled area shapes (ignores text, lines, arrows, and outline-only shapes) and caps
+ * opacity below solid 1.0 so the centered fixture dot inside each legend box remains clearly visible.
  * Prioritizes:
- * 1. Area matching the fixture color.
- * 2. Area linked to this fixture model.
- * 3. Floor-level configured area opacity.
- * 4. Default editor opacity (0.18).
+ * 1. Filled area matching the fixture color.
+ * 2. Filled area linked to this fixture model.
+ * 3. Floor-level configured filled area opacity.
+ * 4. Default editor legend box opacity (0.25).
  */
 export function getLegendRectOpacity(
   floor: Floor,
   fixtureColor: string,
   modelName: string,
 ): number {
-  const normColor = fixtureColor.toLowerCase().trim();
-  // 1. Matching area color
-  const matchingColorArea = (floor.areas ?? []).find(
-    (a) => a.color.toLowerCase().trim() === normColor,
+  const filledAreas = (floor.areas ?? []).filter(
+    (a) =>
+      (a.type === "rectangle" || a.type === "circle" || a.type === "polygon") &&
+      a.fillStyle !== "outline",
+  );
+  const clampLegendOpacity = (val: number) => Math.max(0.01, Math.min(0.85, val));
+  const normHex = colorToHex6(fixtureColor);
+
+  // 1. Matching filled area color
+  const matchingColorArea = filledAreas.find(
+    (a) => Boolean(a.color) && colorToHex6(a.color) === normHex,
   );
   if (matchingColorArea && typeof matchingColorArea.opacity === "number" && !Number.isNaN(matchingColorArea.opacity)) {
-    return Math.max(0.01, Math.min(1.0, matchingColorArea.opacity));
+    return clampLegendOpacity(matchingColorArea.opacity);
   }
 
-  // 2. Area linked to any fixture instance of this model
-  const fixturesOfModel = (floor.fixtures ?? []).filter((f) => (f.model || "Unknown Fixture") === modelName);
+  // 2. Filled area linked to any fixture instance of this model (supports combined " / " model names)
+  const modelParts = new Set(
+    modelName
+      .split(" / ")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const fixturesOfModel = (floor.fixtures ?? []).filter((f) =>
+    modelParts.has((f.model || "Unknown Fixture").trim().toLowerCase()),
+  );
   const fixtureIds = new Set(fixturesOfModel.map((f) => f.id));
-  const linkedArea = (floor.areas ?? []).find((a) =>
+  const linkedArea = filledAreas.find((a) =>
     a.fixtureIds?.some((fid) => fixtureIds.has(fid)),
   );
   if (linkedArea && typeof linkedArea.opacity === "number" && !Number.isNaN(linkedArea.opacity)) {
-    return Math.max(0.01, Math.min(1.0, linkedArea.opacity));
+    return clampLegendOpacity(linkedArea.opacity);
   }
 
-  // 3. First area on floor
-  const firstArea = (floor.areas ?? [])[0];
+  // 3. First filled area on floor
+  const firstArea = filledAreas[0];
   if (firstArea && typeof firstArea.opacity === "number" && !Number.isNaN(firstArea.opacity)) {
-    return Math.max(0.01, Math.min(1.0, firstArea.opacity));
+    return clampLegendOpacity(firstArea.opacity);
   }
 
-  // 4. Default editor opacity
-  return 0.18;
+  // 4. Default editor legend swatch opacity (matches plan canvas fillOpacity={0.25})
+  return 0.25;
 }

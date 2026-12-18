@@ -371,5 +371,79 @@ export function computeAutomaticFixtureColor(options: AutoColorOptions): Assigne
   };
 }
 
+export interface ShiftColorOptions {
+  /** Current hex color of the fixture before the edit */
+  currentColor?: string;
+  /** Current 1-based palette index of the fixture before the edit */
+  currentPaletteIndex?: number;
+  /** Other active fixtures remaining on the floor whose colors should be skipped when free slots exist */
+  existingFixtures?: readonly FixtureInstance[];
+  /** Updated Model + Wattage variant key to record in modelColors */
+  modelKey?: string;
+  /** Existing modelColors map on the floor */
+  modelColors?: ModelColorMap;
+}
+
+/**
+ * Shifts a fixture to the next color in the 20-color sequence (1 -> 2 -> ... -> 20 -> 1)
+ * whenever the fixture itself is changed or its wattage is updated, skipping indices used
+ * by other active fixtures when free slots remain.
+ */
+export function shiftSequentialPaletteColor(options: ShiftColorOptions): AssignedColorResult {
+  const colorMatch = options.currentColor ? findPaletteColorByHex(options.currentColor) : undefined;
+  const rawIndex = colorMatch?.index ?? options.currentPaletteIndex ?? 0;
+  const currentIndex = rawIndex >= 1 && rawIndex <= FIXED_20_PALETTE.length ? rawIndex : 0;
+
+  const usedIndices = new Set<number>();
+  for (const f of options.existingFixtures ?? []) {
+    const match = f.color ? findPaletteColorByHex(f.color) : undefined;
+    const idx = match?.index ?? f.paletteIndex;
+    if (typeof idx === "number" && idx >= 1 && idx <= FIXED_20_PALETTE.length) {
+      usedIndices.add(idx);
+    }
+  }
+
+  const nextMap: ModelColorMap = { ...(options.modelColors ?? {}) };
+  for (let step = 1; step <= FIXED_20_PALETTE.length; step++) {
+    const candidateIndex =
+      ((currentIndex - 1 + step + FIXED_20_PALETTE.length) % FIXED_20_PALETTE.length) + 1;
+    if (!usedIndices.has(candidateIndex)) {
+      const candidate = getPaletteColorByIndex(candidateIndex);
+      if (options.modelKey) {
+        nextMap[options.modelKey] = {
+          hex: candidate.hex,
+          paletteIndex: candidate.index,
+        };
+      }
+      return {
+        hex: candidate.hex,
+        paletteIndex: candidate.index,
+        colorMode: "auto",
+        modelKey: options.modelKey,
+        modelColors: nextMap,
+        isAllAssigned: false,
+      };
+    }
+  }
+
+  const fallbackIndex = (currentIndex % FIXED_20_PALETTE.length) + 1;
+  const fallback = getPaletteColorByIndex(fallbackIndex);
+  if (options.modelKey) {
+    nextMap[options.modelKey] = {
+      hex: fallback.hex,
+      paletteIndex: fallback.index,
+    };
+  }
+  return {
+    hex: fallback.hex,
+    paletteIndex: fallback.index,
+    colorMode: "auto",
+    modelKey: options.modelKey,
+    modelColors: nextMap,
+    isAllAssigned: true,
+    warning: "All 20 configured colors are assigned. Wrapping to next palette color.",
+  };
+}
+
 export const getNextSequentialColor = computeAutomaticFixtureColor;
 

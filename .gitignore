@@ -52,3 +52,6 @@ supabase/.temp/
 *.sqlite
 *.sqlite3
 *.db
+
+.vercel
+.env*

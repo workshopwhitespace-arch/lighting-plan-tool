@@ -16,27 +16,19 @@ export interface FixtureQueueItem {
   retryCount: number;
 }
 
-const QUEUE_STORAGE_KEY = "lumen.fixtures.sync_queue.v1";
-
 function loadQueue(): FixtureQueueItem[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(QUEUE_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  return [];
 }
 
-function saveQueue(queue: FixtureQueueItem[]): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue));
-  } catch {
-    // Ignore storage quota
-  }
+function saveQueue(_queue: FixtureQueueItem[]): void {
+  void _queue;
+}
+
+export function resetFixtureSyncQueueForTesting(): void {
+  inMemoryQueue = [];
+  isProcessing = false;
+  currentStatus = !isCloudConfigured() ? "local" : "synced";
+  notify();
 }
 
 let inMemoryQueue: FixtureQueueItem[] = loadQueue();
@@ -165,11 +157,19 @@ export async function processFixtureSyncQueue(): Promise<{
     return { successCount: 0, failureCount: inMemoryQueue.length };
   }
 
-  // Check user authentication
+  // Check user authentication (with getSession fallback if getUser fails transiently)
   try {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    let user: { id: string } | null = null;
+    try {
+      const res = await supabase.auth.getUser();
+      user = res?.data?.user ?? null;
+    } catch {
+      // Fall back to cached session below
+    }
+    if (!user && typeof supabase.auth.getSession === "function") {
+      const sessionRes = await supabase.auth.getSession();
+      user = sessionRes?.data?.session?.user ?? null;
+    }
 
     if (!user) {
       // Local Mode: user not signed in

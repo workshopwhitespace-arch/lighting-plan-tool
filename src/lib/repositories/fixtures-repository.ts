@@ -135,177 +135,167 @@ export function convertCloudFixtureRow(
   };
 }
 
-export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntry[] | null> {
+export interface CloudFixturesFetchResult {
+  entries: FixtureLibraryEntry[] | null;
+  status: "unconfigured" | "unauthenticated" | "error" | "ok";
+  userId: string | null;
+}
+
+async function resolveAuthenticatedUser(
+  supabase: NonNullable<ReturnType<typeof getBrowserSupabase>>,
+): Promise<{ id: string } | null> {
+  try {
+    const res = await supabase.auth.getUser();
+    if (res?.data?.user) {
+      return res.data.user;
+    }
+  } catch (err) {
+    console.warn("supabase.auth.getUser() failed, trying getSession() fallback:", err);
+  }
+
+  try {
+    if (typeof supabase.auth.getSession === "function") {
+      const sessionRes = await supabase.auth.getSession();
+      if (sessionRes?.data?.session?.user) {
+        return sessionRes.data.session.user;
+      }
+    }
+  } catch (err) {
+    console.warn("supabase.auth.getSession() fallback failed:", err);
+  }
+
+  return null;
+}
+
+async function mapCloudFixtureRow(
+  supabase: NonNullable<ReturnType<typeof getBrowserSupabase>>,
+  item: Record<string, unknown>,
+): Promise<FixtureLibraryEntry | null> {
+  const base = convertCloudFixtureRow(item);
+  if (!base) return null;
+
+  let imageUrl = base.imageUrl;
+  const rawImageUrl = typeof item.image_url === "string" ? item.image_url : null;
+  const cleanStoragePath = normalizeFixtureStoragePath(rawImageUrl);
+
+  if (cleanStoragePath) {
+    // If the database stored a temporary signed URL or bucket-prefixed URL,
+    // update the record in the background with the permanent storage path.
+    if (rawImageUrl !== cleanStoragePath) {
+      void supabase
+        .from("fixtures")
+        .update({ image_url: cleanStoragePath })
+        .eq("id", base.id);
+    }
+
+    // Check whether local IndexedDB already has this fixture image
+    try {
+      const localBlob = await getFixtureImage(base.id);
+      if (!localBlob) {
+        // PC B / new device: fetch a fresh signed URL for instant display
+        const signed = await getSignedFixtureImageUrl(cleanStoragePath);
+        if (signed) {
+          imageUrl = signed;
+        }
+        // Asynchronously download and cache the blob into IndexedDB
+        void downloadDrawingFromCloud(cleanStoragePath)
+          .then(async (blob) => {
+            if (blob) {
+              await saveFixtureImage(base.id, blob, blob.type, base.model);
+              await refreshFixtureImages();
+            }
+          })
+          .catch((err) => {
+            console.warn(`Could not cache cloud image for ${base.model}:`, err);
+          });
+      } else {
+        // Local blob is already cached; we can keep cleanStoragePath
+        imageUrl = cleanStoragePath;
+      }
+    } catch {
+      imageUrl = cleanStoragePath;
+    }
+  } else if (
+    rawImageUrl &&
+    !rawImageUrl.startsWith("blob:") &&
+    (rawImageUrl.startsWith("data:") || rawImageUrl.startsWith("http"))
+  ) {
+    imageUrl = rawImageUrl;
+  } else {
+    // Cloud database has no image_url: check if local IndexedDB has a blob (PC A)
+    try {
+      const localBlob =
+        (await getFixtureImage(base.id)) ||
+        (base.model ? await getFixtureImage(base.model) : null);
+      if (localBlob) {
+        // Upload to Supabase Storage and repair the database record in background
+        void uploadFixtureImageToCloud(base.id, localBlob).then(async (uploadRes) => {
+          if (uploadRes?.storagePath) {
+            await supabase
+              .from("fixtures")
+              .update({ image_url: uploadRes.storagePath })
+              .eq("id", base.id);
+          }
+        });
+      }
+    } catch {
+      // Ignore background upload errors
+    }
+  }
+
+  return {
+    ...base,
+    imageUrl,
+  };
+}
+
+export async function fetchCustomFixturesFromCloudWithStatus(): Promise<CloudFixturesFetchResult> {
   if (!isCloudConfigured()) {
-    return null;
+    return { entries: null, status: "unconfigured", userId: null };
   }
 
   const supabase = getBrowserSupabase();
   if (!supabase) {
-    return null;
+    return { entries: null, status: "unconfigured", userId: null };
   }
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
+  const user = await resolveAuthenticatedUser(supabase);
   if (!user) {
-    return null;
+    return { entries: null, status: "unauthenticated", userId: null };
   }
 
-  const { data, error } = await supabase
-    .from("fixtures")
-    .select("*")
-    .eq("user_id", user.id)
-    .order("created_at", { ascending: false });
+  try {
+    const { data, error } = await supabase
+      .from("fixtures")
+      .select("*")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false });
 
-  if (error || !data) {
-    console.warn("Could not fetch cloud fixtures:", error);
-    return null;
+    if (error || !data) {
+      console.warn("Could not fetch cloud fixtures:", error);
+      return { entries: null, status: "error", userId: user.id };
+    }
+
+    const mapped = await Promise.all(
+      data.map((row) =>
+        mapCloudFixtureRow(supabase, row as unknown as Record<string, unknown>).catch((err) => {
+          console.warn("Skipping unreadable cloud fixture row:", err);
+          return null;
+        }),
+      ),
+    );
+
+    const entries = mapped.filter((entry): entry is FixtureLibraryEntry => entry !== null);
+    return { entries, status: "ok", userId: user.id };
+  } catch (err) {
+    console.warn("Unexpected error fetching cloud fixtures:", err);
+    return { entries: null, status: "error", userId: user.id };
   }
+}
 
-  const entries: FixtureLibraryEntry[] = [];
-  for (const item of data) {
-    const extended = item as typeof item & {
-      series?: string | null;
-      wattages?: unknown;
-      cct?: string | null;
-    };
-
-    let wattages: number[] = [];
-    let hasExplicitWattages = false;
-    if (Array.isArray(extended.wattages)) {
-      wattages = normalizeWattages(extended.wattages);
-      hasExplicitWattages = true;
-    } else if (extended.wattages) {
-      wattages = normalizeWattages(extended.wattages);
-      hasExplicitWattages = true;
-    } else if (typeof extended.cct === "string" && extended.cct.startsWith("{")) {
-      try {
-        const parsedCct = JSON.parse(extended.cct);
-        if (Array.isArray(parsedCct.wattages)) {
-          wattages = normalizeWattages(parsedCct.wattages);
-          hasExplicitWattages = true;
-        }
-      } catch {
-        // Ignore JSON parse error
-      }
-    }
-    if (!hasExplicitWattages) {
-      if (item.description) {
-        const extracted = extractWattagesFromText(item.description);
-        if (extracted.length > 0) {
-          wattages = extracted;
-        }
-      }
-      if (wattages.length === 0 && item.wattage !== undefined && item.wattage !== null && Number(item.wattage) > 0) {
-        wattages = normalizeWattages(item.wattage);
-      }
-    }
-
-    let imageUrl: string | undefined = undefined;
-    const cleanStoragePath = normalizeFixtureStoragePath(item.image_url);
-
-    if (cleanStoragePath) {
-      // If the database stored a temporary signed URL or bucket-prefixed URL,
-      // update the record in the background with the permanent storage path.
-      if (item.image_url !== cleanStoragePath) {
-        void supabase
-          .from("fixtures")
-          .update({ image_url: cleanStoragePath })
-          .eq("id", item.id);
-      }
-
-      // Check whether local IndexedDB already has this fixture image
-      try {
-        const localBlob = await getFixtureImage(item.id);
-        if (!localBlob) {
-          // PC B / new device: fetch a fresh signed URL for instant display
-          const signed = await getSignedFixtureImageUrl(cleanStoragePath);
-          if (signed) {
-            imageUrl = signed;
-          }
-          // Asynchronously download and cache the blob into IndexedDB
-          void downloadDrawingFromCloud(cleanStoragePath)
-            .then(async (blob) => {
-              if (blob) {
-                await saveFixtureImage(item.id, blob, blob.type, item.model);
-                await refreshFixtureImages();
-              }
-            })
-            .catch((err) => {
-              console.warn(`Could not cache cloud image for ${item.model}:`, err);
-            });
-        } else {
-          // Local blob is already cached; we can keep cleanStoragePath or generate signed
-          imageUrl = cleanStoragePath;
-        }
-      } catch {
-        imageUrl = cleanStoragePath;
-      }
-    } else if (
-      item.image_url &&
-      !item.image_url.startsWith("blob:") &&
-      (item.image_url.startsWith("data:") || item.image_url.startsWith("http"))
-    ) {
-      imageUrl = item.image_url;
-    } else {
-      // Cloud database has no image_url: check if local IndexedDB has a blob (PC A)
-      try {
-        const localBlob =
-          (await getFixtureImage(item.id)) ||
-          (item.model ? await getFixtureImage(item.model) : null);
-        if (localBlob) {
-          // Upload to Supabase Storage and repair the database record in background
-          void uploadFixtureImageToCloud(item.id, localBlob).then(async (uploadRes) => {
-            if (uploadRes?.storagePath) {
-              await supabase
-                .from("fixtures")
-                .update({ image_url: uploadRes.storagePath })
-                .eq("id", item.id);
-            }
-          });
-        }
-      } catch {
-        // Ignore background upload errors
-      }
-    }
-
-    let canonicalSymbol: SymbolType = normalizeSymbolType(item.symbol);
-    let wattageLabels: Record<number, string> | undefined = undefined;
-    if (typeof extended.cct === "string" && extended.cct.startsWith("{")) {
-      try {
-        const parsedCct = JSON.parse(extended.cct);
-        if (parsedCct.symbol && VALID_SYMBOLS.has(parsedCct.symbol)) {
-          canonicalSymbol = normalizeSymbolType(parsedCct.symbol);
-        }
-        if (parsedCct.wattageLabels && typeof parsedCct.wattageLabels === "object") {
-          wattageLabels = parsedCct.wattageLabels;
-        }
-      } catch {
-        // Ignore JSON parse error
-      }
-    }
-
-    canonicalSymbol = inferModelSymbol(item.model, canonicalSymbol);
-
-    entries.push({
-      id: item.id,
-      series: normalizeSeries(extended.series ?? item.family),
-      family: item.family || normalizeSeries(extended.series ?? item.family),
-      model: item.model,
-      description: item.description || "",
-      wattages,
-      wattageLabels,
-      symbol: canonicalSymbol,
-      imageUrl,
-      isArchived: item.is_archived,
-      createdAt: item.created_at,
-      updatedAt: item.updated_at,
-    });
-  }
-
-  return entries;
+export async function fetchCustomFixturesFromCloud(): Promise<FixtureLibraryEntry[] | null> {
+  const result = await fetchCustomFixturesFromCloudWithStatus();
+  return result.entries;
 }
 
 export async function syncFixtureToCloud(
@@ -320,9 +310,7 @@ export async function syncFixtureToCloud(
     return false;
   }
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await resolveAuthenticatedUser(supabase);
 
   if (!user) {
     return false;
@@ -477,9 +465,7 @@ export async function deleteFixtureFromCloud(id: string): Promise<boolean> {
     return true;
   }
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await resolveAuthenticatedUser(supabase);
 
   if (!user) {
     return true;
@@ -509,9 +495,7 @@ export async function deleteFixtureModelFromCloud(modelName: string): Promise<bo
     return true;
   }
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await resolveAuthenticatedUser(supabase);
 
   if (!user) {
     return true;

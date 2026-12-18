@@ -560,47 +560,30 @@ export function parseFixtureLibrary(raw: string | null): FixtureLibraryEntry[] {
   }
 }
 
+/** Strict Cloud-Only mode: in-memory active session cache only (never reads or writes localStorage). */
+let inMemoryFixtureLibrary: FixtureLibraryEntry[] = [];
+
+export function resetInMemoryFixtureLibraryForTesting(): void {
+  inMemoryFixtureLibrary = [];
+}
+
 export function loadFixtureLibrary(): FixtureLibraryEntry[] {
-  if (typeof window === "undefined") {
-    return [];
-  }
-  try {
-    const raw = window.localStorage.getItem(FIXTURE_STORAGE_KEY);
-    const parsed = parseFixtureLibrary(raw);
-    // If starter fixtures or cleanup models existed in localStorage, clean them out permanently
-    if (raw !== null) {
-      try {
-        const json = JSON.parse(raw);
-        if (
-          Array.isArray(json) &&
-          json.some(
-            (item) =>
-              isRecord(item) &&
-              (STARTER_FIXTURE_IDS.has(String(item.id)) ||
-                CLEANUP_DELETED_MODELS.has(String(item.model ?? "").trim().toLowerCase())),
-          )
-        ) {
-          saveFixtureLibrary(parsed);
-        }
-      } catch {
-        // Ignore read errors
-      }
-    }
-    return parsed;
-  } catch {
-    return [];
-  }
+  return [...inMemoryFixtureLibrary];
 }
 
 export function saveFixtureLibrary(fixtures: readonly FixtureLibraryEntry[]): void {
-  if (typeof window === "undefined") {
-    return;
+  const normalized: FixtureLibraryEntry[] = [];
+  for (const item of fixtures) {
+    const parsed = parseFixtureLibraryEntry(item);
+    if (
+      parsed &&
+      !STARTER_FIXTURE_IDS.has(parsed.id) &&
+      !CLEANUP_DELETED_MODELS.has(parsed.model.trim().toLowerCase())
+    ) {
+      normalized.push(parsed);
+    }
   }
-  try {
-    window.localStorage.setItem(FIXTURE_STORAGE_KEY, JSON.stringify(fixtures));
-  } catch {
-    // Ignore storage quota errors
-  }
+  inMemoryFixtureLibrary = normalized;
 }
 
 export function createFixtureVariant(input: FixtureLibraryInput): FixtureLibraryEntry {

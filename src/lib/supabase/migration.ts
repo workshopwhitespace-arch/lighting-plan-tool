@@ -1206,6 +1206,9 @@ export async function clearLocalDataAfterMigration(): Promise<void> {
     try {
       window.localStorage.removeItem("lumen.plan.projects.v1");
       window.localStorage.removeItem("lumen.plan.fixtures.v1");
+      if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+        window.dispatchEvent(new CustomEvent("lumen:local-cache-cleared"));
+      }
     } catch (err) {
       console.warn("Could not remove local storage keys:", err);
     }

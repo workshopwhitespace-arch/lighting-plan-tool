@@ -135,7 +135,7 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
                   ? "Changes queued for cloud sync"
                   : saveMode === "cloud"
                     ? "Saved to cloud (confirmed by Supabase)"
-                    : "Saved locally (offline or local-only mode)"
+                    : "In-memory session only — sign in to save to Supabase Cloud"
         }
       >
         <AnimatePresence mode="wait" initial={false}>
@@ -175,7 +175,7 @@ export function EditorStatusBar({ editor }: { editor: UseEditorResult }) {
             ) : (
               <>
                 <CheckCircle2Icon className="size-3.5 text-muted-foreground" />
-                <span className="hidden sm:inline">Saved locally</span>
+                <span className="hidden sm:inline">In-memory only</span>
               </>
             )}
           </motion.div>

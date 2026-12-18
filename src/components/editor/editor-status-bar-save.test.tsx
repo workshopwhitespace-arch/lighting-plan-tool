@@ -126,16 +126,16 @@ describe("EditorStatusBar Save & Cloud Sync Indicators", () => {
     expect(html).toContain("Changes queued for cloud sync");
   });
 
-  it("renders 'Saved locally' in explicit local-only or offline mode", () => {
+  it("renders 'In-memory only' when unauthenticated in Cloud-Only mode", () => {
     const editor = createMockEditor({
       saveStatus: "saved",
       saveMode: "local",
     });
     const html = renderToString(<EditorStatusBar editor={editor} />);
 
-    expect(html).toContain("Saved locally");
+    expect(html).toContain("In-memory only");
     expect(html).toContain("text-muted-foreground");
-    expect(html).toContain("Saved locally (offline or local-only mode)");
+    expect(html).toContain("In-memory session only — sign in to save to Supabase Cloud");
   });
 
   it("renders 'Sync error' and accessible tooltip when saveStatus is 'error'", () => {

@@ -75,33 +75,40 @@ export async function loadFloorDrawing(
 
 /**
  * Saves a floor plan drawing:
- * 1. Always saves to local IndexedDB for immediate responsiveness and offline operation.
- * 2. If Supabase Cloud is configured and user is signed in, uploads to private cloud storage.
+ * 1. Holds blob in active session RAM for immediate canvas rendering (never IndexedDB).
+ * 2. Uploads directly to Supabase Cloud Storage when authenticated.
  */
 export async function persistFloorDrawing(
   floorId: string,
   file: File | Blob,
   filename: string,
 ): Promise<{ cloudResult: UploadResult | null }> {
-  // 1. Always persist to IndexedDB
+  // 1. Keep in session RAM for immediate active-tab rendering
   await saveDrawing(floorId, file);
 
-  // 2. Upload to Supabase if configured & user authenticated
+  // 2. Upload directly to Supabase Storage if configured & user authenticated
   let cloudResult: UploadResult | null = null;
   if (isCloudConfigured()) {
     try {
       const supabase = getBrowserSupabase();
       if (supabase) {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
+        let user: { id: string } | null = null;
+        try {
+          const res = await supabase.auth.getUser();
+          user = res?.data?.user ?? null;
+        } catch {
+          // Fall back to cached session below
+        }
+        if (!user && typeof supabase.auth.getSession === "function") {
+          const sessionRes = await supabase.auth.getSession();
+          user = sessionRes?.data?.session?.user ?? null;
+        }
         if (user) {
           cloudResult = await uploadDrawingToCloud(floorId, file, filename);
         }
       }
     } catch (err) {
-      console.warn("Could not sync drawing to cloud storage:", err);
-      // Local copy is still preserved in IndexedDB
+      console.warn("Could not upload drawing to cloud storage:", err);
     }
   }
 
